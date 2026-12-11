@@ -1,0 +1,969 @@
+"""The sealed batch client's flows, written once for the sync and async clients.
+
+Each flow is a generator: it yields what it needs done (an HTTP request to
+the batch API, or a pause) and receives what came of it. The sync and the
+async client (``trustedrouter.batches``) run the same flows over their own
+transport, so what the client decides on each answer is written once.
+
+The rules followed are step 4's "Rules for a client" and "What the client
+does when the gateway says no":
+
+- A create is sealed once. Whatever its outcome, the SDK never seals the
+  same requests again by itself; it sends the stored body again, byte for
+  byte, while the outcome is not known, and only the caller's explicit word
+  (``replaces=``) seals them again, as a new batch.
+- An answer over TLS is not evidence. A job is accepted only once something
+  the epoch signed for it has verified: the receipt, a final summary or an
+  answer. A signed refusal says only that one instance refused the body.
+- Everything that comes back is checked before it is shown.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable, Generator, Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final, Protocol, TypeVar
+
+import httpx
+
+from trustedrouter import _sealed_checks as checks
+from trustedrouter import _sealed_crypto as crypto
+from trustedrouter._retry import _retry_after_seconds
+from trustedrouter._sealed_errors import (
+    SealedBatchesNotTakenError,
+    SealedBatchReadError,
+    SealedCreateError,
+    SealedCreateRefusedError,
+    SealedCreateUncertainError,
+    SealedFormatError,
+    SealedJobFileError,
+    SealedRequestRejectedError,
+    SealingKeyError,
+)
+from trustedrouter._sealed_formats import (
+    CREATE_BODY_SUFFIX,
+    MAX_CREATE_BODY_BYTES,
+    MAX_ENDPOINT_BYTES,
+    MAX_MODEL_BYTES,
+    MAX_REFUSAL_ANSWER_BYTES,
+    MAX_REQUESTS,
+    RETURNED_ANSWER,
+    FinishedRead,
+    Header,
+    PoolTerms,
+    SealBlock,
+    b64encode,
+    check_text,
+    compute_batch_id,
+    create_body_prefix,
+    detail_from_answer,
+    encode_seal_block,
+    error_code,
+    finished_read_parts,
+    item_aad,
+    owner_hash,
+    parse_sealed_create,
+    plain_numbers,
+    pool_as_sent,
+    read_api_answer,
+    rebuild,
+    refusal_from_answer,
+    sealed_request_bytes,
+    sealed_request_size,
+    suite_info,
+)
+from trustedrouter._sealed_jobfile import (
+    EpochRef,
+    JobFile,
+    Replaces,
+    ResultKeyRecord,
+    body_file_name,
+    encode_job_file,
+    read_job_file,
+    remove_file,
+    write_new_file,
+    write_replacing_file,
+)
+from trustedrouter._sealed_trust import SEALING_KEY_PATH, CheckedSealingKey, SealingKeyChecker
+
+BATCHES_PATH: Final = "/api/beta/batches"
+HEADER_NAME: Final = "TR-Sealed-Header"
+ENC_NAME: Final = "TR-Sealed-Enc"
+DEFAULT_CREATE_SECONDS: Final = 300.0
+DEFAULT_READ_SECONDS: Final = 60.0
+_FIRST_PAUSE: Final = 1.0
+_LAST_PAUSE: Final = 30.0
+_WAIT_FIRST_PAUSE: Final = 2.0
+_WAIT_LAST_PAUSE: Final = 60.0
+
+T = TypeVar("T")
+
+
+# --- what a flow asks for, and what it gets -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HttpRequest:
+    method: str
+    path: str
+    headers: tuple[tuple[str, str], ...] = ()
+    content: bytes | None = field(default=None, repr=False)
+    params: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class HttpAnswer:
+    status: int
+    headers: httpx.Headers
+    body: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NoAnswer:
+    """The request got no answer (a connection that failed or broke)."""
+
+    detail: str
+
+
+@dataclass(frozen=True)
+class Pause:
+    seconds: float
+
+
+Step = HttpRequest | Pause
+Reply = HttpAnswer | NoAnswer | None
+Flow = Generator[Step, Reply, T]
+
+
+@dataclass
+class Context:
+    """What every flow needs beside its arguments."""
+
+    api_key: str | None
+    checker: SealingKeyChecker
+    clock: Callable[[], float]
+
+
+def _answer(reply: Reply) -> HttpAnswer | NoAnswer:
+    if reply is None:  # pragma: no cover - a driver always answers a request
+        raise RuntimeError("a request got no reply from the driver")
+    return reply
+
+
+def _describe(reply: HttpAnswer | NoAnswer) -> str:
+    if isinstance(reply, NoAnswer):
+        return f"no answer ({reply.detail})"
+    code = None
+    try:
+        code = error_code(read_api_answer(reply.body, limit=64 * 1024, what="answer"))
+    except SealedFormatError:
+        pass
+    return f"{reply.status} {code}" if code else str(reply.status)
+
+
+def _code(reply: HttpAnswer, limit: int | None = 64 * 1024) -> str | None:
+    try:
+        return error_code(read_api_answer(reply.body, limit=limit, what="answer"))
+    except SealedFormatError:
+        return None
+
+
+def _retry_after(reply: HttpAnswer | NoAnswer) -> float | None:
+    return _retry_after_seconds(reply.headers) if isinstance(reply, HttpAnswer) else None
+
+
+# --- the job as the client holds it ---------------------------------------------------------------
+
+
+def view_of(job: JobFile) -> checks.BatchView:
+    return checks.batch_view(header=job.header, enc=job.enc, epoch=job.epoch.id,
+                             signing_key=job.epoch.result_signing_key)
+
+
+def replaced_view(replaces: Replaces) -> checks.BatchView:
+    return checks.batch_view(header=replaces.header, enc=replaces.enc, epoch=replaces.epoch_id,
+                             signing_key=replaces.result_signing_key)
+
+
+def read_headers(view: checks.BatchView) -> tuple[tuple[str, str], ...]:
+    return ((HEADER_NAME, b64encode(view.header)), (ENC_NAME, b64encode(view.enc)))
+
+
+def result_key_of(job: JobFile, external: crypto.Decapsulator | None) -> checks.ResultKey:
+    """The result key's private half, from the seed, or the caller's key."""
+    if job.result_key.private_seed is not None:
+        private, _ = crypto.derive_key_pair(job.result_key.suite, job.result_key.private_seed)
+        return private
+    if external is None:
+        raise SealedJobFileError(
+            f"the job's result key is kept elsewhere ({job.result_key.external}); "
+            "pass it as result_key to open its answers", reason="result_key_missing")
+    return external
+
+
+def save(path: Path, job: JobFile) -> None:
+    write_replacing_file(path, encode_job_file(job))
+
+
+def _accept(path: Path, job: JobFile, receipt: bytes | None) -> JobFile:
+    """The job is accepted: the job file says so and the stored body goes."""
+    if job.state == "accepted" and (receipt is None or job.receipt is not None):
+        return job
+    body = path.parent / job.body if job.body is not None else None
+    updated = job.accepted(receipt)
+    save(path, updated)
+    if body is not None:
+        remove_file(body)
+    return updated
+
+
+# --- the requests, sealed -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SealedCreate:
+    header: bytes = field(repr=False)
+    enc: bytes = field(repr=False)
+    batch_id: str = ""
+    body: bytes = field(default=b"", repr=False)
+
+
+@dataclass(frozen=True)
+class _SealingRandomness:
+    """What sealing a create draws at random. The public path takes it fresh
+    from the operating system; the shared test vectors fix it, through
+    ``_seal_create_with`` only."""
+
+    seal_id: bytes = field(repr=False)
+    result_seed: bytes = field(repr=False)
+    encapsulate: Callable[[str, bytes], crypto.KemOutput] = field(repr=False)
+
+
+def _fresh_randomness() -> _SealingRandomness:
+    return _SealingRandomness(os.urandom(16), os.urandom(32), crypto.encapsulate)
+
+
+def serialize_requests(requests: Iterable[Mapping[str, object]]
+                       ) -> tuple[list[bytes], list[str]]:
+    """Each request as the item of today's create, ``{"custom_id":..,
+    "body":{..}}``, in compact JSON (UTF-8), and its ``custom_id``."""
+    plaintexts: list[bytes] = []
+    custom_ids: list[str] = []
+    for position, item in enumerate(requests):
+        if not isinstance(item, Mapping):
+            raise SealedFormatError("invalid_request", "a request must be a mapping",
+                                    index=position)
+        custom_id, body = item.get("custom_id"), item.get("body")
+        if not isinstance(custom_id, str) or not isinstance(body, Mapping):
+            raise SealedFormatError("invalid_request",
+                                    "a request needs a string custom_id and a body object",
+                                    index=position)
+        try:
+            plaintext = json.dumps(dict(item), separators=(",", ":"), ensure_ascii=False,
+                                   allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            raise SealedFormatError("invalid_request", "a request that is not JSON",
+                                    index=position) from None
+        plaintexts.append(plaintext)
+        custom_ids.append(custom_id)
+        if len(plaintexts) > MAX_REQUESTS:
+            raise SealedFormatError("invalid_request", f"more than {MAX_REQUESTS} requests")
+    if not plaintexts:
+        raise SealedFormatError("invalid_request", "a batch needs at least one request")
+    return plaintexts, custom_ids
+
+
+class ExternalKey(Protocol):
+    """A result key whose private half is kept elsewhere (a hardware key
+    store, say): its suite, its public key, the name the job file keeps for
+    it, and the KEM's shared secret for an ``enc``."""
+
+    @property
+    def suite(self) -> str: ...
+
+    @property
+    def public_key(self) -> bytes: ...
+
+    @property
+    def name(self) -> str: ...
+
+    def decapsulate(self, enc: bytes) -> bytes: ...
+
+
+@dataclass(frozen=True)
+class ResultKeyPlan:
+    """The result key a create seals to: made from a fresh seed, or the
+    caller's own key, whose private half is kept elsewhere."""
+
+    suite: str
+    external: ExternalKey | None = None
+
+
+def _seal_create_with(randomness: _SealingRandomness, *, endpoint: str, model: str,
+                      plaintexts: list[bytes], sealing: CheckedSealingKey, owner: str,
+                      result: ResultKeyPlan, pool: Mapping[str, object] | None
+                      ) -> tuple[SealedCreate, ResultKeyRecord]:
+    """The create sealed with the given randomness: one HPKE sender context
+    to the sealing key with the header as ``info``, request i its i-th
+    message with canonical(batch-item, i) as additional data. Fixing the
+    randomness is for the shared test vectors only; the public path passes
+    ``_fresh_randomness()``."""
+    if result.external is not None:
+        crypto.check_public_key(result.external.suite, result.external.public_key)
+        record = ResultKeyRecord(result.external.suite, result.external.public_key, None,
+                                 result.external.name)
+    else:
+        _, public = crypto.derive_key_pair(result.suite, randomness.result_seed)
+        record = ResultKeyRecord(result.suite, public, randomness.result_seed, None)
+    terms = PoolTerms.from_create(pool) if pool is not None else None
+    header = Header(suite=sealing.suite, key_id=sealing.key_id, endpoint=endpoint, model=model,
+                    count=len(plaintexts), owner=owner, seal_id=randomness.seal_id,
+                    result_suite=record.suite, result_public_key=record.public_key,
+                    pool=terms).encode()
+    kem = randomness.encapsulate(sealing.suite, sealing.public_key)
+    prefix = create_body_prefix(
+        endpoint=endpoint, model=model, pool=pool_as_sent(pool),
+        seal_block=encode_seal_block(SealBlock(
+            sealing.suite, sealing.key_id, kem.enc, randomness.seal_id, record.suite,
+            record.public_key, len(plaintexts))))
+    _check_body_size(len(prefix), plaintexts)
+    context = crypto._sender_from_kem_output(sealing.suite, kem, header)
+    body = bytearray(prefix)
+    for index, plaintext in enumerate(plaintexts):
+        if index:
+            body += b","
+        body += sealed_request_bytes(context.seal(item_aad(index), plaintext))
+    body += CREATE_BODY_SUFFIX
+    return SealedCreate(header, kem.enc, compute_batch_id(header, kem.enc), bytes(body)), record
+
+
+def _check_body_size(prefix: int, plaintexts: list[bytes]) -> None:
+    """The create's body stays within 32 MiB; when it would not, say how many
+    of the requests fit, before anything is sent."""
+    size = prefix + len(CREATE_BODY_SUFFIX)
+    for index, plaintext in enumerate(plaintexts):
+        size += sealed_request_size(len(plaintext)) + (1 if index else 0)
+        if size > MAX_CREATE_BODY_BYTES:
+            raise SealedFormatError(
+                "create_too_large",
+                f"the sealed body would exceed the create's 32 MiB; the first {index} of the "
+                f"{len(plaintexts)} requests fit")
+
+
+# --- create ------------------------------------------------------------------------
+
+
+def _owner(ctx: Context) -> str:
+    key = ctx.api_key
+    if not key:
+        raise SealedFormatError("api_key_missing", "a sealed batch needs the API key it belongs to")
+    if key != key.strip() or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in key):
+        raise SealedFormatError(
+            "api_key_invalid",
+            "the API key holds white space or a character a header cannot carry")
+    return owner_hash(key)
+
+
+def create(ctx: Context, *, endpoint: str, model: str,
+           requests: Iterable[Mapping[str, object]], job_file: Path,
+           pool: Mapping[str, object] | None, keep_custom_ids: bool, seconds: float,
+           external: ExternalKey | None, replaces: Path | None) -> Flow[JobFile]:
+    """Gets and checks the sealing key, makes the result key, seals, writes the
+    body file and the job file, sends the create and settles its outcome."""
+    owner = _owner(ctx)
+    check_text(endpoint, "endpoint", MAX_ENDPOINT_BYTES)
+    check_text(model, "model", MAX_MODEL_BYTES)
+    if pool is not None:
+        PoolTerms.from_create(pool)
+    body_path = job_file.parent / body_file_name(job_file)
+    for path in (job_file, body_path):
+        if path.exists():
+            raise SealedJobFileError(
+                f"{path.name} exists already; a new batch needs new files (to send a stored "
+                "body again, pass the job file alone)", reason="job_file_exists", path=path)
+    replaced = _replaces_record(replaces) if replaces is not None else None
+    ctx.checker.ready()
+    suites = crypto.preferred_suites()
+    for suite in suites:
+        crypto.require_suite(suite)
+    if external is not None:
+        crypto.require_suite(external.suite)
+    plaintexts, custom_ids = serialize_requests(requests)
+    reply = _answer((yield HttpRequest("GET", SEALING_KEY_PATH)))
+    if not isinstance(reply, HttpAnswer) or reply.status != 200:
+        raise SealingKeyError(
+            f"the sealing key could not be fetched: {_describe(reply)}; nothing was sealed",
+            reason="sealing_key_unavailable", step=1)
+    sealing = ctx.checker.check(reply.body, now=int(ctx.clock()), suites=suites)
+    sealed, record = _seal_create_with(
+        _fresh_randomness(), endpoint=endpoint, model=model, plaintexts=plaintexts,
+        sealing=sealing, owner=owner, pool=pool,
+        result=ResultKeyPlan(suites[0] if external is None else external.suite, external))
+    del plaintexts
+    if sealing.evidence is None:  # pragma: no cover - every checker keeps its evidence
+        raise SealingKeyError("the sealing key was checked without evidence",
+                              reason="no_evidence", step=4)
+    job = JobFile(
+        batch_id=sealed.batch_id, endpoint=endpoint, model=model, count=len(custom_ids),
+        header=sealed.header, enc=sealed.enc, result_key=record,
+        epoch=EpochRef(sealing.epoch.epoch_id, sealing.epoch.result_signing_key,
+                       sealing.epoch.seal_not_after, sealing.epoch.open_not_after),
+        key_evidence=sealing.evidence, state="sealed", body=body_path.name,
+        replaces=replaced, custom_ids=tuple(custom_ids) if keep_custom_ids else None)
+    write_new_file(body_path, sealed.body)
+    write_new_file(job_file, encode_job_file(job))
+    return (yield from send(ctx, job_file, job, sealed.body, ctx.clock() + seconds,
+                            external=external))
+
+
+def _replaces_record(path: Path) -> Replaces:
+    old = read_job_file(path)
+    return Replaces(old.batch_id, old.header, old.enc, old.epoch.id,
+                    old.epoch.result_signing_key, str(path))
+
+
+def resend(ctx: Context, *, job_file: Path, seconds: float,
+           external: ExternalKey | None) -> Flow[JobFile]:
+    """A create whose outcome is not known, sent again from the stored body,
+    byte for byte. Without the body the SDK cannot send again; it reads the
+    batch by its id instead."""
+    job = read_job_file(job_file)
+    if job.state == "accepted":
+        return job
+    if _owner(ctx) != view_of(job).parsed.owner:
+        raise SealedCreateError(
+            "this job was sealed for another API key; the gateway takes it from that key only",
+            reason="owner_mismatch", outcome="stopped", job_file=job_file)
+    body_path = job_file.parent / job.body if job.body is not None else None
+    if body_path is None or not body_path.is_file():
+        found = yield from _evidence(view_of(job))
+        if found is not None:
+            return _accept(job_file, job, found.receipt)
+        raise SealedCreateUncertainError(
+            "the stored body is gone, so the create cannot be sent again; a read of the batch "
+            "by its id found nothing that the epoch signed. The batch may exist all the same",
+            reason="body_missing", outcome="uncertain", job_file=job_file)
+    body = body_path.read_bytes()
+    _check_stored_body(body, job)
+    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds, external=external))
+
+
+def _check_stored_body(body: bytes, job: JobFile) -> None:
+    """The stored body is this job's create: its header, rebuilt from the body
+    and the owner, is the job's, and so is its ``enc``."""
+    view = view_of(job)
+    try:
+        create_body = parse_sealed_create(body)
+        seal = create_body.seal
+        header = Header(suite=seal.suite, key_id=seal.key_id, endpoint=create_body.endpoint,
+                        model=create_body.model, count=seal.count, owner=view.parsed.owner,
+                        seal_id=seal.seal_id, result_suite=seal.result_suite,
+                        result_public_key=seal.result_public_key, pool=create_body.pool).encode()
+    except SealedFormatError as exc:
+        raise SealedJobFileError(f"the stored body is not a sealed create ({exc.reason}); it is "
+                                 "not sent", reason="body_invalid") from None
+    if header != job.header or seal.enc != job.enc:
+        raise SealedJobFileError("the stored body is another batch's create; it is not sent",
+                                 reason="body_mismatch")
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    kind: str
+    reason: str = ""
+    detail: str = ""
+    receipt: bytes | None = field(default=None, repr=False)
+    refusal: bytes | None = field(default=None, repr=False)
+    retry_after: float | None = None
+
+
+def _unknown_field_seal(reply: HttpAnswer) -> bool:
+    """Today's answer to a field the gateway does not know, for ``seal``."""
+    try:
+        document = read_api_answer(reply.body, limit=64 * 1024, what="answer")
+    except SealedFormatError:
+        return False
+    error = document.get("error") if isinstance(document, dict) else None
+    return (isinstance(error, dict) and error.get("param") == "seal"
+            and error.get("code") == "bad_request")
+
+
+def classify_create(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> _Outcome:
+    """What one answer to a create says, by step 4's table."""
+    if isinstance(reply, NoAnswer):
+        return _Outcome("uncertain", "no_answer", _describe(reply))
+    status = reply.status
+    if status in (200, 202):
+        try:
+            receipt = checks.check_create_reply(reply.body, view)
+        except SealedFormatError as exc:
+            return _Outcome("uncertain", "receipt_unverified",
+                            f"a {status} without a receipt that verifies ({exc.reason})")
+        return _Outcome("accepted", receipt=receipt)
+    if status == 409:
+        code = _code(reply, MAX_REFUSAL_ANSWER_BYTES)
+        if code == "sealing_key_expired":
+            try:
+                refusal = refusal_from_answer(reply.body)
+                reason = checks.check_refusal(refusal, view)
+            except SealedFormatError as exc:
+                return _Outcome("uncertain", "refusal_unverified",
+                                f"409 sealing_key_expired without a refusal that verifies "
+                                f"({exc.reason})")
+            return _Outcome("refused", reason, refusal=refusal)
+        if code == "sealing_key_unknown" or code is None:
+            return _Outcome("uncertain", code or "conflict", _describe(reply))
+        return _Outcome("stopped", code, _describe(reply))
+    if status == 400:
+        code = _code(reply, None)
+        if code == "sealed_request_rejected":
+            return _Outcome("rejected", code)
+        if code != "sealed_request_invalid" and _unknown_field_seal(reply):
+            return _Outcome("not_taken", "sealed_batches_not_taken")
+        return _Outcome("stopped", code or "bad_request", _describe(reply))
+    if status == 410:
+        return _Outcome("gone", _code(reply) or "gone", _describe(reply))
+    if status == 429 or status >= 500:
+        return _Outcome("uncertain", _code(reply) or str(status), _describe(reply),
+                        retry_after=_retry_after(reply))
+    return _Outcome("stopped", _code(reply) or str(status), _describe(reply))
+
+
+_MAY_EXIST: Final = ("The batch may exist and may be running. The job file is kept as it is "
+                     "with the stored body: create it again from the job file (the same bytes), "
+                     "refresh it, or seal the requests again with replaces= (then a second batch "
+                     "may run and be charged beside the first).")
+
+
+def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *,
+         external: ExternalKey | None) -> Flow[JobFile]:
+    """Sends the stored body until the create is accepted, refused, rejected,
+    or the caller's time is up. Never seals anything."""
+    view = view_of(job)
+    pause = _FIRST_PAUSE
+    while True:
+        reply = _answer((yield HttpRequest("POST", BATCHES_PATH,
+                                           (("content-type", "application/json"),), body)))
+        outcome = classify_create(reply, view)
+        if outcome.kind == "accepted":
+            return _accept(path, job, outcome.receipt)
+        if outcome.kind == "refused" and outcome.refusal is not None:
+            found = yield from _evidence(view)
+            if found is not None:
+                return _accept(path, job, found.receipt)
+            save(path, job.refused(outcome.refusal))
+            raise SealedCreateRefusedError(
+                f"an instance that holds the sealing key refused the batch, under its signature "
+                f"({outcome.reason}), and a read of the batch by its id found nothing that the "
+                f"epoch signed. The SDK stops and does not seal again. The batch may exist all "
+                f"the same if an earlier attempt got through. {_MAY_EXIST}",
+                refusal_reason=outcome.reason, job_file=path, status_code=409)
+        if outcome.kind == "rejected" and isinstance(reply, HttpAnswer):
+            raise _rejected(reply, view, job, path, external)
+        if outcome.kind == "not_taken":
+            raise SealedBatchesNotTakenError(
+                "the gateway does not take sealed batches yet: it answered the create's seal "
+                "block as an unknown field. Nothing was created; the job file and the stored "
+                "body it wrote are harmless and can be removed.",
+                reason=outcome.reason, outcome="not_taken", job_file=path, status_code=400)
+        if outcome.kind in ("stopped", "gone"):
+            hint = (" For a lost key, partial_results() fetches the answers that exist."
+                    if outcome.reason == "sealing_key_lost" else "")
+            raise SealedCreateError(
+                f"the gateway said no ({outcome.detail}); sending the same body again would not "
+                f"help, and the SDK does not seal again by itself.{hint} The answer is not "
+                f"signed, so it proves nothing about the batch.",
+                reason=outcome.reason, outcome=outcome.kind, job_file=path,
+                status_code=reply.status if isinstance(reply, HttpAnswer) else None)
+        wait = outcome.retry_after if outcome.retry_after is not None else pause
+        pause = min(pause * 2, _LAST_PAUSE)
+        if ctx.clock() + wait > deadline:
+            raise SealedCreateUncertainError(
+                f"the outcome of the create is not known: the last answer was {outcome.detail}, "
+                f"and the time allowed is over. {_MAY_EXIST}",
+                reason=outcome.reason, outcome="uncertain", job_file=path,
+                status_code=reply.status if isinstance(reply, HttpAnswer) else None)
+        yield Pause(wait)
+
+
+def _rejected(reply: HttpAnswer, view: checks.BatchView, job: JobFile, path: Path,
+              external: ExternalKey | None) -> SealedCreateError:
+    try:
+        detail = detail_from_answer(reply.body)
+        plaintext = checks.open_validation_detail(detail, view, result_key_of(job, external))
+    except (SealedFormatError, SealedJobFileError) as exc:
+        return SealedCreateError(
+            f"the gateway said a request was not valid, and its answer could not be checked "
+            f"({exc.reason}). The SDK stops and does not seal again.",
+            reason="detail_unverified", outcome="unchecked", job_file=path, status_code=400)
+    return SealedRequestRejectedError(
+        f"request {plaintext.index} is not valid ({plaintext.rule}): {plaintext.message}",
+        index=plaintext.index, rule=plaintext.rule, detail_message=plaintext.message,
+        job_file=path)
+
+
+# --- reading -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """Something the epoch signed for a batch, verified."""
+
+    kind: str
+    receipt: bytes | None = field(default=None, repr=False)
+
+
+def _read(view: checks.BatchView, *, partial: bool = False) -> Flow[HttpAnswer | NoAnswer]:
+    reply = _answer((yield HttpRequest(
+        "GET", f"{BATCHES_PATH}/{view.batch_id}", read_headers(view),
+        params=(("partial", "1"),) if partial else ())))
+    return reply
+
+
+def evidence_in(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> Evidence | None:
+    """A receipt, a final summary or an answer in a read, verified with the
+    key the client holds; no key and no statement is taken from the answer."""
+    if not isinstance(reply, HttpAnswer) or reply.status != 200:
+        return None
+    try:
+        document = read_api_answer(reply.body, limit=None, what="read answer")
+    except SealedFormatError:
+        return None
+    if isinstance(document, dict) and "final" in document:
+        try:
+            parts = finished_read_parts(document)
+        except SealedFormatError:
+            return None
+        try:
+            checks.check_summary(parts.summary, view)
+            return Evidence("summary")
+        except SealedFormatError:
+            pass
+        try:
+            return Evidence("answer") if checks.check_partial_answers(parts.answers, view) else None
+        except SealedFormatError:
+            return None
+    try:
+        return Evidence("receipt", checks.check_batch_object_receipt(document, view))
+    except SealedFormatError:
+        return None
+
+
+def _evidence(view: checks.BatchView) -> Flow[Evidence | None]:
+    reply = yield from _read(view)
+    return evidence_in(reply, view)
+
+
+@dataclass(frozen=True)
+class Summary:
+    """A final summary that verified (check 1)."""
+
+    status: str
+    count: int
+    completed: int
+    failed: int
+    created_at: int
+    finalized_at: int
+    ended_at: int
+    usage: dict[str, object]
+
+
+@dataclass(frozen=True)
+class ReplacedReport:
+    """What a refresh of a job made by sealing again found of the job it replaces."""
+
+    batch_id: str
+    job_file: str
+    accepted: bool
+    job_file_found: bool
+    evidence: str | None
+
+
+@dataclass(frozen=True)
+class Status:
+    id: str
+    state: str
+    status: str | None
+    ended: bool
+    request_counts: object
+    summary: Summary | None
+    receipt_verified: bool
+    replaced: ReplacedReport | None
+    retry_after: float | None
+
+
+def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
+    code = _code(reply)
+    if code == "batch_deleted":
+        return SealedBatchReadError("the batch was deleted; its answers are gone",
+                                    reason=code, outcome="deleted", status_code=410)
+    if code == "batch_expired":
+        return SealedBatchReadError("the answers' 7 days are over; the gateway no longer "
+                                    "serves them", reason=code, outcome="expired", status_code=410)
+    if code == "sealing_key_lost":
+        return SealedBatchReadError(
+            "the batch's key was lost before it ended, so it was given up; partial_results() "
+            "fetches the answers it had sealed, which are not the whole job",
+            reason=code, outcome="key_lost", status_code=410)
+    if reply.status == 404:
+        if job.state == "accepted":
+            return SealedBatchReadError(
+                "the gateway says it has no such batch, although the job file holds proof, "
+                "signed by the epoch, that the batch was accepted", reason="not_found",
+                outcome="not_found", status_code=404, proof_of_acceptance=True)
+        return SealedBatchReadError(
+            "the gateway says it has no such batch. A 404 is not signed and proves nothing: "
+            "whether the batch exists is still not known", reason="not_found",
+            outcome="not_found", status_code=404)
+    return SealedBatchReadError(f"the read was answered {_describe(reply)}",
+                                reason=code or str(reply.status), outcome="stopped",
+                                status_code=reply.status)
+
+
+def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
+                    clock: Callable[[], float], *, partial: bool = False
+                    ) -> Flow[tuple[HttpAnswer, object]]:
+    """One read of the batch, read again on ``503 batch_format_newer`` or
+    ``503 sealing_key_unavailable`` (another instance answers better), within
+    the time allowed. Anything but a 200 ends it with an error."""
+    pause = _FIRST_PAUSE
+    while True:
+        reply = yield from _read(view, partial=partial)
+        if isinstance(reply, HttpAnswer) and reply.status == 200:
+            return reply, read_api_answer(reply.body, limit=None, what="read answer")
+        if isinstance(reply, HttpAnswer) and reply.status not in (429, 502, 503, 504):
+            raise _gone(reply, job)
+        wait = _retry_after(reply) or pause
+        pause = min(pause * 2, _LAST_PAUSE)
+        if clock() + wait > deadline:
+            raise SealedBatchReadError(
+                f"the read gave no usable answer in the time allowed: {_describe(reply)}",
+                reason="unavailable", outcome="unavailable",
+                status_code=reply.status if isinstance(reply, HttpAnswer) else None)
+        yield Pause(wait)
+
+
+def refresh(ctx: Context, path: Path, *, seconds: float) -> Flow[Status]:
+    """Reads the job with its two headers: status and counts of a running job
+    (and its receipt, checked, when the job file holds none yet); the summary
+    of a job that has ended, checked."""
+    job = read_job_file(path)
+    view = view_of(job)
+    try:
+        reply, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
+    except SealedBatchReadError as exc:
+        if job.replaces is None:
+            raise
+        # The new job has no answer of its own; what is known of the one it
+        # replaces is reported all the same, and this job's state is unchanged.
+        report = yield from _replaced_report(path, job.replaces)
+        raise _with_replaced(exc, report, job) from None
+    summary = None
+    receipt_verified = False
+    if isinstance(document, dict) and "final" in document:
+        parts = finished_read_parts(document)
+        checked = checks.check_summary(parts.summary, view)
+        summary = Summary(checked.status, checked.count, checked.completed, checked.failed,
+                          checked.created_at, checked.finalized_at, checked.ended_at,
+                          checked.usage)
+        job = _accept(path, job, None)
+    elif isinstance(document, dict) and "seal" in document:
+        try:
+            receipt = checks.check_batch_object_receipt(document, view)
+            receipt_verified = True
+            job = _accept(path, job, receipt if job.receipt is None else None)
+        except SealedFormatError:
+            receipt_verified = False
+    replaced = None
+    if job.replaces is not None:
+        replaced = yield from _replaced_report(path, job.replaces)
+    status = document.get("status") if isinstance(document, dict) else None
+    if summary is not None:
+        status = summary.status
+    return Status(
+        id=job.batch_id, state=job.state,
+        status=status if isinstance(status, str) else None,
+        ended=summary is not None,
+        request_counts=(plain_numbers(document.get("request_counts"))
+                        if isinstance(document, dict) else None),
+        summary=summary, receipt_verified=receipt_verified, replaced=replaced,
+        retry_after=_retry_after(reply))
+
+
+def _with_replaced(exc: SealedBatchReadError, report: ReplacedReport, job: JobFile
+                   ) -> SealedBatchReadError:
+    if report.accepted:
+        where = (f"its job file is {report.job_file}" if report.job_file_found else
+                 f"its job file ({report.job_file}) cannot be found; it alone opens that batch's "
+                 "answers")
+        said = (f"{exc} The batch this job replaces ({report.batch_id}) was accepted after all, "
+                f"by something its epoch signed; {where}. This job's own state is still "
+                f"{job.state}.")
+    else:
+        said = (f"{exc} Nothing that its epoch signed was found for the batch this job "
+                f"replaces ({report.batch_id}).")
+    out = SealedBatchReadError(said, reason=exc.reason, outcome=exc.outcome,
+                               status_code=exc.status_code,
+                               proof_of_acceptance=exc.proof_of_acceptance)
+    out.replaced = report
+    return out
+
+
+def _replaced_report(path: Path, replaces: Replaces) -> Flow[ReplacedReport]:
+    """The job this one replaces, read by its id with its header and ``enc`` and
+    checked with its own result-signing key. Its file stays as it is."""
+    view = replaced_view(replaces)
+    found = yield from _evidence(view)
+    named = Path(replaces.job_file)
+    exists = (named if named.is_absolute() else path.parent / named).is_file() or named.is_file()
+    return ReplacedReport(replaces.batch_id, replaces.job_file, found is not None, exists,
+                          None if found is None else found.kind)
+
+
+def wait(ctx: Context, path: Path, *, seconds: float) -> Flow[Status]:
+    """``refresh`` until the job has ended, with the pauses the server suggests."""
+    deadline = ctx.clock() + seconds
+    pause = _WAIT_FIRST_PAUSE
+    while True:
+        status = yield from refresh(ctx, path, seconds=max(0.0, deadline - ctx.clock()))
+        if status.ended:
+            return status
+        delay = status.retry_after if status.retry_after is not None else pause
+        pause = min(pause * 1.5, _WAIT_LAST_PAUSE)
+        if ctx.clock() + delay > deadline:
+            raise SealedBatchReadError(
+                f"the job had not ended when the time allowed was over (its status was "
+                f"{status.status or 'unknown'})", reason="timeout", outcome="timeout")
+        yield Pause(delay)
+
+
+@dataclass(frozen=True)
+class CheckedSet:
+    view: checks.BatchView
+    summary: Summary | None
+    answers: tuple[checks.CheckedAnswer, ...]
+    partial: bool
+
+
+def finished_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[CheckedSet]:
+    """The finished job's summary and every answer, with checks 1 to 3 made
+    over the whole set. Nothing is opened here."""
+    job = read_job_file(path)
+    view = view_of(job)
+    _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
+    if not isinstance(document, dict) or "final" not in document:
+        status = document.get("status") if isinstance(document, dict) else None
+        named = status if isinstance(status, str) else "unknown"
+        raise SealedBatchReadError(
+            f"the job has not ended (its status is {named}); its answers are served once it has",
+            reason="not_finished", outcome="not_finished")
+    parts: FinishedRead = finished_read_parts(document)
+    checked_summary, answers = checks.check_answers(parts.summary, parts.answers, view)
+    _accept(path, job, None)
+    summary = Summary(checked_summary.status, checked_summary.count, checked_summary.completed,
+                      checked_summary.failed, checked_summary.created_at,
+                      checked_summary.finalized_at, checked_summary.ended_at,
+                      checked_summary.usage)
+    return CheckedSet(view, summary, tuple(answers), False)
+
+
+def partial_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[CheckedSet]:
+    """For a job given up before it ended: the answers that exist, each
+    verified on its own. Not the whole job."""
+    job = read_job_file(path)
+    view = view_of(job)
+    _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock,
+                                             partial=True)
+    if not isinstance(document, dict) or document.get("sealed") is not True:
+        raise SealedFormatError("read_answer", "not a read of a sealed batch")
+    if "final" in document:
+        raise SealedBatchReadError("the job ended with its summary; results() gives its "
+                                   "whole set of answers", reason="not_partial",
+                                   outcome="stopped")
+    results = document.get("results")
+    if not isinstance(results, list):
+        raise SealedFormatError("read_answer", "results")
+    rebuilt = []
+    for result in results:
+        try:
+            rebuilt.append(rebuild(result, RETURNED_ANSWER))
+        except SealedFormatError:
+            continue  # not an answer in its form: left out, as one that does not verify
+    answers = checks.check_partial_answers(rebuilt, view)
+    if answers:
+        _accept(path, job, None)
+    return CheckedSet(view, None, tuple(answers), True)
+
+
+def delete(ctx: Context, path: Path, *, seconds: float) -> Flow[None]:
+    """Deletes a finished job's answers on the gateway's side. The job file stays."""
+    job = read_job_file(path)
+    view = view_of(job)
+    deadline = ctx.clock() + seconds
+    pause = _FIRST_PAUSE
+    while True:
+        reply = _answer((yield HttpRequest("DELETE", f"{BATCHES_PATH}/{view.batch_id}",
+                                           read_headers(view))))
+        if isinstance(reply, HttpAnswer):
+            code = _code(reply)
+            if reply.status == 200:
+                return None
+            if reply.status == 404:
+                raise SealedBatchReadError(
+                    "nothing was deleted: the gateway does not delete batches at this time, or "
+                    "says it has no such batch", reason="not_found", outcome="not_deleted",
+                    status_code=404)
+            if reply.status == 409 and code == "batch_format_old":
+                raise SealedBatchReadError(
+                    "this batch is older than deleting and is removed by age",
+                    reason=code, outcome="format_old", status_code=409)
+            if reply.status == 409 and code == "batch_not_finished":
+                raise SealedBatchReadError(
+                    "the job has not ended, or is being finished; only a finished job's answers "
+                    "are deleted", reason=code, outcome="not_finished", status_code=409)
+            if reply.status not in (429, 502, 503, 504):
+                raise SealedBatchReadError(f"the delete was answered {_describe(reply)}",
+                                           reason=code or str(reply.status), outcome="stopped",
+                                           status_code=reply.status)
+        wait = _retry_after(reply) or pause
+        pause = min(pause * 2, _LAST_PAUSE)
+        if ctx.clock() + wait > deadline:
+            raise SealedBatchReadError(
+                f"the delete gave no usable answer in the time allowed: {_describe(reply)}",
+                reason="unavailable", outcome="unavailable")
+        yield Pause(wait)
+
+
+def unsealed_body(*, endpoint: str, model: str, requests: Iterable[Mapping[str, object]],
+                  pool: Mapping[str, object] | None) -> dict[str, object]:
+    """Today's create: ``endpoint``, ``model``, ``pool`` if any, ``requests``,
+    in that order. No ``seal`` block, ever. Sent as JSON, so that the SDK's
+    check of a private-inference body applies to it as to any request."""
+    document: dict[str, object] = {"endpoint": endpoint, "model": model}
+    if pool is not None:
+        document["pool"] = dict(pool)
+    document["requests"] = [dict(item) for item in requests]
+    return document
+
+
+def answer_plaintext(plaintext: bytes) -> tuple[str | None, object, object]:
+    """``custom_id``, ``response`` and ``error`` of an opened answer (today's
+    result object); missing members are None."""
+    try:
+        document: object = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, None, None
+    if not isinstance(document, dict):
+        return None, None, None
+    custom_id = document.get("custom_id")
+    return (custom_id if isinstance(custom_id, str) else None, document.get("response"),
+            document.get("error"))
+
+
+def suites_of(job: JobFile) -> tuple[str, str]:
+    """The suite of the create and the suite of the result key."""
+    parsed = view_of(job).parsed
+    return suite_info(parsed.suite).name, suite_info(parsed.result_suite).name

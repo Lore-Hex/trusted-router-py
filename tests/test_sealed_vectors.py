@@ -1,0 +1,978 @@
+"""The shared sealed batch vectors (tests/fixtures/sealed-batches/), run by the SDK.
+
+The vectors are made by the gateway repository and copied here by
+scripts/sync_sealed_vectors.py. Every file and every set in it is either run
+below or named in NOT_RUN with the reason; a set the inventory does not know
+fails the build. Where this Python's cryptography has no ML-KEM-768, the
+X-Wing steps that need it are checked as the SDK's refusal of X-Wing by name,
+and every other step of those cases still runs.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from trustedrouter import _sealed_checks as checks
+from trustedrouter import _sealed_crypto as crypto
+from trustedrouter import _sealed_engine as engine
+from trustedrouter import _sealed_formats as formats
+from trustedrouter._sealed_errors import (
+    SealedCheckError,
+    SealedCryptoUnavailableError,
+    SealedFormatError,
+)
+from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence, SealingEpoch
+
+pytest.importorskip("cryptography")
+
+VECTORS = Path(__file__).parent / "fixtures" / "sealed-batches"
+RECORD = Path(__file__).parent / "fixtures" / "sealed-batches.source.json"
+XWING = crypto.xwing_supported()
+
+# Every set of every file, and what the SDK does with it.
+RUN = {
+    "epochs.json": {"set", "about", "epochs"},
+    "header-and-id.json": {"set", "about", "cases", "refused_inputs"},
+    "sealing.json": {"set", "about", "cases", "bodies_that_are_refused"},
+    "receipt-refusal-detail.json": {
+        "set",
+        "about",
+        "cases",
+        "detail_plaintexts",
+        "answers_as_received",
+    },
+    "answers.json": {"set", "about", "cases", "run_names", "reads_as_received"},
+    "spelling.json": {"set", "about", "objects"},
+    "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
+    "primitives/hpke-pq.json": {"source", "randomness", "vectors"},
+}
+NOT_RUN = {
+    "README.md": "the vectors' documentation",
+    "deletion-marker.json": "a stored object only the gateway reads; a client is answered "
+    '{"id":..,"deleted":true}',
+    "primitives/mlkem768-accumulated.json": "checks an ML-KEM-768 implementation with given "
+    "encapsulation randomness; the SDK carries none, and "
+    "cryptography's ML-KEM-768 takes no given randomness",
+}
+# Objects of spelling.json that only the gateway reads or writes.
+STORAGE_ONLY_OBJECTS = {"stored receipt", "manifest, v 2", "stored answer", "deletion marker"}
+SCHEMAS = {
+    "seal block of a create": formats.SEAL_BLOCK,
+    "seal object in the API's answers": formats.API_SEAL,
+    "signed refusal": formats.SIGNED_REFUSAL,
+    "sealed detail of a validation error": formats.SEALED_DETAIL,
+    "answer as returned": formats.RETURNED_ANSWER,
+    "final summary": formats.FINAL_SUMMARY,
+}
+
+
+def vectors(name: str) -> Any:
+    return json.loads((VECTORS / name).read_bytes())
+
+
+def b64(value: str) -> bytes:
+    return base64.b64decode(value)
+
+
+EPOCHS = vectors("epochs.json")["epochs"]
+EPOCH_ID = EPOCHS["epoch"]["record"]["epoch_id"]
+SIGNING = {name: b64(e["result_signing"]["public_b64"]) for name, e in EPOCHS.items()}
+
+
+def needs_xwing(suite: str) -> bool:
+    return suite == formats.SUITE_XWING and not XWING
+
+
+def refused_by_name(call: Callable[..., object], *args: object) -> None:
+    with pytest.raises(SealedCryptoUnavailableError) as caught:
+        call(*args)
+    assert caught.value.reason == "xwing_unavailable"
+    assert "X-Wing" in str(caught.value) and "ML-KEM-768" in str(caught.value)
+
+
+# --- the inventory and the copy -----------------------------------------------
+
+
+def test_every_vector_set_is_run_or_named_with_its_reason() -> None:
+    present = {p.relative_to(VECTORS).as_posix() for p in VECTORS.rglob("*") if p.is_file()}
+    assert present == RUN.keys() | NOT_RUN.keys()
+    for name, sets in RUN.items():
+        assert set(vectors(name)) == sets, name
+    objects = {o["object"] for o in vectors("spelling.json")["objects"]}
+    assert objects == SCHEMAS.keys() | STORAGE_ONLY_OBJECTS
+
+
+def test_the_copy_is_the_recorded_one() -> None:
+    # A vector changed by hand fails here; scripts/sync_sealed_vectors.py checks
+    # the copy against the gateway's own directory.
+    record = json.loads(RECORD.read_bytes())
+    present = {
+        p.relative_to(VECTORS).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in VECTORS.rglob("*")
+        if p.is_file()
+    }
+    assert present == record["files"]
+    assert len(record["commit"]) == 40
+
+
+def test_the_sync_script_finds_a_stale_copy(tmp_path: Path) -> None:
+    import runpy
+
+    script = runpy.run_path(str(Path(__file__).parents[1] / "scripts/sync_sealed_vectors.py"))
+    source = {"a.json": b"1", "primitives/b.json": b"2"}
+    assert script["differences"](source, dict(source)) == []
+    assert script["differences"](source, {"a.json": b"1"}) == [
+        "missing from the copy: primitives/b.json"
+    ]
+    assert script["differences"](source, {**source, "c.json": b"3"}) == [
+        "no longer in the gateway: c.json"
+    ]
+    assert script["differences"](source, {**source, "a.json": b"9"}) == ["differs: a.json"]
+    gateway = tmp_path / "gateway"
+    (gateway / "testdata" / "sealed-batches").mkdir(parents=True)
+    assert script["main"](["--gateway", str(gateway)]) == 1
+
+
+# --- epochs: DeriveKeyPair, key ids, the result-signing key -------------------
+
+
+@pytest.mark.parametrize("name", sorted(EPOCHS))
+def test_epochs(name: str) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    epoch = EPOCHS[name]
+    record = epoch["record"]
+    canonical = formats.canonical(
+        "trustedrouter-sealed-v1/epoch",
+        formats.field_u64(record["version"]),
+        bytes.fromhex(record["epoch_id"]),
+        formats.field_u64(record["created_at"]),
+        formats.field_u64(record["seal_not_after"]),
+        formats.field_u64(record["open_not_after"]),
+        formats.field_text(record["rule"]),
+        formats.field_text(record["genesis_digest"]),
+        formats.field_u64(record["genesis_list_issued_at"]),
+    )
+    assert canonical.hex() == epoch["record_canonical_hex"]
+    salt = hashlib.sha256(canonical).digest()
+    assert salt.hex() == epoch["salt_hex"]
+    prk = crypto._hmac_sha256(salt, bytes.fromhex(epoch["seed_hex"]))
+    for suite, key in epoch["suites"].items():
+        ikm = crypto._hkdf_expand(
+            prk, f"trustedrouter-sealed-v1/epoch/hpke-{suite[: suite.index('-')]}".encode(), 32
+        )
+        assert ikm.hex() == key["derive_ikm_hex"]
+        if needs_xwing(suite):
+            refused_by_name(crypto.derive_key_pair, suite, ikm)
+            continue
+        private, public = crypto.derive_key_pair(suite, ikm)
+        assert private.hex() == key["private_hex"]
+        assert public == b64(key["public_b64"])
+        assert crypto.public_key_from_private(suite, private) == public
+        assert formats.key_id(suite, public) == key["id"]
+    sign_seed = crypto._hkdf_expand(prk, b"trustedrouter-sealed-v1/epoch/result-sign", 32)
+    assert sign_seed.hex() == epoch["result_signing"]["seed_hex"]
+    public = Ed25519PrivateKey.from_private_bytes(sign_seed).public_key().public_bytes_raw()
+    assert public == SIGNING[name]
+
+
+# --- the header and the batch id ----------------------------------------------
+
+
+def _header(inputs: dict[str, Any]) -> bytes:
+    pool = inputs["pool_as_sent"]
+    return formats.Header(
+        suite=inputs["suite"],
+        key_id=inputs["key_id"],
+        endpoint=inputs["endpoint"],
+        model=inputs["model"],
+        count=inputs["count"],
+        owner=inputs["owner"],
+        seal_id=bytes.fromhex(inputs["seal_id"]),
+        result_suite=inputs["result_suite"],
+        result_public_key=b64(inputs["result_public_b64"]),
+        pool=None if pool is None else formats.PoolTerms.from_create(pool),
+    ).encode()
+
+
+@pytest.mark.parametrize("case", vectors("header-and-id.json")["cases"], ids=lambda c: c["name"])
+def test_header_and_id(case: dict[str, Any]) -> None:
+    inputs = case["inputs"]
+    assert formats.owner_hash(inputs["api_key_preimage"]) == inputs["owner"]
+    header = _header(inputs)
+    assert header.hex() == case["header_hex"]
+    assert base64.b64encode(header).decode() == case["header_b64"]
+    assert formats.header_hash(header).hex() == case["header_hash_hex"]
+    enc = b64(case["enc_b64"])
+    digest = hashlib.sha256(formats.canonical(formats.LABEL_BATCH_ID, header, enc)).hexdigest()
+    assert digest == case["batch_id_input_sha256_hex"]
+    assert formats.compute_batch_id(header, enc) == case["batch_id"]
+    assert case["batch_id"].startswith("batch_pool_" if case["kind"] == "pool" else "batch_")
+    parsed = formats.parse_header(header)
+    assert parsed.encode() == header
+    terms = case["pool_terms"]
+    if terms is None:
+        assert parsed.pool is None and case["pool_block_hex"] == ""
+    else:
+        assert parsed.pool == formats.PoolTerms(**terms)
+        assert parsed.pool.encode().hex() == case["pool_block_hex"]
+
+
+@pytest.mark.parametrize(
+    "entry", vectors("header-and-id.json")["refused_inputs"], ids=lambda e: e["variant"]
+)
+def test_header_inputs_that_are_refused(entry: dict[str, Any]) -> None:
+    assert entry["expect"] == "refused"
+    with pytest.raises(SealedFormatError):
+        _header(entry["inputs"])
+
+
+def test_header_bytes_in_another_form_are_refused() -> None:
+    header = bytes.fromhex(vectors("header-and-id.json")["cases"][0]["header_hex"])
+    for changed in (
+        header + b"\x00",
+        header[:-1],
+        b"x" + header[1:],
+        header.replace(b"\x00\x00\x00\x00\x00\x00\x00\x01", b"\x00" * 7 + b"\x02", 1),
+    ):
+        with pytest.raises(SealedFormatError) as caught:
+            formats.parse_header(changed)
+        assert caught.value.reason == "invalid_header"
+    with pytest.raises(SealedFormatError) as caught:
+        formats.compute_batch_id(header, b"\x00" * 31)
+    assert caught.value.reason == "invalid_value"
+
+
+# --- sealing: the create, byte for byte ---------------------------------------
+
+SEALING = vectors("sealing.json")
+RESULT_SEEDS = {c["name"]: c["result_key"] for c in vectors("answers.json")["cases"]}
+
+
+def _kem_output(case: dict[str, Any]) -> crypto.KemOutput:
+    """The case's encapsulation: made from ikm_e for X25519; for X-Wing,
+    checked by decapsulation where ML-KEM-768 is here, and its X25519 half
+    from the ephemeral key in any case."""
+    recipient, randomness = case["recipient"], case["sender_randomness"]
+    enc = b64(case["enc_b64"])
+    shared = bytes.fromhex(case["key_schedule"]["shared_secret_hex"])
+    if recipient["suite"] == formats.SUITE_X25519:
+        kem = crypto._encapsulate_x25519_with(
+            b64(recipient["public_b64"]), bytes.fromhex(randomness["ikm_e_hex"])
+        )
+        assert kem.enc == enc and kem.shared_secret == shared
+        assert enc == b64(randomness["ephemeral_public_b64"])
+        assert crypto.derive_key_pair(formats.SUITE_X25519, bytes.fromhex(randomness["ikm_e_hex"]))[
+            0
+        ] == bytes.fromhex(randomness["ephemeral_private_hex"])
+        return kem
+    ikm_e = bytes.fromhex(randomness["ikm_e_hex"])
+    assert ikm_e == bytes.fromhex(
+        randomness["mlkem_m_hex"] + randomness["ephemeral_x25519_private_hex"]
+    )
+    assert enc[1088:] == crypto._x25519_public(ikm_e[32:])
+    private = bytes.fromhex(recipient["private_hex"])
+    if XWING:
+        assert crypto.decapsulate(formats.SUITE_XWING, private, enc) == shared
+    else:
+        refused_by_name(lambda: crypto.decapsulate(formats.SUITE_XWING, private, enc))
+    return crypto.KemOutput(shared, enc)
+
+
+@pytest.mark.parametrize("case", SEALING["cases"], ids=lambda c: c["name"])
+def test_sealing(case: dict[str, Any]) -> None:
+    suite = case["recipient"]["suite"]
+    info = bytes.fromhex(case["info_hex"])
+    kem = _kem_output(case)
+    s = formats.suite_info(suite)
+    schedule = crypto.key_schedule(s.kem_id, s.kdf_id, s.aead_id, kem.shared_secret, info)
+    expected = case["key_schedule"]
+    assert (schedule.key.hex(), schedule.base_nonce.hex(), schedule.exporter_secret.hex()) == (
+        expected["key_hex"],
+        expected["base_nonce_hex"],
+        expected["exporter_secret_hex"],
+    )
+    context = crypto._sender_from_kem_output(suite, kem, info)
+    for request in case["requests"]:
+        index = request["index"]
+        assert formats.item_aad(index).hex() == request["aad_hex"]
+        nonce = bytes(
+            a ^ b for a, b in zip(schedule.base_nonce, index.to_bytes(12, "big"), strict=True)
+        )
+        assert nonce.hex() == request["nonce_hex"]
+        ciphertext = context.seal(formats.item_aad(index), request["plaintext"].encode())
+        assert base64.b64encode(ciphertext).decode() == request["ciphertext_b64"]
+    assert formats.compute_batch_id(info, kem.enc) == case["batch_id"]
+    assert formats.header_hash(info).hex() == case["header_hash_hex"]
+
+    # The create body through the SDK's own sealing, with the case's randomness fixed.
+    header = formats.parse_header(info)
+    result = RESULT_SEEDS[case["name"]]
+    if needs_xwing(result["suite"]):
+        refused_by_name(
+            lambda: crypto.derive_key_pair(result["suite"], bytes.fromhex(result["seed_hex"]))
+        )
+        return
+    body = json.loads(case["create_body_json"])
+    sealing = CheckedSealingKey(
+        epoch=_epoch(),
+        suite=suite,
+        key_id=header.key_id,
+        public_key=b64(case["recipient"]["public_b64"]),
+    )
+    sealed, record = engine._seal_create_with(
+        engine._SealingRandomness(
+            header.seal_id, bytes.fromhex(result["seed_hex"]), lambda _suite, _public: kem
+        ),
+        endpoint=header.endpoint,
+        model=header.model,
+        plaintexts=[r["plaintext"].encode() for r in case["requests"]],
+        sealing=sealing,
+        owner=case["owner"],
+        result=engine.ResultKeyPlan(result["suite"]),
+        pool=body.get("pool"),
+    )
+    assert sealed.body.decode() == case["create_body_json"]
+    assert sealed.header == info and sealed.enc == kem.enc and sealed.batch_id == case["batch_id"]
+    assert record.public_key == b64(result["public_b64"]) and record.private_seed is not None
+    assert (
+        formats.encode_seal_block(
+            formats.parse_seal_block(case["seal_block_json"].encode())
+        ).decode()
+        == case["seal_block_json"]
+    )
+    created = formats.parse_sealed_create(sealed.body)
+    assert created.seal.enc == kem.enc and created.requests == tuple(
+        b64(r["ciphertext_b64"]) for r in case["requests"]
+    )
+
+
+def _epoch() -> SealingEpoch:
+    record = EPOCHS["epoch"]["record"]
+    keys = tuple(
+        EpochKey(k["id"], suite, b64(k["public_b64"]))
+        for suite, k in EPOCHS["epoch"]["suites"].items()
+    )
+    return SealingEpoch(
+        record["epoch_id"],
+        record["created_at"],
+        record["seal_not_after"],
+        record["open_not_after"],
+        record["rule"],
+        record["genesis_digest"],
+        record["genesis_list_issued_at"],
+        keys,
+        SIGNING["epoch"],
+        True,
+    )
+
+
+def _open_create(body: bytes, owner: str, private: bytes) -> int | None:
+    """The gateway's opening of a sealed create (a stand-in): the index of the
+    first request that does not open, or None when all open."""
+    created = formats.parse_sealed_create(body)
+    seal = created.seal
+    header = formats.Header(
+        seal.suite,
+        seal.key_id,
+        created.endpoint,
+        created.model,
+        seal.count,
+        owner,
+        seal.seal_id,
+        seal.result_suite,
+        seal.result_public_key,
+        created.pool,
+    ).encode()
+    try:
+        context = crypto.recipient(seal.suite, private, seal.enc, header)
+    except SealedFormatError:
+        return 0
+    for index, ciphertext in enumerate(created.requests):
+        try:
+            context.open(formats.item_aad(index), ciphertext)
+        except SealedFormatError:
+            return index
+    return None
+
+
+@pytest.mark.parametrize("case", SEALING["cases"], ids=lambda c: c["name"])
+def test_bodies_that_must_not_open(case: dict[str, Any]) -> None:
+    suite = case["recipient"]["suite"]
+    private = bytes.fromhex(case["recipient"]["private_hex"])
+    if needs_xwing(suite):
+        refused_by_name(
+            lambda: _open_create(case["create_body_json"].encode(), case["owner"], private)
+        )
+        return
+    assert _open_create(case["create_body_json"].encode(), case["owner"], private) is None
+    variants = case["bodies_that_must_not_open"]
+    assert {v["variant"] for v in variants} == {
+        "another_owner",
+        "another_endpoint",
+        "another_model",
+        "another_count",
+        "another_result_key",
+        "another_pool",
+        "another_enc",
+        "request_left_out_count_lowered",
+        "request_left_out_count_kept_by_a_repeat",
+        "requests_moved",
+        "request_repeated",
+        "request_changed_byte",
+    }
+    for variant in variants:
+        assert variant["expect"]["opens"] is False
+        assert (
+            _open_create(variant["body_json"].encode(), variant["owner"], private)
+            == variant["expect"]["first_failing_index"]
+        ), variant["variant"]
+
+
+@pytest.mark.parametrize("entry", SEALING["bodies_that_are_refused"], ids=lambda e: e["variant"])
+def test_bodies_that_are_refused(entry: dict[str, Any]) -> None:
+    body = entry["body_json"].encode()
+    reason = entry["expect"]["refused"]
+    if reason == "result_key_unusable":
+        seal = formats.parse_sealed_create(body).seal
+        if needs_xwing(seal.result_suite):
+            refused_by_name(
+                lambda: crypto.check_public_key(seal.result_suite, seal.result_public_key)
+            )
+            return
+        with pytest.raises(SealedFormatError) as caught:
+            crypto.check_public_key(seal.result_suite, seal.result_public_key)
+        assert caught.value.reason == "public_key_unusable"
+        return
+    with pytest.raises(SealedFormatError) as caught:
+        formats.parse_sealed_create(body)
+    assert caught.value.reason == reason
+
+
+# --- receipts, refusals, validation details -----------------------------------
+
+DETAILS = vectors("receipt-refusal-detail.json")
+ANSWERS = vectors("answers.json")
+ANSWER_CASES = {c["name"]: c for c in ANSWERS["cases"]}
+
+
+def _view(batch: dict[str, Any], key: str = "epoch") -> checks.BatchView:
+    return checks.batch_view(
+        header=b64(batch["header_b64"]),
+        enc=b64(batch["enc_b64"]),
+        epoch=EPOCH_ID,
+        signing_key=SIGNING[key],
+    )
+
+
+def _outcome(call: Callable[..., object], *args: object) -> dict[str, Any]:
+    try:
+        call(*args)
+    except SealedFormatError as exc:
+        return {"accepted": False, "reason": exc.reason}
+    return {"accepted": True}
+
+
+def _refusal_in(raw: bytes, view: checks.BatchView) -> str:
+    return checks.check_refusal(formats.refusal_from_answer(raw), view)
+
+
+def _result_key(name: str) -> tuple[bytes, bool]:
+    key = ANSWER_CASES[name]["result_key"]
+    return bytes.fromhex(key["private_hex"]), not needs_xwing(key["suite"])
+
+
+@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+def test_receipts(case: dict[str, Any]) -> None:
+    this, other = _view(case["this_batch"]), _view(case["another_batch"])
+    assert (this.batch_id, other.batch_id) == (
+        case["this_batch"]["batch_id"],
+        case["another_batch"]["batch_id"],
+    )
+    assert this.header_hash.hex() == case["this_batch"]["header_hash_hex"]
+    receipt = b64(case["receipt"]["receipt_b64"])
+    assert (
+        formats.receipt_message(this.batch_id, this.header_hash).hex()
+        == case["receipt"]["message_hex"]
+    )
+    checks.check_receipt(receipt, this)
+    for entry in case["receipts_that_must_not_verify"]:
+        header_of = this if entry["header_hash_hex"] == this.header_hash.hex() else other
+        view = checks.BatchView(
+            entry["batch_id"],
+            header_of.header,
+            header_of.enc,
+            EPOCH_ID,
+            SIGNING[entry["signing_key"]],
+            header_of.parsed,
+            bytes.fromhex(entry["header_hash_hex"]),
+        )
+        assert _outcome(checks.check_receipt, b64(entry["receipt_b64"]), view) == {
+            "accepted": False,
+            "reason": "receipt_signature",
+        }, entry["variant"]
+    assert checks.check_api_seal(case["api_seal_json"].encode(), this) == receipt
+    stored = case["stored_receipt"]
+    assert stored["name"] == f"accepted/{this.batch_id}.json"
+    for raw in (stored["handed_on_json"], stored["handed_on_out_of_order_json"]):
+        assert checks.check_create_reply(raw.encode(), this) == receipt
+    assert (
+        formats.handed_on_seal(stored["handed_on_json"].encode(), this.batch_id)
+        == case["api_seal_json"].encode()
+    )
+    for entry in case["handed_on_that_must_not_be_accepted"]:
+        got = _outcome(checks.check_create_reply, entry["handed_on_json"].encode(), this)
+        assert got == entry["expect"], entry["variant"]
+
+
+@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+def test_refusals(case: dict[str, Any]) -> None:
+    this = _view(case["this_batch"])
+    for refusal in case["refusals"]:
+        raw = refusal["json"].encode()
+        assert (
+            formats.refusal_message(this.batch_id, this.header_hash, refusal["reason"]).hex()
+            == refusal["message_hex"]
+        )
+        assert checks.check_refusal(raw, this) == refusal["reason"]
+        assert formats.refusal_from_answer(refusal["answer_409_json"].encode()) == raw
+        assert formats.refusal_from_answer(refusal["answer_409_out_of_order_json"].encode()) == raw
+        assert b64(refusal["job_file_refusal_b64"]) == raw
+    for entry in case["refusal_signatures_that_must_not_verify"]:
+        message = formats.refusal_message(
+            entry["batch_id"], bytes.fromhex(entry["header_hash_hex"]), entry["reason"]
+        )
+        assert not crypto.ed25519_verify(
+            SIGNING[entry["signing_key"]], b64(entry["sig_b64"]), message
+        )
+    for entry in case["refusals_that_must_not_be_accepted"]:
+        view = _view(case["this_batch"], entry["signing_key"])
+        assert _outcome(checks.check_refusal, entry["json"].encode(), view) == entry["expect"]
+    for entry in case["answers_with_a_member_given_twice"]:
+        raw = entry["json"].encode()
+        if entry["answer"] == "409":
+            got = _outcome(_refusal_in, raw, this)
+        else:
+            got = _outcome(checks.check_create_reply, raw, this)
+        assert got == entry["expect"], entry["variant"]
+
+
+@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+def test_validation_details(case: dict[str, Any]) -> None:
+    this, other = _view(case["this_batch"]), _view(case["another_batch"])
+    detail = case["validation_detail"]
+    raw = detail["detail_json"].encode()
+    obj = json.loads(raw)
+    assert formats.create_error_info(this.batch_id, this.header_hash).hex() == detail["info_hex"]
+    assert (
+        formats.create_error_message(
+            this.batch_id, this.header_hash, b64(obj["enc"]), b64(obj["ciphertext"])
+        ).hex()
+        == detail["signature_message_hex"]
+    )
+    assert formats.detail_from_answer(detail["answer_400_json"].encode()) == raw
+    assert formats.detail_from_answer(detail["answer_400_out_of_order_json"].encode()) == raw
+    with pytest.raises(SealedFormatError):
+        formats.detail_from_answer(
+            detail["answer_400_json"]
+            .encode()
+            .replace(b"sealed_request_rejected", b"sealed_request_invalid")
+        )
+    private, can_open = _result_key(case["name"])
+    _check_hpke_doc(
+        ANSWER_CASES[case["name"]]["result_key"]["suite"],
+        detail["hpke"],
+        bytes.fromhex(detail["info_hex"]),
+        b64(obj["ciphertext"]),
+        detail["plaintext"].encode(),
+    )
+    if can_open:
+        opened = checks.open_validation_detail(raw, this, private)
+        assert (opened.index, opened.rule, opened.message) == (
+            detail["index"],
+            detail["rule"],
+            detail["message"],
+        )
+    for entry in detail["details_that_must_not_be_shown"]:
+        view = this if entry["checked_by"] == "this_batch" else other
+        expected = {"accepted": False, "reason": entry["expect"]["reason"]}
+        if not can_open and expected["reason"] != "detail_signature":
+            refused_by_name(
+                checks.open_validation_detail, entry["detail_json"].encode(), view, private
+            )
+            continue
+        got = _outcome(checks.open_validation_detail, entry["detail_json"].encode(), view, private)
+        assert got == expected, entry["variant"]
+
+
+@pytest.mark.parametrize("entry", DETAILS["detail_plaintexts"], ids=lambda e: e["variant"])
+def test_detail_plaintexts(entry: dict[str, Any]) -> None:
+    try:
+        opened = formats.parse_detail_plaintext(b64(entry["plaintext_b64"]), count=entry["count"])
+    except SealedFormatError:
+        assert entry["expect"] == {"shown": False}
+        return
+    assert entry["expect"] == {
+        "shown": True,
+        "index": opened.index,
+        "rule": opened.rule,
+        "message": opened.message,
+    }
+
+
+@pytest.mark.parametrize(
+    "entry", DETAILS["answers_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+)
+def test_answers_as_received(entry: dict[str, Any]) -> None:
+    case = {c["name"]: c for c in DETAILS["cases"]}[entry["case"]]
+    this = _view(case["this_batch"])
+    raw = b64(entry["body_b64"])
+    if entry["answer"] == "409":
+        got = _outcome(_refusal_in, raw, this)
+    elif entry["answer"] == "handed_on":
+        got = _outcome(checks.check_create_reply, raw, this)
+    else:
+        private, can_open = _result_key(entry["case"])
+
+        def opened() -> object:
+            return checks.open_validation_detail(formats.detail_from_answer(raw), this, private)
+
+        if not can_open and entry["expect"]["accepted"]:
+            refused_by_name(opened)
+            return
+        got = _outcome(opened)
+    assert got == entry["expect"]
+    if entry["variant"].endswith("size_limit"):
+        assert len(raw) == formats.MAX_REJECTED_ANSWER_BYTES + entry["variant"].startswith(
+            "400_one"
+        )
+    assert formats.MAX_REJECTED_ANSWER_BYTES == 16 * 1024 + 54
+
+
+def _check_hpke_doc(
+    suite: str, doc: dict[str, Any], info: bytes, ciphertext: bytes, plaintext: bytes
+) -> None:
+    """A single-shot message's key schedule, checked value by value, and its
+    ciphertext sealed again from it."""
+    s = formats.suite_info(suite)
+    shared = bytes.fromhex(doc["shared_secret_hex"])
+    schedule = crypto.key_schedule(s.kem_id, s.kdf_id, s.aead_id, shared, info)
+    assert (schedule.key.hex(), schedule.base_nonce.hex(), schedule.exporter_secret.hex()) == (
+        doc["key_hex"],
+        doc["base_nonce_hex"],
+        doc["exporter_secret_hex"],
+    )
+    kem = crypto.KemOutput(shared, b64(doc["enc_b64"]))
+    assert crypto._sender_from_kem_output(suite, kem, info).seal(b"", plaintext) == ciphertext
+
+
+# --- answers: checks 1 to 4 ---------------------------------------------------
+
+
+@pytest.mark.parametrize("case", ANSWERS["cases"], ids=lambda c: c["name"])
+def test_answers(case: dict[str, Any]) -> None:
+    view = checks.batch_view(
+        header=b64(case["header_b64"]),
+        enc=b64(case["enc_b64"]),
+        epoch=case["epoch"],
+        signing_key=SIGNING[case["signing_key"]],
+    )
+    assert view.batch_id == case["batch_id"] and view.parsed.count == case["count"]
+    key = case["result_key"]
+    private = bytes.fromhex(key["private_hex"])
+    can_open = not needs_xwing(key["suite"])
+    if can_open:
+        assert crypto.derive_key_pair(key["suite"], bytes.fromhex(key["seed_hex"])) == (
+            private,
+            b64(key["public_b64"]),
+        )
+    summaries = {
+        "summary": case["summary"]["json"].encode(),
+        **{name: raw.encode() for name, raw in case["extra_summaries"].items()},
+    }
+    answers = {f"answer-{a['index']}": a["returned_json"].encode() for a in case["answers"]}
+    answers.update({name: raw.encode() for name, raw in case["extra_answers"].items()})
+    summary = summaries["summary"]
+    assert formats.summary_unsigned_bytes(summary) == case["summary"]["unsigned_json"].encode()
+    assert (
+        formats.summary_message(view.batch_id, summary).hex()
+        == case["summary"]["signature_message_hex"]
+    )
+    for answer in case["answers"]:
+        returned = json.loads(answer["returned_json"])
+        stored = json.loads(answer["stored_json"])
+        assert {k: v for k, v in stored.items() if k not in ("v", "state")} == returned
+        info = formats.answer_info(
+            view.batch_id, view.header_hash, answer["index"], case["count"], answer["run"]
+        )
+        assert info.hex() == answer["info_hex"]
+        assert (
+            formats.answer_message(
+                view.batch_id,
+                view.header_hash,
+                answer["index"],
+                case["count"],
+                answer["run"],
+                b64(returned["enc"]),
+                b64(returned["ciphertext"]),
+            ).hex()
+            == answer["signature_message_hex"]
+        )
+        _check_hpke_doc(
+            key["suite"],
+            answer["hpke"],
+            info,
+            b64(returned["ciphertext"]),
+            answer["plaintext"].encode(),
+        )
+        if key["suite"] == formats.SUITE_X25519:
+            kem = crypto._encapsulate_x25519_with(
+                b64(key["public_b64"]), bytes.fromhex(answer["sender_randomness"]["ikm_e_hex"])
+            )
+            assert kem.enc == b64(returned["enc"])
+    for name, doc in case["extra_answers_hpke"].items():
+        extra = json.loads(case["extra_answers"][name])
+        assert doc["enc_b64"] == extra["enc"]
+    for entry in case["client_checks"]:
+        raw_summary = summaries[entry["summary"]]
+        raw_answers = [answers[name] for name in entry["answers"]]
+        expect = entry["expect"]
+        if not can_open and expect.get("check") in (None, 4):
+            answer_set = checks.check_answers(raw_summary, raw_answers, view)[1]
+            refused_by_name(checks.open_answer, answer_set[0], view, private)
+            continue
+        try:
+            opened = checks.check_finished(raw_summary, raw_answers, view, private)
+        except SealedCheckError as exc:
+            got = {"accepted": False, "check": exc.check, "reason": exc.reason}
+            if exc.index is not None:
+                got["index"] = exc.index
+            assert got == expect, entry["variant"]
+            continue
+        assert expect == {"accepted": True}, entry["variant"]
+        assert [o.index for o, _ in opened] == list(range(case["count"]))
+        assert [p for _, p in opened] == [a["plaintext"].encode() for a in case["answers"]]
+
+
+def test_a_summary_signed_for_another_header_is_refused() -> None:
+    # No vector has a summary of this batch id that names another header hash and
+    # verifies; signed here with the test epoch's key, check 1 refuses it by name.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    case = ANSWER_CASES["managed-x25519"]
+    view = checks.batch_view(
+        header=b64(case["header_b64"]),
+        enc=b64(case["enc_b64"]),
+        epoch=case["epoch"],
+        signing_key=SIGNING["epoch"],
+    )
+    value: dict[str, object] = json.loads(case["summary"]["json"])
+    value["header_hash"] = "00" * 32
+    value["sig"] = base64.b64encode(bytes(64)).decode()
+    unsigned = formats.summary_unsigned_bytes(
+        formats.write_one_spelling(value, formats.FINAL_SUMMARY)
+    )
+    seed = bytes.fromhex(EPOCHS["epoch"]["result_signing"]["seed_hex"])
+    signature = Ed25519PrivateKey.from_private_bytes(seed).sign(
+        formats.canonical(formats.LABEL_FINAL, view.batch_id.encode(), formats.sha256(unsigned))
+    )
+    value["sig"] = base64.b64encode(signature).decode()
+    summary = formats.write_one_spelling(value, formats.FINAL_SUMMARY)
+    with pytest.raises(SealedCheckError) as caught:
+        checks.check_summary(summary, view)
+    assert (caught.value.check, caught.value.reason) == (1, "summary_header_hash")
+
+
+@pytest.mark.parametrize("case", ANSWERS["cases"], ids=lambda c: c["name"])
+def test_reads_of_a_finished_job(case: dict[str, Any]) -> None:
+    view = checks.batch_view(
+        header=b64(case["header_b64"]),
+        enc=b64(case["enc_b64"]),
+        epoch=case["epoch"],
+        signing_key=SIGNING[case["signing_key"]],
+    )
+    parts = formats.read_response_parts(case["read_response_json"].encode())
+    assert parts.summary == case["summary"]["json"].encode()
+    assert list(parts.answers) == [a["returned_json"].encode() for a in case["answers"]]
+    moved = case["read_response_out_of_order_json"].encode()
+    assert list(json.loads(moved)) != list(json.loads(case["read_response_json"]))
+    assert formats.read_response_parts(moved) == parts
+    for entry in case["reads_with_a_member_given_twice"]:
+        twice = formats.read_response_parts(entry["json"].encode())
+        try:
+            checks.check_answers(twice.summary, twice.answers, view)
+        except SealedCheckError as exc:
+            assert {"accepted": False, "check": exc.check, "reason": exc.reason} == entry["expect"]
+        else:
+            assert entry["expect"] == {"accepted": True}
+
+
+@pytest.mark.parametrize(
+    "entry", ANSWERS["reads_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+)
+def test_reads_as_received(entry: dict[str, Any]) -> None:
+    case = ANSWER_CASES[entry["case"]]
+    view = checks.batch_view(
+        header=b64(case["header_b64"]),
+        enc=b64(case["enc_b64"]),
+        epoch=case["epoch"],
+        signing_key=SIGNING[case["signing_key"]],
+    )
+    try:
+        parts = formats.read_response_parts(b64(entry["body_b64"]))
+        checks.check_answers(parts.summary, parts.answers, view)
+    except SealedCheckError as exc:
+        got: dict[str, Any] = {"accepted": False, "check": exc.check, "reason": exc.reason}
+    except SealedFormatError as exc:
+        got = {"accepted": False, "reason": exc.reason}
+    else:
+        got = {"accepted": True}
+        assert parts == formats.read_response_parts(case["read_response_json"].encode())
+    assert got == entry["expect"]
+
+
+@pytest.mark.parametrize("entry", ANSWERS["run_names"], ids=lambda e: e["variant"])
+def test_run_names(entry: dict[str, Any]) -> None:
+    try:
+        formats.check_run(entry["run"], allow_empty=False)
+    except SealedFormatError:
+        assert entry["expect"] == {"accepted": False}
+    else:
+        assert entry["expect"] == {"accepted": True}
+
+
+# --- Appendix B's one spelling ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [o for o in vectors("spelling.json")["objects"] if o["object"] in SCHEMAS],
+    ids=lambda o: o["object"],
+)
+def test_spelling(obj: dict[str, Any]) -> None:
+    schema = SCHEMAS[obj["object"]]
+    assert schema.limit == obj["limit"]
+    valid = obj["valid_json"].encode()
+    checked = formats.read_one_spelling(valid, schema)
+    assert formats.write_one_spelling(checked, schema) == valid
+    assert formats.rebuild(json.loads(valid), schema) == valid
+    for variant in obj["invalid"]:
+        assert variant["expect"] == "refused"
+        with pytest.raises(SealedFormatError):
+            formats.read_one_spelling(b64(variant["json_b64"]), schema)
+    with pytest.raises(SealedFormatError) as caught:
+        formats.read_one_spelling(b" " * (schema.limit + 1), schema)
+    assert caught.value.reason == "too_large"
+
+
+# --- the published primitive vectors ------------------------------------------
+
+
+class _Shake128Stream:
+    """A SHAKE128 stream of empty input, read in order (the accumulated form)."""
+
+    def __init__(self, size: int) -> None:
+        self._data = hashlib.shake_128(b"").digest(size)
+        self._position = 0
+
+    def read(self, count: int) -> bytes:
+        out = self._data[self._position : self._position + count]
+        self._position += count
+        assert len(out) == count
+        return out
+
+
+def test_rfc9180_x25519_hkdf_sha256_aes_256_gcm() -> None:
+    (vector,) = vectors("primitives/hpke-rfc9180.json")["vectors"]
+    assert (vector["mode"], vector["kem_id"], vector["kdf_id"], vector["aead_id"]) == (0, 32, 1, 2)
+    suite = formats.SUITE_X25519
+    private, public = crypto.derive_key_pair(suite, bytes.fromhex(vector["ikmR"]))
+    assert (private.hex(), public.hex()) == (vector["skRm"], vector["pkRm"])
+    kem = crypto._encapsulate_x25519_with(public, bytes.fromhex(vector["ikmE"]))
+    assert kem.enc.hex() == vector["enc"]
+    assert crypto.decapsulate(suite, private, kem.enc) == kem.shared_secret
+    info = bytes.fromhex(vector["info"])
+    sender = crypto._sender_from_kem_output(suite, kem, info)
+    recipient = crypto.recipient(suite, private, kem.enc, info)
+    source, sink = _Shake128Stream(1 << 20), hashlib.shake_128()
+    for _ in range(1000):
+        aad = source.read(source.read(1)[0])
+        plaintext = source.read(source.read(1)[0])
+        ciphertext = sender.seal(aad, plaintext)
+        assert recipient.open(aad, ciphertext) == plaintext
+        sink.update(ciphertext)
+    assert sink.digest(16).hex() == vector["encryptions_accumulated"]
+    source, sink = _Shake128Stream(1 << 20), hashlib.shake_128()
+    for length in range(1000):
+        sink.update(sender.export(source.read(source.read(1)[0]), length))
+    assert sink.digest(16).hex() == vector["exports_accumulated"]
+
+
+@pytest.mark.parametrize(
+    "vector", vectors("primitives/hpke-pq.json")["vectors"], ids=lambda v: hex(v["kem_id"])
+)
+def test_hpke_pq(vector: dict[str, Any]) -> None:
+    """ML-KEM-768 alone (KEM 0x0041) and X-Wing (0x647a), from draft-ietf-hpke-pq.
+    The KEM steps use cryptography's ML-KEM-768; the key schedule, the AEAD
+    (AES-128-GCM and ChaCha20-Poly1305 here) and the exports are the SDK's."""
+    kem_id, kdf_id, aead_id = vector["kem_id"], vector["kdf_id"], vector["aead_id"]
+    assert crypto.hpke_suite_id(kem_id, kdf_id, aead_id).hex() == vector["suite_id"]
+    shared = bytes.fromhex(vector["shared_secret"])
+    enc = bytes.fromhex(vector["enc"])
+    ikm_r = bytes.fromhex(vector["ikmR"])
+    if kem_id == crypto.KEM_XWING:
+        assert (
+            crypto._shake256_labeled_derive(
+                crypto.kem_suite_id(kem_id), ikm_r, b"DeriveKeyPair", b"", 32
+            ).hex()
+            == vector["skRm"]
+        )
+        assert enc[1088:] == crypto._x25519_public(bytes.fromhex(vector["ikmE"])[32:])
+        if XWING:
+            private = bytes.fromhex(vector["skRm"])
+            assert crypto.derive_key_pair(formats.SUITE_XWING, ikm_r) == (
+                private,
+                bytes.fromhex(vector["pkRm"]),
+            )
+            assert crypto.decapsulate(formats.SUITE_XWING, private, enc) == shared
+        else:
+            refused_by_name(lambda: crypto.derive_key_pair(formats.SUITE_XWING, ikm_r))
+    else:
+        seed = crypto._shake256_labeled_derive(
+            crypto.kem_suite_id(kem_id), ikm_r, b"DeriveKeyPair", b"", 64
+        )
+        assert seed.hex() == vector["skRm"]
+        if XWING:
+            assert crypto._mlkem_public_from_seed(seed).hex() == vector["pkRm"]
+            assert crypto._mlkem_decapsulate(seed, enc) == shared
+    info = bytes.fromhex(vector["info"])
+    schedule = crypto.key_schedule(kem_id, kdf_id, aead_id, shared, info)
+    assert (schedule.key.hex(), schedule.base_nonce.hex(), schedule.exporter_secret.hex()) == (
+        vector["key"],
+        vector["base_nonce"],
+        vector["exporter_secret"],
+    )
+    sender = crypto.HpkeContext(schedule, aead_id, "sender")
+    recipient = crypto.HpkeContext(schedule, aead_id, "recipient")
+    for encryption in vector["encryptions"]:
+        aad, plaintext = bytes.fromhex(encryption["aad"]), bytes.fromhex(encryption["pt"])
+        ciphertext = sender.seal(aad, plaintext)
+        assert ciphertext.hex() == encryption["ct"]
+        assert recipient.open(aad, ciphertext) == plaintext
+    for export in vector["exports"]:
+        assert (
+            sender.export(bytes.fromhex(export["exporter_context"]), export["L"]).hex()
+            == export["exported_value"]
+        )
+
+
+def test_key_evidence_repr_shows_none_of_it() -> None:
+    evidence = KeyEvidence(b"document", "token", b"list", b"bundle")
+    assert "token" not in repr(evidence) and "list" not in repr(evidence)

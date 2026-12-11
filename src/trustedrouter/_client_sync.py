@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -75,6 +75,9 @@ from trustedrouter.models import (
 
 from ._verified_transport import VerifiedClient, VerifiedTransport
 from .attestation import AttestationPolicy
+
+if TYPE_CHECKING:
+    from trustedrouter.batches import Batches
 
 
 class TrustedRouter:
@@ -980,6 +983,14 @@ class TrustedRouter:
     def trust_release(self, url: str = DEFAULT_TRUST_RELEASE_URL) -> TrustRelease:
         response = _credential_free_request(self._client, "GET", url)
         return TrustRelease.model_validate(_json_or_raise(response))
+
+    @property
+    def batches(self) -> Batches:
+        """Batches: sealed by default (a preview), unsealed on request. See
+        `trustedrouter.batches`."""
+        from trustedrouter.batches import Batches
+
+        return Batches(self)
 
 
 def fetch_trust_release(

@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- `client.batches` (sync and async): batches, sealed by default, as a preview.
+  `create` checks the sealing key, seals every request on this machine to a key
+  held only in attested enclaves, writes a sealed job file and the sealed body
+  before it sends anything, and accepts the batch only on a receipt signed by
+  the key's epoch. `refresh`, `wait`, `results`, `partial_results` and `delete`
+  check the receipt, the signed summary and every signed answer before showing
+  anything. A create whose outcome is not known is sent again byte for byte;
+  the SDK never seals the same requests twice by itself. `create_unsealed`,
+  `retrieve_unsealed` and `delete_unsealed` keep today's unsealed batches.
+- Sealed batches need the `cryptography` package; the X-Wing suite needs a
+  `cryptography` with ML-KEM-768, and X25519 is used otherwise.
+- This build cannot yet check the sealing key's custody list, so `create`
+  refuses to seal (`SealingKeyError`, check 4). Until the gateway accepts
+  sealed creates, it answers one as an unknown field
+  (`SealedBatchesNotTakenError`).
+- The shared sealed batch test vectors of the gateway repository are copied
+  into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`,
+  which fails when the copy is stale.
+
 ## 0.12.0
 
 - Verify AWS Nitro hardware evidence on the inference TLS connection using an

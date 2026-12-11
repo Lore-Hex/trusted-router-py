@@ -500,6 +500,90 @@ For deliberate signature-only inspection, pass `require_bindings=False`. For
 compact receipts whose pinned attestation document is unavailable, separately
 pass `require_attestation=False`; both escape hatches must be explicit.
 
+## Batches: sealed by default (preview)
+
+Every batch says how it is protected, in its `sealed` field:
+
+- `sealed: true`: created sealed; its answers are sealed to the customer. Each
+  request is encrypted on your machine to a key that exists only inside
+  attested gateway enclaves, and each answer comes back encrypted to a result
+  key that the SDK made on your machine and never sent, and signed by the key's
+  epoch.
+- `sealed: false`: an unsealed batch, protected at rest under the held key and
+  readable inside an enclave that holds the epoch.
+- `provider_native: true`: an unsealed batch that was uploaded to a model
+  provider as a file to get the provider's batch price. Never set on a sealed
+  batch.
+
+```python
+def run_a_sealed_batch(client: TrustedRouter) -> None:
+    job = client.batches.create(
+        endpoint="/v1/chat/completions",
+        model="meta-llama/llama-3.3-70b-instruct",
+        requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
+        job_file="orders-2026-12.sealed.json",  # the job is kept here
+    )
+    job.wait(timeout=86_400)
+    for result in job.results():  # verified and opened, in request order
+        print(result.custom_id, result.response, result.error)
+    job.delete()  # removes the answers from the gateway's storage
+
+    job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
+```
+
+**The job file is the job.** `create` writes it, and the sealed body beside it
+(`orders-2026-12.sealed.body`), before it sends anything. It holds the result
+key's private seed in the clear: whoever has the file can read the answers, and
+without it nobody can. Keep it where your secrets live; the SDK never prints the
+seed and never puts it in an error or a log line.
+
+Nothing is shown before it verifies: the receipt, the signed final summary and
+every answer. A create whose outcome is not known (no answer, a `5xx`, an
+unknown key) is sent again, the same bytes, for up to `timeout` seconds; the
+SDK never seals the same requests a second time by itself. If the outcome stays
+unknown, `SealedCreateUncertainError` says that the batch may exist; run
+`create(job_file=...)` alone to send the stored body again, `refresh()` the
+job, or seal the requests again with `replaces=` naming the old job file,
+knowing that a second batch may then run and be charged beside the first.
+
+Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
+suite; otherwise it uses X25519, which loses the protection against a later
+quantum computer for that batch, and nothing else. Sealed batches need the
+`cryptography` package.
+
+This is a preview. This build cannot yet check the sealing key's custody list
+(its fetch from the trust hosts and its Sigstore verification are not built), so
+`create` refuses to seal and sends nothing; no option turns a check off:
+
+```python
+from trustedrouter.batches import SealingKeyError
+
+try:
+    client.batches.create(
+        endpoint="/v1/chat/completions",
+        model="meta-llama/llama-3.3-70b-instruct",
+        requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
+        job_file="preview.sealed.json",
+    )
+except SealingKeyError as exc:
+    print(exc.step, exc.reason)  # 4 custody_list_unverifiable
+```
+
+Until the gateway accepts sealed creates, it answers one as an unknown field,
+which `create` reports as `SealedBatchesNotTakenError`.
+
+Unsealed batches are today's API:
+
+```python
+def run_an_unsealed_batch(client: TrustedRouter) -> None:
+    batch = client.batches.create_unsealed(
+        endpoint="/v1/chat/completions",
+        model="meta-llama/llama-3.3-70b-instruct",
+        requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
+    )
+    print(client.batches.retrieve_unsealed(batch["id"]))
+```
+
 ## Bring your own httpx client
 
 Pass `client=` if you need a custom transport (cert pinning, retries you
