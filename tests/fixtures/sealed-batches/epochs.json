@@ -1,0 +1,74 @@
+{
+ "set": "epochs",
+ "about": "Test epochs, made from a seed and a record as step 1 says under \"Epochs\". Every other set seals to and signs with \"epoch\"; \"other-epoch\" is the other key of the cases that must not verify. An X25519 private key is listed unclamped, as DeriveKeyPair gives it; Go's PrivateKey.Bytes() returns it clamped, and the public key is the same either way.",
+ "epochs": {
+  "epoch": {
+   "seed_hex": "657df28b08998c13f0582d408e4b6f976261b5bebef7207d34aa612b8cd8957a",
+   "record": {
+    "version": 1,
+    "epoch_id": "6dd9e794a611b3d458e9cc1c0eac99d0",
+    "created_at": 1801000000,
+    "seal_not_after": 1801604800,
+    "open_not_after": 1804628800,
+    "rule": "release-list-v1",
+    "genesis_digest": "sha256:749cd436eb4d99f40b807b58d8b069034edb79226feb080ed1655acb9e063de2",
+    "genesis_list_issued_at": 1800996400
+   },
+   "record_canonical_hex": "74727573746564726f757465722d7365616c65642d76312f65706f636800000000080000000000000001000000106dd9e794a611b3d458e9cc1c0eac99d000000008000000006b59144000000008000000006b624ec000000008000000006b9073400000000f72656c656173652d6c6973742d7631000000477368613235363a3734396364343336656234643939663430623830376235386438623036393033346564623739323236666562303830656431363535616362396530363364653200000008000000006b590630",
+   "salt_hex": "e3c459523080918294a92bd6cfbd1df548c88c8671887c72c2cfb5158eb9f35e",
+   "suites": {
+    "x25519-hkdf-sha256-aes-256-gcm": {
+     "derive_ikm_hex": "98fb744d8d78b373ba4efcc5148177458c567626c87b207a81f4fd64d64410d3",
+     "private_hex": "fb76b656acc5f62a303f808c2f93133ae7a4017d6138cfe896d40a65960fa7cd",
+     "public_b64": "XBw1olmwn9uomlseA+lyMGWfmLG1+SRrsSJYRbzJhkA=",
+     "id": "04f49e3b0b197fefaffb2b8fb3e29b02"
+    },
+    "xwing-hkdf-sha256-aes-256-gcm": {
+     "derive_ikm_hex": "9025353f5e6ecfd6178efa4d9f73064ea963643090c89ec7becec3f59e4d6aaa",
+     "private_hex": "037664ccb39d2677b81d25a98dcdb58eb0740e5f4e72caa0f9de40def6231b8a",
+     "public_b64": "lpZWqpptQnddqnMTXfxm8omBzXJKu5zAPIyUsWNVzWB0jsml3+cFqLkmp9SAWAk1JCIsxIYdabY96YQm0qRMj0Zg0nljOMYSOSc+PYtRioWNCnUUSrcO9ztRFIlpxyYIoAZlTsucdtJaMRWVJVRxgquE7QIoLFCs1bhPgLmfC8fLUYgknrFVz8SH1+XDgbW9Y9QNQLkkzvK2DTg6MWp/+ic3nXcTt6VE5TaFdONdwoHNVOt3DHSmrNRKOKsLYGS6xpcJjDpjTZeKqKcquui7LfVgOKu9+XlQ1bFghNYGDbtkhgRNxpidnyfDXvGUA+stvrt+PyaQjymKEGWedqXGa+ca4sxYCcWJzNbBtcwzOJoYMDKTMHx6auMr5bBd13RVlFeKRNrPOTsXDqpv4pYkBSCTsdF7+oZTBrVoa3jIHzADGRBjq4yrumYAhju6XuVVUZhd7lhIbAMB9hAImBwx0zdl5DtPMaHHtdMuGbA4zMS209iqrVirbkTIW3KJBsMzm4uRs9VDJqS5N3u2LbwW/7QTFRNR5/PG/GuTMLiZJvtgoRJ09wMIoCdTeJFkmFBGWiMlopw7ONUDArh4AIp+N9pmsrRDUfON4CYwmUML1eEO6dBhR1yzErWayjuvNsQY0BxWpeOFUuK5thQXMhfKMnoJRmak9nkDUUEA3ns/JWYVA0IpYQmbdNVju6N3OQqHOUyTh9t0EGAnBIg1Wqo01Hpr1Wl52QePerJ50KC2OBZB3OzBlrljzKg6R+GYPutXgSli89prwhV8EiUNbyu9Q9lBkPFaGzeXS5eYQRC45gtn06BCw5ulGsIJzpYTTqMwruV6qSdEuJVaSJpwIiwmJcGRvkxBG+a0TBsOzWuGETA7JJM/oRxabNKHSnOesgSs7YqFrySixnW7A4EEvtcsDBkH05GKs4WcUbGx52t+klAqF1CHDBM0E1KXzZtHfoYXvLkqQfQKUTgfygAhoWBrznjOSOQPbohUBESI5appu+aPejDAcuA7i2MjfjxozZpGKFHDfxd+qBEPHzEgn0cq7Fd9ZUusKDgMF8d3kmYRIHRWe6KTKhlOF/SzUvkhh6pps8gy4wQaTBCQE/QAp7azBkdNNIF/HHmIWRyQzGIjZCcSLGl7yGmfQhphvZEEoWh78MUVF7R3UhmVKCEHRJs11fh8ygTG+nWuSbmynBN+HFcaKLdcScEn+AOHD4Fr5FCPFHLFmLBajMR7SZgP6bURElm+1hjKbltSE2lFk5iEbXdyWWotVISfNlgyI3DOAFbHLMN1LIM5OItX5Fd9ECNCNNiKapU2NvKBrlEC7Fu7NVabNFcLDLSgmKGQfKMNL3spnGtPx4XMwdxqJ3wfvkLGROAuvKwK2+mTB7dUMuwf6jugCaBucgko0vEr0YhsZ/Z+ZFvGNIW/YCKV2fGYfVWQdHOUb+dQq6prVDs6iHSaNZJPjxCvhGFUVrOenKlDuZCOLAMKkaQ6jafBnQMTv4e4iUSiTxayX3DPC5YyoTFMr1bJ3WdVsigXR5dBPJuwgcqVm6uQIe8P4J+FXkr5a+B7rxEExpZsM+XLctp6nsVBDbNjeAVbandUASV9M5U4e3AH8a7WnwVhBEqFqE/n42L2Ig==",
+     "id": "fef9d9045f5ecdd9f6dfaf112270012a"
+    }
+   },
+   "result_signing": {
+    "alg": "Ed25519",
+    "seed_hex": "04ae666003797872b56401e9afe84a3338292189a28d3ec0d1c81735a9ca6cf6",
+    "public_b64": "07JDtBObY02JwSsVM1BjMKt9B125uNvDq54UljUlY/I="
+   }
+  },
+  "other-epoch": {
+   "seed_hex": "14e387b3833e905f305cf42844c9dd8d14c1b94e2946081d0b4d36a17781f7e6",
+   "record": {
+    "version": 1,
+    "epoch_id": "cc3ea423f9b360caed46b5cef62307c7",
+    "created_at": 1801086400,
+    "seal_not_after": 1801691200,
+    "open_not_after": 1804715200,
+    "rule": "release-list-v1",
+    "genesis_digest": "sha256:84429a749f3bd2ad942b0e513f16f36b603065f48ed5439ffb610db8692d927c",
+    "genesis_list_issued_at": 1801082800
+   },
+   "record_canonical_hex": "74727573746564726f757465722d7365616c65642d76312f65706f63680000000008000000000000000100000010cc3ea423f9b360caed46b5cef62307c700000008000000006b5a65c000000008000000006b63a04000000008000000006b91c4c00000000f72656c656173652d6c6973742d7631000000477368613235363a3834343239613734396633626432616439343262306535313366313666333662363033303635663438656435343339666662363130646238363932643932376300000008000000006b5a57b0",
+   "salt_hex": "cbdf4f4d9d8af5e879efb9518fdcf08b085624b430488cb54c14c5d91bdaf246",
+   "suites": {
+    "x25519-hkdf-sha256-aes-256-gcm": {
+     "derive_ikm_hex": "ec27e9d11a7d2faa3d032b3d08683bb86e174d5cfc09dfd8cc46ffc73fa4d0ae",
+     "private_hex": "5e9c9573ad1b1824376adf7878a5df7c92b744eecd2ab6c799470a25074b088a",
+     "public_b64": "Q4/bHmovCVAaHt5dd5dbrKWs5tuehxGF5bI/mZ4KskI=",
+     "id": "7459336f166bf432d2e8325f337da131"
+    },
+    "xwing-hkdf-sha256-aes-256-gcm": {
+     "derive_ikm_hex": "2f35badeb41e37dfeb17c781f8f11c8cc54c3827d2044daffabb29cef88d3d94",
+     "private_hex": "1c8aa6bd0673a2ca5bac9c64bd87c41b022a0687a3a3f095acfca8c6afb20210",
+     "public_b64": "HOh684EvmrCBxxpJpekc8JWXUEA9vuumktjOA/ctX5px2/GQmJEiXMCMtdYFKAcW1jJTq+VVuOJ6PuQbDJcA8ZRfeve08AsBT8Eni1MhkwqlAbA/19SW4dgJ0Tcb03wXintpFiPILpMqLqbLRvJqugdxcbgEELqVO0AkkZJAgwYCSGlUxNwtwWVyf/ZsQWZYf9i90cJyL5hhCQlI0TcB3eOeG9ONoUqyRHrMvPNfLvNuNwRV9kJ282V5tyhb20l6EAs642BjoVUWtyGQcIknOyYkPkXG7mtIThnIcql5Ank/CgAdZMNIZaDOfpcqXJNE+sLCvuqvVoqtlyU98Zhjd7hA1AyBfsgF2JWirSKNYPfF2apzSbV/f9ZFZul+TiOzvaRASeG8vbuchDS/CcwkAKIWMxl9+3Gd7tcbnuOUbKTMOxarOxIwLFZSIfU5MUCXyREJv7ieZ/yuR1ghGukx9kCYLfJAbft31sRuaPmUMfd+y4oQumKMOvlqddynPTiXizFcVYqu3Ee9JSqGywlAJ6UGYdkJlhBz6jmLfksTnrdyx8ongOCYWtE2dgU2ZgFVjqpxSuNz3Wk+yEtNRAaGFnY2mWwMOeReRVBIUoOXLWi4WnDL4do79ym4hoiK+xtaNOMkjjNlxdpPmHOi0VLJ3vATdptl49CbXsB6BNl4mKKi+GSMrpajYXxlrzNYLzFHbGMmlJTFp+MQGTCr3aAAJUFnvajJqeuY4UoHDvtc0YEL6pwqL6kECYS9zqYICzklBfGJVkkkRTSkcJimycN+d6kxrTCpo0a1mUEfLcpILgUN0uRL2FRasNI1zJR330wixewRLhYg1LFG7TFOUmxtW+pMNUCbeANhLhNtvcZJ7Ctsv9Z8buuq1+WOd9BOvaikBSRAQGuF9nF2sictg/Flj7J1gyugsMfJMgOTWARqRLPGnMRp60xW7iwKiQjKYAVwrQcclQajG7s+K4V5JAOwcDoyWwZUgnFMW9ofQowLWGINtdigYgCZlpK44XjBiqiXlkaBlFcbFNeytLV0KGS1LOoNs5gKTkrDpqGFY+G98uq9mfKKI7W4pKQxkdBeHjuVfwiO4xpccpByzmM2meae+6tB2cp8+SoCZfd9nFCbsNdZW6Msjuoc3HkvdsoUjMRUaDkeniCgcuutP+rL4rE8emNsK5UidFW3C3JRa0QGInAY+JLL3BQLw6KixNyrTUaD+cVIuikv3oNP9RmXeNCzc1QpRlBruOyHBNJBAcosrhVrxMe5/5VU4YiyCgsjeCtgfUsukKtUuCMitTqd1EQv5lR0LJZK8kNvYBvAGNOwXwhBLlIQOuZYQ3dLIHBaHrqIu4WsBUyt0jZcOrzG82OAaMy1Aduk8vVvCWZohqqO6yaiA4ayNGN54eAJGnkUM+yU/aASDZC5pZCWg1k5MEWyp2djU7VykDNzfUguCRurszsd5xg+r4gwW4F/v0c0ZFasJPmmWwWAv3XEtgR9i2i2IdhflgYBxVFVCvmp09A3ZgdRW4uj9bBiEvlW3TWra9xWYws9zl0TVBYZmjaxfJOxwmnKzLfJBfWe4TiqBRcXmpVKDV/fEfeL9eIbAEnDxDtgvvYYQCQNWlyFsxvsiAZELg==",
+     "id": "16e3af4ca69b4ff34b5eaed4d03b51c4"
+    }
+   },
+   "result_signing": {
+    "alg": "Ed25519",
+    "seed_hex": "a3bf8c21e8957f34b26c6b7f0643858a0d687125da94f68b863eba8fe0003146",
+    "public_b64": "fUDtrzdc8brQmPTQSjFPpgCctLu9dibmkDh+vXZRZf8="
+   }
+  }
+ }
+}

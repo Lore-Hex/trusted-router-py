@@ -1,0 +1,62 @@
+{
+ "set": "deletion marker",
+ "about": "The marker at deleted/<batch id>.json. It counts only under the name of a well-formed batch id that is also its batch_id. `owner` is 64 zeros when nothing states one.",
+ "markers": [
+  {
+   "name": "deleted/batch_5751a9931cd1224a1cb7f972f8c4ea50.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"owner\",\"at\":1801200000}",
+   "batch_id": "batch_5751a9931cd1224a1cb7f972f8c4ea50",
+   "owner": "1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be",
+   "by": "owner",
+   "at": 1801200000
+  },
+  {
+   "name": "deleted/batch_pool_6ecb7552e59fdcedc69dcd2c59860044.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"age\",\"at\":1802000000}",
+   "batch_id": "batch_pool_6ecb7552e59fdcedc69dcd2c59860044",
+   "owner": "1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be",
+   "by": "age",
+   "at": 1802000000
+  },
+  {
+   "name": "deleted/batch_pool_6ecb7552e59fdcedc69dcd2c59860044.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_pool_6ecb7552e59fdcedc69dcd2c59860044\",\"owner\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"by\":\"age\",\"at\":1802000060}",
+   "batch_id": "batch_pool_6ecb7552e59fdcedc69dcd2c59860044",
+   "owner": "0000000000000000000000000000000000000000000000000000000000000000",
+   "by": "age",
+   "at": 1802000060
+  }
+ ],
+ "markers_that_do_not_count": [
+  {
+   "variant": "under_another_batch_name",
+   "name": "deleted/batch_800c287fd251fa7422710e9aa141e82f.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"owner\",\"at\":1801200000}",
+   "expect": "does_not_count"
+  },
+  {
+   "variant": "under_a_name_outside_deleted",
+   "name": "lost/batch_5751a9931cd1224a1cb7f972f8c4ea50.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"owner\",\"at\":1801200000}",
+   "expect": "does_not_count"
+  },
+  {
+   "variant": "batch_id_not_well_formed",
+   "name": "deleted/batch_ABC.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_ABC\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"owner\",\"at\":1801200000}",
+   "expect": "does_not_count"
+  },
+  {
+   "variant": "by_neither_owner_nor_age",
+   "name": "deleted/batch_5751a9931cd1224a1cb7f972f8c4ea50.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"admin\",\"at\":1801200000}",
+   "expect": "does_not_count"
+  },
+  {
+   "variant": "at_zero",
+   "name": "deleted/batch_5751a9931cd1224a1cb7f972f8c4ea50.json",
+   "json": "{\"v\":1,\"batch_id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"owner\":\"1be3a1582cfef2edce1753adcbeb24f66b7b2fd73a51f7919f4c829354afc9be\",\"by\":\"owner\",\"at\":0}",
+   "expect": "does_not_count"
+  }
+ ]
+}
