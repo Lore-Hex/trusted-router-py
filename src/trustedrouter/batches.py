@@ -25,7 +25,10 @@ with a sealed one.
 it, before it sends anything. It holds the result key's private seed in the
 clear: whoever has the file can read the answers, and without it nobody can.
 Keep it where your secrets live; the SDK never prints the seed and never puts
-it into an error or a log line.
+it into an error or a log line. On Linux and macOS both files are readable by
+their owner only (mode 0600); Windows does not keep that mode, so there they
+take the access rules of their folder: keep them in a folder only you can
+read.
 
 Where the installed ``cryptography`` has ML-KEM-768, the SDK seals with the
 X-Wing suite; otherwise with X25519, which loses the protection against a
@@ -183,6 +186,16 @@ def _check_create_arguments(endpoint: str | None, model: str | None,
         return False
     raise ValueError("a new sealed batch needs endpoint, model and requests; to send a stored "
                      "body again, pass job_file alone")
+
+
+def _check_resend_arguments(pool: object, keep_custom_ids: object, replaces: object) -> None:
+    """Sending a stored body again takes the job file (and ``timeout``,
+    ``result_key``); what only a new batch takes is refused, not ignored."""
+    given = [name for name, value in (("pool", pool), ("keep_custom_ids", keep_custom_ids),
+                                      ("replaces", replaces)) if value is not None]
+    if given:
+        raise ValueError(f"{', '.join(given)} only go with a new batch; to send a stored body "
+                         "again, pass job_file alone")
 
 
 class _SyncDriver:
@@ -381,7 +394,7 @@ class Batches:
         model: str | None = None,
         requests: Iterable[Mapping[str, Any]] | None = None,
         pool: Mapping[str, str] | None = None,
-        keep_custom_ids: bool = True,
+        keep_custom_ids: bool | None = None,
         timeout: float = engine.DEFAULT_CREATE_SECONDS,
         result_key: ExternalResultKey | None = None,
         replaces: str | os.PathLike[str] | None = None,
@@ -395,12 +408,14 @@ class Batches:
         known is sent again, the same bytes, for up to ``timeout`` seconds.
 
         ``job_file`` alone sends a stored body again: the job file of a create
-        whose outcome was not known. ``replaces`` names the job file of a
-        batch whose requests these are, sealed again on the caller's word: a
-        second batch may then run and be charged beside the first.
-        ``keep_custom_ids=False`` leaves the ``custom_id`` list out of the job
-        file. ``pool`` holds the Pool terms (``max_price``, ``finish_within``,
-        and optionally ``on_deadline`` and ``min_privacy``).
+        whose outcome was not known (``pool``, ``keep_custom_ids`` and
+        ``replaces`` go with a new batch only, and are refused there).
+        ``replaces`` names the job file of a batch whose requests these are,
+        sealed again on the caller's word: a second batch may then run and be
+        charged beside the first. The job file keeps the ``custom_id`` list
+        unless ``keep_custom_ids=False``. ``pool`` holds the Pool terms
+        (``max_price``, ``finish_within``, and optionally ``on_deadline`` and
+        ``min_privacy``).
         """
         path = _path(job_file)
         if _check_create_arguments(endpoint, model, requests):
@@ -408,9 +423,11 @@ class Batches:
                 raise ValueError("endpoint, model and requests")
             flow = engine.create(
                 _context(self._client), endpoint=endpoint, model=model, requests=requests,
-                job_file=path, pool=pool, keep_custom_ids=keep_custom_ids, seconds=timeout,
-                external=result_key, replaces=None if replaces is None else _path(replaces))
+                job_file=path, pool=pool, keep_custom_ids=keep_custom_ids is not False,
+                seconds=timeout, external=result_key,
+                replaces=None if replaces is None else _path(replaces))
         else:
+            _check_resend_arguments(pool, keep_custom_ids, replaces)
             flow = engine.resend(_context(self._client), job_file=path, seconds=timeout,
                                  external=result_key)
         self._driver.run(flow)
@@ -465,7 +482,7 @@ class AsyncBatches:
         model: str | None = None,
         requests: Iterable[Mapping[str, Any]] | None = None,
         pool: Mapping[str, str] | None = None,
-        keep_custom_ids: bool = True,
+        keep_custom_ids: bool | None = None,
         timeout: float = engine.DEFAULT_CREATE_SECONDS,
         result_key: ExternalResultKey | None = None,
         replaces: str | os.PathLike[str] | None = None,
@@ -477,9 +494,11 @@ class AsyncBatches:
                 raise ValueError("endpoint, model and requests")
             flow = engine.create(
                 _context(self._client), endpoint=endpoint, model=model, requests=requests,
-                job_file=path, pool=pool, keep_custom_ids=keep_custom_ids, seconds=timeout,
-                external=result_key, replaces=None if replaces is None else _path(replaces))
+                job_file=path, pool=pool, keep_custom_ids=keep_custom_ids is not False,
+                seconds=timeout, external=result_key,
+                replaces=None if replaces is None else _path(replaces))
         else:
+            _check_resend_arguments(pool, keep_custom_ids, replaces)
             flow = engine.resend(_context(self._client), job_file=path, seconds=timeout,
                                  external=result_key)
         await self._driver.run(flow)

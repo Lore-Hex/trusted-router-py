@@ -243,11 +243,21 @@ class StandIn:
         )
         return {"batch_id": job.batch_id, "epoch": job.epoch.id, "reason": reason, "sig": b64(sig)}
 
-    def detail(self, job: Job, plaintext: bytes, *, for_batch: Job | None = None) -> dict[str, Any]:
+    def detail(
+        self,
+        job: Job,
+        plaintext: bytes,
+        *,
+        for_batch: Job | None = None,
+        enc_in_place: bytes | None = None,
+    ) -> dict[str, Any]:
+        """A validation error's sealed detail; ``enc_in_place`` puts other bytes
+        where the KEM's ``enc`` goes, signed over all the same."""
         target = for_batch or job
         info = formats.create_error_info(target.batch_id, formats.header_hash(target.header))
         enc, context = crypto.sender(job.parsed.result_suite, job.parsed.result_public_key, info)
         ciphertext = context.seal(b"", plaintext)
+        enc = enc if enc_in_place is None else enc_in_place
         sig = job.epoch.sign(
             formats.create_error_message(
                 target.batch_id, formats.header_hash(target.header), enc, ciphertext
@@ -270,14 +280,30 @@ class StandIn:
     def run_of(self, job: Job) -> str:
         return self.pool_run if job.parsed.pool is not None else ""
 
-    def answer(self, job: Job, index: int, *, sign_with: Epoch | None = None) -> dict[str, Any]:
-        run = self.run_of(job)
+    def answer(
+        self,
+        job: Job,
+        index: int,
+        *,
+        sign_with: Epoch | None = None,
+        run: str | None = None,
+        plaintext: bytes | None = None,
+        enc_in_place: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Answer ``index`` of ``job``, sealed to its result key and signed. The
+        keywords make one that no enclave makes: signed by another epoch, under
+        another run, of a given plaintext (for an index beyond the count), or
+        with other bytes where the KEM's ``enc`` goes, signed over all the same."""
+        run = self.run_of(job) if run is None else run
         count = job.parsed.count
         hh = formats.header_hash(job.header)
         info = formats.answer_info(job.batch_id, hh, index, count, run)
         public = self.seal_answer_to.get(index, job.parsed.result_public_key)
         enc, context = crypto.sender(job.parsed.result_suite, public, info)
-        ciphertext = context.seal(b"", self.answer_plaintexts(job, index))
+        ciphertext = context.seal(
+            b"", self.answer_plaintexts(job, index) if plaintext is None else plaintext
+        )
+        enc = enc if enc_in_place is None else enc_in_place
         sig = (sign_with or job.epoch).sign(
             formats.answer_message(job.batch_id, hh, index, count, run, enc, ciphertext)
         )

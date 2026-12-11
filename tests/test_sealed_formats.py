@@ -223,7 +223,9 @@ def test_answers_of_the_api_as_stock_parsers_read_them() -> None:
     refused(formats.rebuild, [1], formats.API_SEAL, reason="invalid_value")
     huge = {**json.loads(SUMMARY), "created_at": 10**400}
     refused(formats.rebuild, huge, formats.FINAL_SUMMARY, reason="invalid_value")
-    refused(formats.finished_read_parts, {"sealed": False}, reason="read_answer")
+    refused(formats.finished_read_parts, {"sealed": False}, reason="not_sealed")
+    refused(formats.finished_read_parts, {"final": {}, "results": []}, reason="not_sealed")
+    refused(formats.finished_read_parts, [], reason="read_answer")
     refused(formats.finished_read_parts, {"sealed": True, "final": {}}, reason="read_answer")
     refused(formats.refusal_from_answer, b'{"error":{"code":"x"}}', reason="refusal_answer")
     refused(formats.detail_from_answer, b'{"error":{"code":"x"}}', reason="rejected_answer")
@@ -309,9 +311,45 @@ def test_a_handed_on_answer_is_read_after_a_size_check() -> None:
     raw = json.loads((VECTORS / "receipt-refusal-detail.json").read_bytes())["cases"][0][
         "stored_receipt"
     ]["handed_on_json"].encode()
-    padded = raw[:-1] + b',"x":"' + b"p" * (4096 - len(raw)) + b'"}'
-    assert len(padded) > checks.HANDED_ON_LIMIT
+    padded = raw[:-1] + b',"x":"' + b"p" * (formats.MAX_HANDED_ON_BYTES - len(raw) - 6) + b'"}'
+    assert len(padded) == formats.MAX_HANDED_ON_BYTES + 1
     refused(checks.check_create_reply, padded, _view(), reason="too_large")
+    # At its limit it is read, and its receipt verifies.
+    at_limit = padded.replace(b'"x":"p', b'"x":"', 1)
+    assert len(at_limit) == formats.MAX_HANDED_ON_BYTES
+    assert checks.check_create_reply(at_limit, _view())
+
+
+def test_an_answer_that_does_not_say_sealed_is_true_is_refused() -> None:
+    # The receipt in these verifies; only `sealed` tells them apart. The id is
+    # checked first, as the gateway's own client checks it.
+    case = json.loads((VECTORS / "receipt-refusal-detail.json").read_bytes())["cases"][0]
+    view = _view()
+    assert view.batch_id == case["this_batch"]["batch_id"]
+    handed_on = json.loads(case["stored_receipt"]["handed_on_json"])
+    batch_object = {**handed_on, "status": "validating"}
+    for document in (handed_on, batch_object):
+        assert checks.check_create_reply(json.dumps(document).encode(), view)
+        for sealed in (False, "true", 1, None):
+            changed = {**document, "sealed": sealed}
+            if sealed is None:
+                del changed["sealed"]
+            raw = json.dumps(changed).encode()
+            refused(checks.check_create_reply, raw, view, reason="not_sealed")
+        other_id = {**document, "id": "batch_" + "0" * 32, "sealed": False}
+        raw = json.dumps(other_id).encode()
+        refused(checks.check_create_reply, raw, view, reason="receipt_batch_id")
+
+
+def test_a_409_body_is_read_after_a_size_check() -> None:
+    refusal = json.loads((VECTORS / "receipt-refusal-detail.json").read_bytes())["cases"][0][
+        "refusals"
+    ][0]
+    raw = refusal["answer_409_json"].encode()
+    at_limit = raw[:1] + b" " * (formats.MAX_REFUSAL_ANSWER_BYTES - len(raw)) + raw[1:]
+    assert len(at_limit) == formats.MAX_REFUSAL_ANSWER_BYTES
+    assert formats.refusal_from_answer(at_limit) == refusal["json"].encode()
+    refused(formats.refusal_from_answer, b" " + at_limit, reason="too_large")
 
 
 def test_partial_answers_take_each_answer_on_its_own() -> None:

@@ -16,7 +16,12 @@
 - This build cannot yet check the sealing key's custody list, so `create`
   refuses to seal (`SealingKeyError`, check 4). Until the gateway accepts
   sealed creates, it answers one as an unknown field
-  (`SealedBatchesNotTakenError`).
+  (`SealedBatchesNotTakenError` on a body's first sending; after an attempt
+  whose answer was lost, `SealedCreateUncertainError`, since another instance
+  may have taken it).
+- The job file and the sealed body are written readable by their owner only
+  (mode 0600) on Linux and macOS. Windows does not keep that mode: keep them in
+  a folder only you can read.
 - The shared sealed batch test vectors of the gateway repository are copied
   into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`
   from a commit of the gateway repository (never its working tree), and the

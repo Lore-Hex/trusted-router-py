@@ -239,6 +239,69 @@ def test_a_link_less_filesystem_still_never_replaces(
     assert path.read_bytes() == b"first" and len(list(tmp_path.iterdir())) == 1
 
 
+def test_without_links_the_name_is_taken_in_one_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without hard links the name is taken with O_EXCL. A look for the file
+    # followed by a rename would replace one that appears in between; here a
+    # look would say nothing is there, and the file must stay all the same.
+    def no_links(source: object, target: object) -> None:
+        raise OSError("links are not supported here")
+
+    path = tmp_path / "orders.sealed.json"
+    path.write_bytes(b"another process")
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(Path, "exists", lambda self: False)
+    with pytest.raises(SealedJobFileError) as caught:
+        jobfile.write_new_file(path, b"second")
+    monkeypatch.undo()
+    assert caught.value.reason == "job_file_exists"
+    assert path.read_bytes() == b"another process"
+    assert [p.name for p in tmp_path.iterdir()] == ["orders.sealed.json"]
+
+
+def test_without_links_a_file_that_cannot_be_put_in_place_gives_its_name_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused_os_call(source: object, target: object) -> None:
+        raise OSError("not here")
+
+    monkeypatch.setattr(os, "link", refused_os_call)
+    monkeypatch.setattr(os, "replace", refused_os_call)
+    with pytest.raises(OSError, match="not here"):
+        jobfile.write_new_file(tmp_path / "orders.sealed.json", b"first")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_new_file_whose_writing_fails_leaves_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "orders.sealed.body"
+    with pytest.raises(ValueError, match="stopped"), jobfile.new_file(path) as handle:
+        handle.write(b"part of it")
+        raise ValueError("stopped")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_job_that_would_not_reopen_is_not_encoded() -> None:
+    job = job_of("managed-x25519")
+    assert jobfile.decode_job_file(jobfile.job_file_bytes(job)) == job
+    nameless = dataclasses.replace(
+        job,
+        result_key=jobfile.ResultKeyRecord(
+            job.result_key.suite, job.result_key.public_key, None, ""
+        ),
+    )
+    with pytest.raises(SealedJobFileError) as caught:
+        jobfile.job_file_bytes(nameless)
+    assert caught.value.reason == "job_file_invalid" and "would not reopen" in str(caught.value)
+    with pytest.raises(SealedJobFileError):
+        jobfile.job_file_bytes(dataclasses.replace(job, state="Accepted"))
+    # One that reads back, but as another value, is refused too.
+    listed = dataclasses.replace(job, custom_ids=list(job.custom_ids or ()))  # type: ignore[arg-type]
+    with pytest.raises(SealedJobFileError) as caught:
+        jobfile.job_file_bytes(listed)
+    assert "as it was written" in str(caught.value)
+
+
 def test_the_body_file_sits_beside_the_job_file() -> None:
     assert (
         jobfile.body_file_name(Path("/x/orders-2026-12.sealed.json"))

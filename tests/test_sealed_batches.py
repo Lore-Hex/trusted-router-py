@@ -28,7 +28,9 @@ from sealed_standin import (
     API_KEY,
     NOW,
     ROOT,
+    Answer,
     Checker,
+    Job,
     StandIn,
     error,
     json_response,
@@ -42,10 +44,16 @@ from trustedrouter import (
     TrustedRouter,
     _sealed_crypto,
     _sealed_engine,
+    _sealed_jobfile,
     _sealed_trust,
     _transport,
 )
-from trustedrouter._sealed_formats import SUITE_X25519, SUITE_XWING
+from trustedrouter._sealed_formats import (
+    MAX_CREATE_REPLY_BYTES,
+    MAX_REJECTED_ANSWER_BYTES,
+    SUITE_X25519,
+    SUITE_XWING,
+)
 from trustedrouter._sealed_jobfile import read_job_file
 from trustedrouter.batches import (
     Batches,
@@ -1290,7 +1298,7 @@ def test_a_running_read_whose_receipt_does_not_verify(world: World, tmp_path: Pa
     assert body_path(path).exists()
 
 
-def _ok_with(document: dict[str, object], request: httpx.Request) -> httpx.Response:
+def _ok_with(document: object, request: httpx.Request) -> httpx.Response:
     return json_response(200, document)
 
 
@@ -1298,11 +1306,16 @@ def test_partial_reads_that_are_not_sealed_reads(world: World, tmp_path: Path) -
     job = create(world, tmp_path / "a.sealed.json")
     standin = world.standin
     stored = standin.jobs[job.id]
-    for document in ({"id": job.id, "sealed": False}, {"id": job.id, "sealed": True}):
+    for document, reason in (
+        ({"id": job.id, "sealed": False}, "not_sealed"),
+        ({"id": job.id}, "not_sealed"),
+        ({"id": job.id, "sealed": True}, "read_answer"),
+        ([job.id], "read_answer"),
+    ):
         standin.read_answers.append(functools.partial(_ok_with, document))
         with pytest.raises(SealedFormatError) as caught:
             list(job.partial_results())
-        assert caught.value.reason == "read_answer"
+        assert caught.value.reason == reason
     broken = {**standin.answer(stored, 1), "run": "01-1"}
     standin.read_answers.append(
         lambda r: json_response(
@@ -1393,3 +1406,554 @@ def test_an_unsealed_batch_for_a_private_model_needs_the_verified_transport() ->
             endpoint=ENDPOINT, model="trustedrouter/confidential", requests=REQUESTS
         )
     assert seen == []
+
+
+# --- what alone decides "accepted after all" ------------------------------------
+
+
+def _stored(world: World, index: int = 0) -> Job:
+    """The batch of a create that was sent, as a gateway that took it holds it."""
+    return world.standin.open_create(
+        httpx.Request(
+            "POST",
+            f"{ROOT}/api/beta/batches",
+            content=world.posts()[index],
+            headers={"authorization": f"Bearer {API_KEY}"},
+        )
+    )
+
+
+def _read_signed_by_another_epoch(world: World, job: Job) -> Answer:
+    """A finished read of ``job`` whose summary and every answer another epoch
+    signed: nothing in it verifies under the job's own result-signing key."""
+    standin = world.standin
+    other = standin.epochs["other-epoch"]
+
+    def read(request: httpx.Request) -> httpx.Response:
+        return standin.finished_read(
+            job,
+            summary=standin.summary(job, sign_with=other),
+            answers=[standin.answer(job, i, sign_with=other) for i in range(job.parsed.count)],
+        )
+
+    return read
+
+
+def _partial_read(batch_id: str, results: list[Any], request: httpx.Request) -> httpx.Response:
+    return json_response(
+        200, {"id": batch_id, "status": "expired", "sealed": True, "results": results}
+    )
+
+
+def test_after_a_refusal_a_read_signed_by_another_epoch_proves_nothing(
+    world: World, tmp_path: Path
+) -> None:
+    # The read by id after a verified refusal decides "accepted after all", and
+    # accepting removes the stored body: a summary and answers that verify only
+    # under another epoch's key leave the job refused, with its body.
+    path = tmp_path / "a.sealed.json"
+    standin = world.standin
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        standin.read_answers.append(_read_signed_by_another_epoch(world, job))
+        return json_response(
+            409, {"error": {"code": "sealing_key_expired", "refusal": standin.refusal(job)}}
+        )
+
+    standin.create_answers.append(refuse)
+    with pytest.raises(SealedCreateRefusedError):
+        create(world, path)
+    stored = read_job_file(path)
+    assert (stored.state, stored.receipt) == ("refused", None) and body_path(path).exists()
+    assert standin.read_answers == []  # the read was made, and not believed
+
+
+def test_after_a_refusal_a_signed_summary_accepts_the_job_after_all(
+    world: World, tmp_path: Path
+) -> None:
+    # The other side of the check above: a summary that the job's own epoch
+    # signed proves that the batch exists, whatever one instance refused.
+    path = tmp_path / "a.sealed.json"
+    standin = world.standin
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        standin.read_answers.append(lambda r: standin.finished_read(job, answers=[]))
+        return json_response(
+            409, {"error": {"code": "sealing_key_expired", "refusal": standin.refusal(job)}}
+        )
+
+    standin.create_answers.append(refuse)
+    job = create(world, path)
+    assert job.state == "accepted" and not body_path(path).exists()
+    assert read_job_file(path).refusal is None and standin.read_answers == []
+
+
+def test_reads_by_id_that_are_not_a_sealed_read_prove_nothing(
+    world: World, tmp_path: Path
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    body_path(path).unlink()
+    stored = _stored(world)
+    not_sealed = json.loads(world.standin.finished_read(stored).content)
+    not_sealed["sealed"] = False
+    for answer in (
+        lambda r: httpx.Response(200, content=b"\xff"),
+        functools.partial(_ok_with, not_sealed),
+        lambda r: error(503, "sealing_key_unavailable"),
+    ):
+        world.standin.read_answers.append(answer)
+        with pytest.raises(SealedCreateUncertainError) as caught:
+            world.client().batches.create(job_file=path)
+        assert caught.value.reason == "body_missing"
+    assert read_job_file(path).state == "sealed"
+
+
+def test_a_job_file_that_appears_meanwhile_is_not_replaced(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    write_new_file = _sealed_jobfile.write_new_file
+
+    def another_process_first(target: Path, data: bytes) -> None:
+        target.write_bytes(b"another process")
+        write_new_file(target, data)
+
+    monkeypatch.setattr(_sealed_engine, "write_new_file", another_process_first)
+    with pytest.raises(SealedJobFileError) as caught:
+        create(world, path)
+    assert caught.value.reason == "job_file_exists"
+    assert path.read_bytes() == b"another process" and not body_path(path).exists()
+    assert world.posts() == []
+
+
+def test_a_replaced_batch_read_signed_by_another_epoch_is_not_accepted(
+    world: World, tmp_path: Path
+) -> None:
+    first, second = tmp_path / "first.sealed.json", tmp_path / "second.sealed.json"
+    _uncertain(world, first)
+    job = create(world, second, replaces=first)
+    standin = world.standin
+    old = _stored(world)
+    running = {
+        "id": job.id,
+        "status": "in_progress",
+        "sealed": True,
+        "seal": standin.seal_object(standin.jobs[job.id]),
+    }
+    standin.read_answers.extend(
+        [functools.partial(_ok_with, running), _read_signed_by_another_epoch(world, old)]
+    )
+    status = job.refresh()
+    assert status.replaced is not None and standin.read_answers == []
+    assert (status.replaced.accepted, status.replaced.evidence) == (False, None)
+    assert read_job_file(first).state == "sealed" and body_path(first).exists()
+
+
+def test_with_the_body_gone_a_read_signed_by_another_epoch_proves_nothing(
+    world: World, tmp_path: Path
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    body_path(path).unlink()
+    world.standin.read_answers.append(_read_signed_by_another_epoch(world, _stored(world)))
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        world.client().batches.create(job_file=path)
+    assert caught.value.reason == "body_missing"
+    assert read_job_file(path).state == "sealed" and world.standin.read_answers == []
+
+
+def test_a_forged_partial_answer_alone_for_its_index_is_not_yielded(
+    world: World, tmp_path: Path
+) -> None:
+    # Answer 1 is sealed to the job's result key with its own plaintext, so it
+    # would open; only its signature, by another epoch, tells it apart.
+    job = create(world, tmp_path / "a.sealed.json")
+    standin = world.standin
+    stored = standin.jobs[job.id]
+    other = standin.epochs["other-epoch"]
+    results = [standin.answer(stored, 0), standin.answer(stored, 1, sign_with=other)]
+    standin.read_answers.append(functools.partial(_partial_read, job.id, results))
+    assert [r.index for r in job.partial_results()] == [0]
+
+
+def test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out(
+    world: World, tmp_path: Path
+) -> None:
+    # Each answer here is signed by the job's own epoch over what it says, so
+    # only the index and run filters leave it out.
+    standin = world.standin
+    managed = create(world, tmp_path / "a.sealed.json")
+    stored = standin.jobs[managed.id]
+    beyond = standin.answer(stored, 3, plaintext=b'{"custom_id":"request-3"}')
+    with_a_run = standin.answer(stored, 1, run="9-1")
+    results = [standin.answer(stored, 0), beyond, with_a_run]
+    standin.read_answers.append(functools.partial(_partial_read, managed.id, results))
+    assert [r.index for r in managed.partial_results()] == [0]
+    pool = create(
+        world,
+        tmp_path / "pool.sealed.json",
+        model="trustedrouter/professional",
+        pool={"max_price": "150%", "finish_within": "2d"},
+    )
+    pool_stored = standin.jobs[pool.id]
+    without_a_run = standin.answer(pool_stored, 2, run="")
+    standin.read_answers.append(
+        functools.partial(_partial_read, pool.id, [standin.answer(pool_stored, 0), without_a_run])
+    )
+    assert [r.index for r in pool.partial_results()] == [0]
+
+
+def _enc_of_the_other_length(result_suite: str) -> bytes:
+    """An enc of the length of the suite that is not the result suite."""
+    return bytes(1120 if result_suite == SUITE_X25519 else 32)
+
+
+def test_an_answer_whose_enc_has_another_length_fails_check_3(
+    world: World, tmp_path: Path
+) -> None:
+    # Signed over that enc, it would pass check 3 without the length check and
+    # fail only at check 4; it is refused by name at check 3, and a partial
+    # read leaves it out.
+    job = create(world, tmp_path / "a.sealed.json")
+    standin = world.standin
+    stored = standin.jobs[job.id]
+    wrong = _enc_of_the_other_length(job.result_suite)
+    answers = [
+        standin.answer(stored, 0),
+        standin.answer(stored, 1, enc_in_place=wrong),
+        standin.answer(stored, 2),
+    ]
+    standin.read_answers.append(lambda r: standin.finished_read(stored, answers=answers))
+    with pytest.raises(SealedCheckError) as caught:
+        list(job.results())
+    assert (caught.value.check, caught.value.reason, caught.value.index) == (
+        3,
+        "answer_enc_length",
+        1,
+    )
+    standin.read_answers.append(functools.partial(_partial_read, job.id, answers))
+    assert [r.index for r in job.partial_results()] == [0, 2]
+
+
+def test_a_detail_whose_enc_has_another_length_is_not_shown(world: World, tmp_path: Path) -> None:
+    standin = world.standin
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        wrong = _enc_of_the_other_length(job.parsed.result_suite)
+        detail = standin.detail(job, b'{"index":0,"rule":"x","message":"m"}', enc_in_place=wrong)
+        return json_response(400, {"error": {"code": "sealed_request_rejected", "detail": detail}})
+
+    standin.create_answers.append(reject)
+    with pytest.raises(SealedCreateError) as caught:
+        create(world, tmp_path / "a.sealed.json")
+    assert not isinstance(caught.value, SealedRequestRejectedError)
+    assert caught.value.outcome == "unchecked" and "(detail_enc_length)" in str(caught.value)
+
+
+def test_a_429_to_a_create_is_sent_again(world: World, tmp_path: Path) -> None:
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        return error(429, "rate_limited", headers={"retry-after": "3"})
+
+    world.standin.create_answers.append(rate_limited)
+    job = create(world, tmp_path / "a.sealed.json")
+    assert job.state == "accepted" and len(world.posts()) == 2 and len(set(world.posts())) == 1
+    assert world.pauses == [3.0]
+
+
+# --- after a lost answer, "not taken" says only that one instance said so ------
+
+
+def test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist(
+    world: World, tmp_path: Path
+) -> None:
+    # During the rollout of sealed creates, an instance still at `off` answers
+    # the seal block as an unknown field. The attempt before it may have reached
+    # one that took the batch: nothing says that none was created.
+    path = tmp_path / "a.sealed.json"
+    standin = world.standin
+
+    def stored_then_lost(request: httpx.Request) -> httpx.Response:
+        standin.open_create(request)
+        raise httpx.ReadTimeout("the answer was lost", request=request)
+
+    standin.create_answers.extend([stored_then_lost, unknown_field_seal])
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        create(world, path)
+    message = str(caught.value)
+    assert caught.value.reason == "sealed_batches_not_taken"
+    assert "may exist" in message and "can be removed" not in message
+    assert read_job_file(path).state == "sealed" and body_path(path).exists()
+    assert len(world.posts()) == 2 and len(set(world.posts())) == 1
+    # A later process sending the stored body is told the same: an earlier
+    # process sent it, and its answer did not settle it.
+    standin.create_answers.append(unknown_field_seal)
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        world.client().batches.create(job_file=path)
+    assert "may exist" in str(caught.value) and body_path(path).exists()
+
+
+@pytest.mark.parametrize(
+    "status,later", [(401, True), (403, True), (404, True), (413, True), (400, False)]
+)
+def test_answers_after_which_the_same_bytes_may_go_later(
+    world: World, tmp_path: Path, status: int, later: bool
+) -> None:
+    path = tmp_path / "a.sealed.json"
+
+    def no(request: httpx.Request) -> httpx.Response:
+        return error(status, "no")
+
+    world.standin.create_answers.append(no)
+    with pytest.raises(SealedCreateError) as caught:
+        create(world, path)
+    message = str(caught.value)
+    assert caught.value.outcome == "stopped" and "does not seal again" in message
+    assert ("create(job_file=...) sends the same bytes again" in message) is later
+    assert read_job_file(path).state == "sealed" and body_path(path).exists()
+
+
+# --- pauses, sizes, the job file's writes ---------------------------------------
+
+
+def _unavailable_with(headers: dict[str, str], request: httpx.Request) -> httpx.Response:
+    return error(503, "sealing_key_unavailable", headers=headers)
+
+
+def test_retry_after_is_a_floor_and_never_takes_the_pause_away(
+    world: World, tmp_path: Path
+) -> None:
+    standin = world.standin
+    zero = functools.partial(_unavailable_with, {"retry-after": "0"})
+    tiny = functools.partial(_unavailable_with, {"retry-after-ms": "1"})
+    standin.create_answers.extend([zero] * 3)
+    job = create(world, tmp_path / "a.sealed.json")
+    assert world.pauses == [1.0, 2.0, 4.0]
+    world.pauses.clear()
+    running = {"id": job.id, "status": "in_progress", "sealed": True}
+    standin.read_answers.append(
+        lambda r: json_response(200, running, headers={"retry-after": "0"})
+    )
+    standin.jobs[job.id].ended = True
+    assert job.wait(timeout=600).ended and world.pauses == [2.0]
+    world.pauses.clear()
+    standin.read_answers.extend([tiny] * 2)
+    assert job.refresh().ended and world.pauses == [1.0, 2.0]
+    world.pauses.clear()
+    standin.delete_answers.append(tiny)
+    job.delete()
+    assert world.pauses == [1.0]
+
+
+def _padded(status: int, document: dict[str, Any], size: int) -> httpx.Response:
+    """The answer as JSON with white space after its first brace, to ``size`` bytes."""
+    raw = json.dumps(document, separators=(",", ":")).encode()
+    assert size >= len(raw)
+    return httpx.Response(
+        status,
+        content=raw[:1] + b" " * (size - len(raw)) + raw[1:],
+        headers={"content-type": "application/json"},
+    )
+
+
+def test_a_400_over_its_size_limit_is_refused_unread(world: World, tmp_path: Path) -> None:
+    standin = world.standin
+    plaintext = b'{"index":0,"rule":"x","message":"m"}'
+
+    def rejected(size: int, request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        detail = standin.detail(job, plaintext)
+        return _padded(400, {"error": {"code": "sealed_request_rejected", "detail": detail}}, size)
+
+    standin.create_answers.append(functools.partial(rejected, MAX_REJECTED_ANSWER_BYTES + 1))
+    with pytest.raises(SealedCreateError) as caught:
+        create(world, tmp_path / "a.sealed.json")
+    assert (caught.value.outcome, caught.value.reason) == ("stopped", "too_large")
+    standin.create_answers.append(functools.partial(rejected, MAX_REJECTED_ANSWER_BYTES))
+    with pytest.raises(SealedRequestRejectedError):
+        create(world, tmp_path / "b.sealed.json")
+
+
+def test_a_create_reply_over_its_size_limit_is_refused_unread(
+    world: World, tmp_path: Path
+) -> None:
+    standin = world.standin
+
+    def accepted(size: int, request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        document = {
+            "id": job.batch_id,
+            "object": "batch",
+            "status": "validating",
+            "sealed": True,
+            "seal": standin.seal_object(job),
+        }
+        return _padded(202, document, size)
+
+    standin.create_answers.extend([functools.partial(accepted, MAX_CREATE_REPLY_BYTES + 1)] * 5)
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        create(world, tmp_path / "a.sealed.json", timeout=5)
+    assert "(too_large)" in str(caught.value)
+    standin.create_answers.clear()
+    standin.create_answers.append(functools.partial(accepted, MAX_CREATE_REPLY_BYTES))
+    assert create(world, tmp_path / "b.sealed.json").state == "accepted"
+
+
+def test_a_receipt_another_process_wrote_is_never_moved_back(
+    world: World, tmp_path: Path
+) -> None:
+    # While this process reads the batch after a refusal, another one that
+    # sent the same body gets the receipt and writes it: the job stays accepted.
+    path = tmp_path / "a.sealed.json"
+    standin = world.standin
+
+    def another_process_accepts(job: Job, request: httpx.Request) -> httpx.Response:
+        receipt = base64.b64decode(standin.seal_object(job)["receipt"])
+        _sealed_engine._accept(path, read_job_file(path), receipt)
+        return error(404, "not_found")
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        job = standin.open_create(request)
+        standin.read_answers.append(functools.partial(another_process_accepts, job))
+        return json_response(
+            409, {"error": {"code": "sealing_key_expired", "refusal": standin.refusal(job)}}
+        )
+
+    standin.create_answers.append(refuse)
+    job = create(world, path)
+    stored = read_job_file(path)
+    assert job.state == "accepted" and stored.receipt is not None and stored.refusal is None
+    assert not body_path(path).exists()
+
+
+def test_acceptance_keeps_a_receipt_another_process_wrote(world: World, tmp_path: Path) -> None:
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    standin = world.standin
+    stored = _stored(world)
+    stored.ended = True
+    receipt = base64.b64decode(standin.seal_object(stored)["receipt"])
+    job = world.client().batches.open(path)
+
+    def finished_after_another_process_accepted(request: httpx.Request) -> httpx.Response:
+        _sealed_engine._accept(path, read_job_file(path), receipt)
+        return standin.finished_read(stored)
+
+    standin.read_answers.append(finished_after_another_process_accepted)
+    status = job.refresh()
+    assert (status.ended, status.state) == (True, "accepted")
+    assert read_job_file(path).receipt == receipt
+
+
+def test_a_job_file_that_now_holds_another_batch_is_not_written(
+    world: World, tmp_path: Path
+) -> None:
+    first, second = tmp_path / "a.sealed.json", tmp_path / "b.sealed.json"
+    _uncertain(world, first)
+    stored = _stored(world)
+    stored.ended = True
+    _uncertain(world, second)
+    another = second.read_bytes()
+    job = world.client().batches.open(first)
+
+    def replaced_meanwhile(request: httpx.Request) -> httpx.Response:
+        first.write_bytes(another)
+        return world.standin.finished_read(stored)
+
+    world.standin.read_answers.append(replaced_meanwhile)
+    with pytest.raises(SealedJobFileError) as caught:
+        job.refresh()
+    assert caught.value.reason == "job_file_changed" and first.read_bytes() == another
+
+
+def test_a_job_that_would_not_reopen_is_neither_written_nor_sent(
+    world: World, tmp_path: Path
+) -> None:
+    held = _HeldKey()
+    held.name = ""  # written, a key kept elsewhere under no name never reopens
+    with pytest.raises(SealedJobFileError) as caught:
+        create(world, tmp_path / "a.sealed.json", result_key=held)
+    assert "would not reopen" in str(caught.value)
+    assert world.posts() == [] and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"replaces": "first.sealed.json"},
+        {"pool": {"max_price": "150%", "finish_within": "2d"}},
+        {"keep_custom_ids": False},
+        {"keep_custom_ids": True},
+    ],
+    ids=["replaces", "pool", "keep-false", "keep-true"],
+)
+def test_sending_a_stored_body_again_takes_no_new_batch_arguments(
+    world: World, tmp_path: Path, extra: dict[str, Any]
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    posts = len(world.posts())
+    with pytest.raises(ValueError, match="only go with a new batch"):
+        world.client().batches.create(job_file=path, **extra)
+    assert len(world.posts()) == posts and read_job_file(path).state == "sealed"
+
+
+async def test_async_sending_a_stored_body_again_takes_no_new_batch_arguments(
+    world: World, tmp_path: Path
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    posts = len(world.posts())
+    with pytest.raises(ValueError, match="only go with a new batch"):
+        await world.async_client().batches.create(job_file=path, keep_custom_ids=False)
+    assert len(world.posts()) == posts
+
+
+def test_keep_custom_ids_keeps_them_unless_false(world: World, tmp_path: Path) -> None:
+    create(world, tmp_path / "a.sealed.json", keep_custom_ids=True)
+    create(world, tmp_path / "b.sealed.json", keep_custom_ids=False)
+    assert read_job_file(tmp_path / "a.sealed.json").custom_ids is not None
+    assert read_job_file(tmp_path / "b.sealed.json").custom_ids is None
+
+
+def test_a_context_leaves_the_api_key_out_of_its_repr() -> None:
+    context = _sealed_engine.Context(
+        api_key=API_KEY, checker=Checker(StandIn()), clock=lambda: float(NOW)
+    )
+    assert API_KEY not in repr(context) and "Context(" in repr(context)
+
+
+def test_create_never_holds_the_requests_and_the_body_whole_together(
+    world: World, tmp_path: Path
+) -> None:
+    # Step 4: create seals the requests one after another. Each is written to
+    # the body file as it is sealed and its plaintext dropped; the body is read
+    # back to be sent. So about one body is held at a time, never the requests
+    # and the body together, and never three copies.
+    import tracemalloc
+
+    requests = [{"custom_id": f"r-{i}", "body": {"input": "x" * (256 * 1024)}} for i in range(8)]
+    client = world.client()
+    # A first, small create makes the imports and caches that a first create
+    # makes, so that the measure is of the sealing alone.
+    client.batches.create(
+        endpoint=ENDPOINT, model=MODEL, requests=REQUESTS[:1], job_file=tmp_path / "w.sealed.json"
+    )
+    seen: list[tuple[int, int]] = []
+
+    def on_create(request: httpx.Request) -> None:
+        seen.append((tracemalloc.get_traced_memory()[1], len(request.content)))
+
+    world.standin.on_create = on_create
+    tracemalloc.start()
+    try:
+        client.batches.create(
+            endpoint=ENDPOINT, model=MODEL, requests=requests, job_file=tmp_path / "a.sealed.json"
+        )
+    finally:
+        tracemalloc.stop()
+    peak, body = seen[0]
+    assert peak < 1.5 * body, (peak, body)

@@ -14,6 +14,12 @@ by ``external`` instead; a file holds exactly one of the two.
 
 The body file beside it holds the exact bytes of the create's body, so a
 create whose outcome is not known can be sent again byte for byte.
+
+Both files are created with mode 0600, readable and writable by their owner
+only, where the operating system keeps POSIX modes (Linux, macOS). Windows
+does not: there Python can set only the read-only flag, and a file takes the
+access rules of the folder it is created in. On Windows, keep job files in a
+folder that only you can read, such as one in your user profile.
 """
 
 from __future__ import annotations
@@ -22,10 +28,10 @@ import contextlib
 import json
 import os
 import secrets
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter._sealed_errors import SealedFormatError, SealedJobFileError
@@ -164,8 +170,28 @@ def encode_job_file(job: JobFile) -> bytes:
     return (json.dumps(document, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
 
 
+def job_file_bytes(job: JobFile) -> bytes:
+    """The job file's bytes, read back before they are written: a job that
+    would not reopen as itself (a result key kept elsewhere under an empty
+    name, say) is refused here, before anything is written or sent."""
+    raw = encode_job_file(job)
+    try:
+        reopened = decode_job_file(raw)
+    except SealedJobFileError as exc:
+        raise SealedJobFileError(f"the job file would not reopen ({exc}); it is not written",
+                                 reason=exc.reason) from None
+    if reopened != job:
+        raise SealedJobFileError("the job file would not reopen as it was written; it is not "
+                                 "written", reason="job_file_invalid")
+    return raw
+
+
+def _temporary_name(path: Path) -> Path:
+    return path.parent / f".{path.name}.{secrets.randbits(64):016x}.tmp"
+
+
 def _write_temporary(directory: Path, name: str, data: bytes) -> Path:
-    temporary = directory / f".{name}.{secrets.randbits(64):016x}.tmp"
+    temporary = _temporary_name(directory / name)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FILE_MODE)
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -188,25 +214,58 @@ def _sync_directory(directory: Path) -> None:
             os.close(descriptor)
 
 
-def write_new_file(path: Path, data: bytes) -> None:
-    """Write a file that must not exist yet: under a temporary name, then
-    linked to its name, which fails if anything is there."""
-    temporary = _write_temporary(path.parent, path.name, data)
+def _exists_already(path: Path) -> SealedJobFileError:
+    return SealedJobFileError(f"{path.name} exists already; it is not replaced",
+                              reason="job_file_exists", path=path)
+
+
+def _give_name(temporary: Path, path: Path) -> None:
+    """Gives the written file its name, which fails if anything is there: a
+    hard link, or where the file system has none, the name taken first with
+    O_EXCL and the written file then put in its place. Either way a file
+    that is there, or appears meanwhile, is never replaced."""
     try:
+        os.link(temporary, path)
+    except FileExistsError:
+        raise _exists_already(path) from None
+    except OSError:
         try:
-            os.link(temporary, path)
+            placeholder = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FILE_MODE)
         except FileExistsError:
-            raise SealedJobFileError(f"{path.name} exists already; it is not replaced",
-                                     reason="job_file_exists", path=path) from None
-        except OSError:
-            if path.exists():
-                raise SealedJobFileError(f"{path.name} exists already; it is not replaced",
-                                         reason="job_file_exists", path=path) from None
+            raise _exists_already(path) from None
+        os.close(placeholder)
+        try:
             os.replace(temporary, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            raise
+
+
+@contextlib.contextmanager
+def new_file(path: Path) -> Iterator[BinaryIO]:
+    """A file that must not exist yet, written through the handle this
+    yields: under a temporary name, synced, then given its name, which fails
+    if anything is there. If the block raises, nothing is left at either
+    name."""
+    temporary = _temporary_name(path)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, _FILE_MODE)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            yield handle
+            handle.flush()
+            os.fsync(handle.fileno())
+        _give_name(temporary, path)
     finally:
         with contextlib.suppress(OSError):
             temporary.unlink()
     _sync_directory(path.parent)
+
+
+def write_new_file(path: Path, data: bytes) -> None:
+    """Write a file that must not exist yet (see ``new_file``)."""
+    with new_file(path) as handle:
+        handle.write(data)
 
 
 def write_replacing_file(path: Path, data: bytes) -> None:

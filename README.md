@@ -535,7 +535,10 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 (`orders-2026-12.sealed.body`), before it sends anything. It holds the result
 key's private seed in the clear: whoever has the file can read the answers, and
 without it nobody can. Keep it where your secrets live; the SDK never prints the
-seed and never puts it in an error or a log line.
+seed and never puts it in an error or a log line. On Linux and macOS both files
+are readable by you only (mode 0600). Windows does not keep that mode: there
+they take the access rules of their folder, so keep them in a folder only you
+can read.
 
 Nothing is shown before it verifies: the receipt, the signed final summary and
 every answer. A create whose outcome is not known (no answer, a `5xx`, an
@@ -570,7 +573,10 @@ except SealingKeyError as exc:
 ```
 
 Until the gateway accepts sealed creates, it answers one as an unknown field,
-which `create` reports as `SealedBatchesNotTakenError`.
+which `create` reports as `SealedBatchesNotTakenError` when it was the body's
+first sending. After an attempt whose answer was lost, the same answer says
+only that one instance does not take them, so `create` reports
+`SealedCreateUncertainError` and keeps both files.
 
 Unsealed batches are today's API:
 

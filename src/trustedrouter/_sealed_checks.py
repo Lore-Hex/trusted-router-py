@@ -18,6 +18,8 @@ from trustedrouter._sealed_errors import SealedCheckError, SealedFormatError
 from trustedrouter._sealed_formats import (
     API_SEAL,
     FINAL_SUMMARY,
+    MAX_CREATE_REPLY_BYTES,
+    MAX_HANDED_ON_BYTES,
     RETURNED_ANSWER,
     SEALED_DETAIL,
     SIGNED_REFUSAL,
@@ -96,15 +98,14 @@ def check_batch_object_receipt(document: object, view: BatchView) -> bytes:
     return check_api_seal(seal_from_batch_object(document, view.batch_id), view)
 
 
-HANDED_ON_LIMIT = 4096
-
-
 def check_create_reply(raw: bytes, view: BatchView) -> bytes:
     """A ``200`` or ``202`` reply to a create: the batch object with its
     ``seal`` object, or a stored receipt handed on (``{"id":..,"sealed":true,
-    "seal":{..}}``, at most 4 KiB). Returns the receipt that verified."""
-    document = read_api_answer(raw, limit=None, what="create reply")
-    if isinstance(document, dict) and "status" not in document and len(raw) > HANDED_ON_LIMIT:
+    "seal":{..}}``, at most 4 KiB). Its size is checked before it is parsed;
+    none is longer than a batch object without answers (64 KiB). Returns the
+    receipt that verified."""
+    document = read_api_answer(raw, limit=MAX_CREATE_REPLY_BYTES, what="create reply")
+    if isinstance(document, dict) and "status" not in document and len(raw) > MAX_HANDED_ON_BYTES:
         raise SealedFormatError("too_large", "a handed-on answer exceeds 4096 bytes")
     return check_batch_object_receipt(document, view)
 
@@ -126,15 +127,17 @@ def check_refusal(refusal: bytes, view: BatchView) -> str:
 
 def open_validation_detail(detail: bytes, view: BatchView, result_key: ResultKey
                            ) -> DetailPlaintext:
-    """The detail is shown only when its signature verifies, it opens and its
-    plaintext holds."""
+    """The detail is shown only when its ``enc`` has the result suite's
+    length, its signature verifies, it opens and its plaintext holds."""
     obj = read_one_spelling(detail, SEALED_DETAIL)
     enc = b64decode(obj["enc"], "enc")
     ciphertext = b64decode(obj["ciphertext"], "ciphertext")
     result_suite = view.parsed.result_suite
-    if len(enc) != suite_info(result_suite).enc_bytes or not crypto.ed25519_verify(
-            view.signing_key, b64decode(obj["sig"], "sig"),
-            create_error_message(view.batch_id, view.header_hash, enc, ciphertext)):
+    if len(enc) != suite_info(result_suite).enc_bytes:
+        raise SealedFormatError("detail_enc_length", "the detail's enc is not the result suite's")
+    if not crypto.ed25519_verify(view.signing_key, b64decode(obj["sig"], "sig"),
+                                 create_error_message(view.batch_id, view.header_hash, enc,
+                                                      ciphertext)):
         raise SealedFormatError("detail_signature", "the detail does not verify")
     try:
         info = create_error_info(view.batch_id, view.header_hash)
@@ -229,17 +232,22 @@ def _returned_answer(raw: bytes, position: int, check: int) -> tuple[int, str, b
             b64decode(obj["sig"], "sig"))
 
 
+def _enc_fits(view: BatchView, enc: bytes) -> bool:
+    """An answer's ``enc`` has the result suite's length."""
+    return len(enc) == suite_info(view.parsed.result_suite).enc_bytes
+
+
 def _answer_verifies(view: BatchView, index: int, run: str, enc: bytes, ciphertext: bytes,
                      sig: bytes) -> bool:
-    if len(enc) != suite_info(view.parsed.result_suite).enc_bytes:
-        return False
     return crypto.ed25519_verify(view.signing_key, sig, answer_message(
         view.batch_id, view.header_hash, index, view.parsed.count, run, enc, ciphertext))
 
 
 def check_answers(summary: bytes, answers: Sequence[bytes], view: BatchView
                   ) -> tuple[CheckedSummary, list[CheckedAnswer]]:
-    """Checks 1 to 3 over the whole set, in index order. Nothing is opened."""
+    """Checks 1 to 3 over the whole set, in index order. Nothing is opened.
+    Check 3 takes each answer's run, then its ``enc``'s length, then its
+    signature."""
     checked_summary = check_summary(summary, view)
     parsed = [_returned_answer(raw, position, 2) for position, raw in enumerate(answers)]
     if sorted(answer[0] for answer in parsed) != list(range(view.parsed.count)):
@@ -248,6 +256,8 @@ def check_answers(summary: bytes, answers: Sequence[bytes], view: BatchView
     for index, run, enc, ciphertext, sig in parsed:
         if run != checked_summary.runs[index]:
             raise SealedCheckError(3, "answer_run", index=index)
+        if not _enc_fits(view, enc):
+            raise SealedCheckError(3, "answer_enc_length", index=index)
         if not _answer_verifies(view, index, run, enc, ciphertext, sig):
             raise SealedCheckError(3, "answer_signature", index=index)
         out.append(CheckedAnswer(index, run, enc, ciphertext))
@@ -277,7 +287,10 @@ def check_partial_answers(answers: Sequence[bytes], view: BatchView) -> list[Che
     """The answers of a job given up before it ended, each checked on its
     own: there is no summary, so for a Pool job each answer's own run is
     the one its signature must bind, and of several for an index the first
-    that verifies is taken. Answers that do not verify are left out."""
+    that verifies is taken. An answer is left out when its index is not
+    below the count, when its run is not of the job's kind (a Pool job's
+    answers name a run, a managed job's do not), when its ``enc`` does not
+    have the result suite's length, and when it does not verify."""
     pool = is_pool_batch(view.batch_id)
     chosen: dict[int, CheckedAnswer] = {}
     for position, raw in enumerate(answers):
@@ -285,7 +298,9 @@ def check_partial_answers(answers: Sequence[bytes], view: BatchView) -> list[Che
             index, run, enc, ciphertext, sig = _returned_answer(raw, position, 3)
         except SealedFormatError:
             continue
-        if index >= view.parsed.count or index in chosen or (run == "") == pool:
+        if index >= view.parsed.count:
+            continue
+        if index in chosen or (run == "") == pool or not _enc_fits(view, enc):
             continue
         if _answer_verifies(view, index, run, enc, ciphertext, sig):
             chosen[index] = CheckedAnswer(index, run, enc, ciphertext)

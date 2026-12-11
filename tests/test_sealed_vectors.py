@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -388,6 +389,7 @@ def test_sealing(case: dict[str, Any]) -> None:
         key_id=header.key_id,
         public_key=b64(case["recipient"]["public_b64"]),
     )
+    out = io.BytesIO()
     sealed, record = engine._seal_create_with(
         engine._SealingRandomness(
             header.seal_id, bytes.fromhex(result["seed_hex"]), lambda _suite, _public: kem
@@ -399,8 +401,10 @@ def test_sealing(case: dict[str, Any]) -> None:
         owner=case["owner"],
         result=engine.ResultKeyPlan(result["suite"]),
         pool=body.get("pool"),
+        write=out.write,
     )
-    assert sealed.body.decode() == case["create_body_json"]
+    created_body = out.getvalue()
+    assert created_body.decode() == case["create_body_json"]
     assert sealed.header == info and sealed.enc == kem.enc and sealed.batch_id == case["batch_id"]
     assert record.public_key == b64(result["public_b64"]) and record.private_seed is not None
     assert (
@@ -409,7 +413,7 @@ def test_sealing(case: dict[str, Any]) -> None:
         ).decode()
         == case["seal_block_json"]
     )
-    created = formats.parse_sealed_create(sealed.body)
+    created = formats.parse_sealed_create(created_body)
     assert created.seal.enc == kem.enc and created.requests == tuple(
         b64(r["ciphertext_b64"]) for r in case["requests"]
     )
@@ -664,7 +668,9 @@ def test_validation_details(case: dict[str, Any]) -> None:
     for entry in detail["details_that_must_not_be_shown"]:
         view = this if entry["checked_by"] == "this_batch" else other
         expected = {"accepted": False, "reason": entry["expect"]["reason"]}
-        if not can_open and expected["reason"] != "detail_signature":
+        # Only what comes after the KEM step needs X-Wing: the opening and the
+        # plaintext. The enc's length and the signature are checked without it.
+        if not can_open and expected["reason"] in ("detail_open", "detail_plaintext"):
             refused_by_name(
                 checks.open_validation_detail, entry["detail_json"].encode(), view, private
             )

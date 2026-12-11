@@ -99,6 +99,9 @@ MAX_DETAIL_MESSAGE_BYTES: Final = 4096
 MAX_SUMMARY_BYTES: Final = 4 * 1024 * 1024
 MAX_RETURNED_ANSWER_BYTES: Final = 256 * 1024 * 1024
 MAX_HANDED_ON_BYTES: Final = 4096
+# The reply to a create is a batch object without answers, or a handed-on
+# receipt (4 KiB); none is longer, and a longer one is refused unread.
+MAX_CREATE_REPLY_BYTES: Final = 64 * 1024
 MAX_REFUSAL_ANSWER_BYTES: Final = 4096
 REFUSAL_ANSWER_CODE: Final = "sealing_key_expired"
 REJECTED_ANSWER_CODE: Final = "sealed_request_rejected"
@@ -965,10 +968,12 @@ def detail_from_answer(raw: bytes) -> bytes:
 def seal_from_batch_object(document: object, batch_id: str) -> bytes:
     """The ``seal`` object of a batch object of this batch id (the reply to a
     create, a read of a running job, a stored receipt handed on), written in
-    its one spelling."""
-    if (not isinstance(document, dict) or document.get("id") != batch_id
-            or document.get("sealed") is not True):
-        raise SealedFormatError("receipt_batch_id", "not an answer about this sealed batch")
+    its one spelling. Its id is checked first, then that it says ``sealed``
+    is true."""
+    if not isinstance(document, dict) or document.get("id") != batch_id:
+        raise SealedFormatError("receipt_batch_id", "not an answer about this batch")
+    if document.get("sealed") is not True:
+        raise SealedFormatError("not_sealed", "the answer does not say that the batch is sealed")
     return rebuild(document.get("seal"), API_SEAL)
 
 
@@ -989,8 +994,10 @@ class FinishedRead:
 
 
 def finished_read_parts(document: object) -> FinishedRead:
-    if not isinstance(document, dict) or document.get("sealed") is not True:
-        raise SealedFormatError("read_answer", "not a read of a sealed batch")
+    if not isinstance(document, dict):
+        raise SealedFormatError("read_answer", "not a read of a batch")
+    if document.get("sealed") is not True:
+        raise SealedFormatError("not_sealed", "the read does not say that the batch is sealed")
     final, results = document.get("final"), document.get("results")
     if not isinstance(final, dict) or not isinstance(results, list):
         raise SealedFormatError("read_answer", "final and results")
