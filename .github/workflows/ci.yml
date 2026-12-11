@@ -41,3 +41,34 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           if-no-files-found: ignore
+
+  xwing:
+    # The sealed batch tests with cryptography 50.0.2, the version the
+    # gateway's CI uses. Its ML-KEM-768 lets them check every X-Wing vector,
+    # which the locked cryptography (without ML-KEM-768) checks only as the
+    # SDK's refusal of X-Wing by name. uv.lock and the SDK's dependencies stay
+    # as they are: this job swaps cryptography in its own environment, by
+    # hash, and TRUSTEDROUTER_TEST_XWING=required fails any X-Wing step that
+    # would fall back to the refusal (tests/sealed_xwing.py).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - run: uv sync --group dev --python 3.13
+      - run: uv pip install --no-deps --require-hashes -r .github/xwing-test-requirements.txt
+      - name: cryptography is 50.0.2, with ML-KEM-768
+        run: >-
+          uv run --no-sync python -c "import cryptography;
+          from trustedrouter import _sealed_crypto;
+          assert cryptography.__version__ == '50.0.2', cryptography.__version__;
+          assert _sealed_crypto.xwing_supported()"
+      - name: The sealed batch tests, every X-Wing step required
+        env:
+          TRUSTEDROUTER_TEST_XWING: required
+        run: >-
+          uv run --no-sync pytest -o addopts= --no-cov
+          tests/test_sealed_vectors.py tests/test_sealed_formats.py
+          tests/test_sealed_jobfile.py tests/test_sealed_batches.py
+          tests/test_sealed_trust.py

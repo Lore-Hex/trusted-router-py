@@ -14,6 +14,8 @@ import pytest
 
 pytest.importorskip("cryptography")
 
+from sealed_xwing import xwing_here
+
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_formats as formats
 from trustedrouter import _sealed_jobfile as jobfile
@@ -81,7 +83,7 @@ def refused(raw: bytes, reason: str = "job_file_invalid") -> SealedJobFileError:
 
 @pytest.mark.parametrize("name", sorted(ANSWERS))
 def test_a_job_file_in_each_state_reads_back(name: str) -> None:
-    if ANSWERS[name]["result_key"]["suite"] == formats.SUITE_XWING and not crypto.xwing_supported():
+    if ANSWERS[name]["result_key"]["suite"] == formats.SUITE_XWING and not xwing_here():
         with pytest.raises(SealedCryptoUnavailableError):
             jobfile.decode_job_file(jobfile.encode_job_file(job_of(name)))
         return
@@ -102,7 +104,7 @@ def test_a_file_whose_seed_does_not_give_its_public_key_is_refused(name: str) ->
     seed = bytearray(b64(document["result_key"]["private_seed"]))
     seed[0] ^= 1
     document["result_key"]["private_seed"] = base64.b64encode(bytes(seed)).decode()
-    if ANSWERS[name]["result_key"]["suite"] == formats.SUITE_XWING and not crypto.xwing_supported():
+    if ANSWERS[name]["result_key"]["suite"] == formats.SUITE_XWING and not xwing_here():
         with pytest.raises(SealedCryptoUnavailableError):
             jobfile.decode_job_file(encoded(document))
         return
@@ -115,7 +117,7 @@ def test_the_seed_is_the_suites_derive_key_pair_input() -> None:
     # The result key of every vector case is DeriveKeyPair(seed) of its suite.
     for case in ANSWERS.values():
         key = case["result_key"]
-        if key["suite"] == formats.SUITE_XWING and not crypto.xwing_supported():
+        if key["suite"] == formats.SUITE_XWING and not xwing_here():
             continue
         assert crypto.derive_key_pair(key["suite"], bytes.fromhex(key["seed_hex"])) == (
             bytes.fromhex(key["private_hex"]),

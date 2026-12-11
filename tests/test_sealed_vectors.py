@@ -5,7 +5,8 @@ scripts/sync_sealed_vectors.py. Every file and every set in it is either run
 below or named in NOT_RUN with the reason; a set the inventory does not know
 fails the build. Where this Python's cryptography has no ML-KEM-768, the
 X-Wing steps that need it are checked as the SDK's refusal of X-Wing by name,
-and every other step of those cases still runs.
+and every other step of those cases still runs; CI's X-Wing job runs them all
+(tests/sealed_xwing.py).
 """
 
 from __future__ import annotations
@@ -35,9 +36,10 @@ from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence
 
 pytest.importorskip("cryptography")
 
+from sealed_xwing import XWING_REQUIRED, xwing_here
+
 VECTORS = Path(__file__).parent / "fixtures" / "sealed-batches"
 RECORD = Path(__file__).parent / "fixtures" / "sealed-batches.source.json"
-XWING = crypto.xwing_supported()
 
 # Every set of every file, and what the SDK does with it.
 RUN = {
@@ -90,7 +92,15 @@ SIGNING = {name: b64(e["result_signing"]["public_b64"]) for name, e in EPOCHS.it
 
 
 def needs_xwing(suite: str) -> bool:
-    return suite == formats.SUITE_XWING and not XWING
+    """An X-Wing step that this Python cannot take: it is checked as the
+    SDK's refusal of X-Wing by name (in CI's X-Wing job, the test fails)."""
+    return suite == formats.SUITE_XWING and not xwing_here()
+
+
+def test_the_xwing_job_has_ml_kem() -> None:
+    # Under TRUSTEDROUTER_TEST_XWING=required no X-Wing step may fall back to
+    # the refusal by name; this says so even if no case reached one.
+    assert crypto.xwing_supported() or not XWING_REQUIRED
 
 
 def refused_by_name(call: Callable[..., object], *args: object) -> None:
@@ -341,7 +351,7 @@ def _kem_output(case: dict[str, Any]) -> crypto.KemOutput:
     )
     assert enc[1088:] == crypto._x25519_public(ikm_e[32:])
     private = bytes.fromhex(recipient["private_hex"])
-    if XWING:
+    if xwing_here():
         assert crypto.decapsulate(formats.SUITE_XWING, private, enc) == shared
     else:
         refused_by_name(lambda: crypto.decapsulate(formats.SUITE_XWING, private, enc))
@@ -1002,7 +1012,7 @@ def test_hpke_pq(vector: dict[str, Any]) -> None:
             == vector["skRm"]
         )
         assert enc[1088:] == crypto._x25519_public(bytes.fromhex(vector["ikmE"])[32:])
-        if XWING:
+        if xwing_here():
             private = bytes.fromhex(vector["skRm"])
             assert crypto.derive_key_pair(formats.SUITE_XWING, ikm_r) == (
                 private,
@@ -1016,7 +1026,7 @@ def test_hpke_pq(vector: dict[str, Any]) -> None:
             crypto.kem_suite_id(kem_id), ikm_r, b"DeriveKeyPair", b"", 64
         )
         assert seed.hex() == vector["skRm"]
-        if XWING:
+        if xwing_here():
             assert crypto._mlkem_public_from_seed(seed).hex() == vector["pkRm"]
             assert crypto._mlkem_decapsulate(seed, enc) == shared
     info = bytes.fromhex(vector["info"])

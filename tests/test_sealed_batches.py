@@ -36,6 +36,7 @@ from sealed_standin import (
     json_response,
     unknown_field_seal,
 )
+from sealed_xwing import xwing_here
 
 import trustedrouter
 import trustedrouter.batches as batches_module
@@ -170,7 +171,7 @@ def test_create_writes_the_job_and_its_body_before_it_sends(world: World, tmp_pa
     opened = world.standin.jobs[job.id].requests
     assert [json.loads(r) for r in opened] == REQUESTS
     assert world.key_fetches() == 1 and len(world.posts()) == 1
-    expected_suite = SUITE_XWING if _sealed_crypto.xwing_supported() else SUITE_X25519
+    expected_suite = SUITE_XWING if xwing_here() else SUITE_X25519
     assert (job.suite, job.result_suite) == (expected_suite, expected_suite)
 
 

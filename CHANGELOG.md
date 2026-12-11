@@ -25,7 +25,8 @@
 - The shared sealed batch test vectors of the gateway repository are copied
   into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`
   from a commit of the gateway repository (never its working tree), and the
-  check fails when the copy is stale.
+  check fails when the copy is stale. A CI job runs the sealed tests with
+  cryptography 50.0.2 and checks every X-Wing vector.
 
 ## 0.12.0
 
