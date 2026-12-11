@@ -704,6 +704,14 @@ def test_detail_plaintexts(entry: dict[str, Any]) -> None:
     }
 
 
+# Each answer's size limit, by kind (step 3).
+ANSWER_LIMITS = {
+    "409": formats.MAX_REFUSAL_ANSWER_BYTES,
+    "handed_on": formats.MAX_HANDED_ON_BYTES,
+    "400": formats.MAX_REJECTED_ANSWER_BYTES,
+}
+
+
 @pytest.mark.parametrize(
     "entry", DETAILS["answers_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
 )
@@ -727,10 +735,21 @@ def test_answers_as_received(entry: dict[str, Any]) -> None:
         got = _outcome(opened)
     assert got == entry["expect"]
     if entry["variant"].endswith("size_limit"):
-        assert len(raw) == formats.MAX_REJECTED_ANSWER_BYTES + entry["variant"].startswith(
-            "400_one"
-        )
+        # Each body at its own limit is read; one byte over, it is refused unread.
+        over = "_one_byte_over_" in entry["variant"]
+        assert len(raw) == ANSWER_LIMITS[entry["answer"]] + over
+        assert got == ({"accepted": False, "reason": "too_large"} if over else {"accepted": True})
     assert formats.MAX_REJECTED_ANSWER_BYTES == 16 * 1024 + 54
+
+
+def test_every_answer_kind_has_a_case_at_its_size_limit_and_one_byte_over() -> None:
+    at = {
+        (e["answer"], "_one_byte_over_" in e["variant"])
+        for e in DETAILS["answers_as_received"]
+        if e["variant"].endswith("size_limit")
+    }
+    assert at == {(answer, over) for answer in ANSWER_LIMITS for over in (False, True)}
+    assert ANSWER_LIMITS == {"409": 4096, "handed_on": 4096, "400": 16438}
 
 
 def _check_hpke_doc(
@@ -839,8 +858,9 @@ def test_answers(case: dict[str, Any]) -> None:
 
 
 def test_a_summary_signed_for_another_header_is_refused() -> None:
-    # No vector has a summary of this batch id that names another header hash and
-    # verifies; signed here with the test epoch's key, check 1 refuses it by name.
+    # A second case beside the vectors' summary_of_another_header: a summary of
+    # this batch id that names a header hash of zeros, signed here with the test
+    # epoch's key. Check 1 refuses it by name.
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     case = ANSWER_CASES["managed-x25519"]
