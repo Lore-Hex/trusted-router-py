@@ -899,7 +899,7 @@
   {
     "name": "sealed-files-before-send",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        remove_file(body_path)\n        raise\n    body = body_path.read_bytes()\n    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                            external=external, fresh=True))",
+    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        # The body goes only when its job file did not get its name (another\n        # file took it, say). After an interrupt once the job file has its name,\n        # the two stay: they are a job that create(job_file=...) sends later.\n        if not _holds(job_file, encoded):\n            remove_file(body_path)\n        raise\n    body = body_path.read_bytes()\n    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                            external=external, fresh=True))",
     "after": "    body = body_path.read_bytes()\n    result = yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                             external=external, fresh=True)\n    write_new_file(job_file, encoded)\n    return result",
     "test": "tests/test_sealed_batches.py::test_create_writes_the_job_and_its_body_before_it_sends"
   },
@@ -1169,8 +1169,8 @@
   {
     "name": "sealed-job-file-race-removes-body",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    except BaseException:\n        remove_file(body_path)\n        raise",
-    "after": "    except BaseException:\n        raise",
+    "before": "        if not _holds(job_file, encoded):\n            remove_file(body_path)",
+    "after": "        if False:\n            remove_file(body_path)",
     "test": "tests/test_sealed_batches.py::test_a_job_file_that_appears_meanwhile_is_not_replaced"
   },
   {
@@ -1293,5 +1293,47 @@
     "before": "    if status == 429 or status >= 500:",
     "after": "    if status >= 500:",
     "test": "tests/test_sealed_batches.py::test_a_429_to_a_create_is_sent_again"
+  },
+  {
+    "name": "sealed-refusal-answer-limit",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "MAX_REFUSAL_ANSWER_BYTES: Final = 4096",
+    "after": "MAX_REFUSAL_ANSWER_BYTES: Final = 4097",
+    "test": "tests/test_sealed_vectors.py::test_answers_as_received"
+  },
+  {
+    "name": "sealed-handed-on-limit",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "MAX_HANDED_ON_BYTES: Final = 4096",
+    "after": "MAX_HANDED_ON_BYTES: Final = 4097",
+    "test": "tests/test_sealed_vectors.py::test_answers_as_received"
+  },
+  {
+    "name": "sealed-named-job-file-keeps-its-body",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if not _holds(job_file, encoded):\n            remove_file(body_path)",
+    "after": "        if True:\n            remove_file(body_path)",
+    "test": "tests/test_sealed_batches.py::test_an_interrupt_after_the_job_file_is_named_keeps_its_body"
+  },
+  {
+    "name": "sealed-named-job-file-is-ours",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        return path.read_bytes() == data",
+    "after": "        return path.exists()",
+    "test": "tests/test_sealed_batches.py::test_a_job_file_that_appears_meanwhile_is_not_replaced"
+  },
+  {
+    "name": "sealed-accept-adds-a-later-receipt",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if current.state == \"accepted\" and (receipt is None or current.receipt is not None):",
+    "after": "    if current.state == \"accepted\":",
+    "test": "tests/test_sealed_batches.py::test_a_receipt_verified_later_is_added_to_a_job_accepted_without_one"
+  },
+  {
+    "name": "sealed-unnamed-job-file-takes-its-body",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    except OSError:\n        return False",
+    "after": "    except OSError:\n        return True",
+    "test": "tests/test_sealed_batches.py::test_a_job_file_that_cannot_be_written_takes_its_body_with_it"
   }
 ]
