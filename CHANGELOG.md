@@ -18,8 +18,9 @@
   sealed creates, it answers one as an unknown field
   (`SealedBatchesNotTakenError`).
 - The shared sealed batch test vectors of the gateway repository are copied
-  into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`,
-  which fails when the copy is stale.
+  into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`
+  from a commit of the gateway repository (never its working tree), and the
+  check fails when the copy is stale.
 
 ## 0.12.0
 

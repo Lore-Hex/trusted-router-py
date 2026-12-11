@@ -13,6 +13,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -111,7 +113,7 @@ def test_every_vector_set_is_run_or_named_with_its_reason() -> None:
 
 def test_the_copy_is_the_recorded_one() -> None:
     # A vector changed by hand fails here; scripts/sync_sealed_vectors.py checks
-    # the copy against the gateway's own directory.
+    # the copy against a commit of the gateway repository.
     record = json.loads(RECORD.read_bytes())
     present = {
         p.relative_to(VECTORS).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -122,9 +124,39 @@ def test_the_copy_is_the_recorded_one() -> None:
     assert len(record["commit"]) == 40
 
 
-def test_the_sync_script_finds_a_stale_copy(tmp_path: Path) -> None:
+def _git(cwd: Path, *args: str) -> str:
+    """git in a repository the test makes, with no hooks and no signing."""
+    result = subprocess.run(  # noqa: S603 -- Test-owned git argv, no shell.
+        [  # noqa: S607 -- git from PATH, as the sync script runs it.
+            "git",
+            "-c",
+            "user.name=vectors",
+            "-c",
+            "user.email=vectors@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "init.defaultBranch=main",
+            *args,
+        ],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return result.stdout.strip()
+
+
+def test_the_sync_script_copies_a_commit_and_finds_a_stale_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import runpy
 
+    for name in [n for n in os.environ if n.startswith("GIT_")]:
+        monkeypatch.delenv(name)
     script = runpy.run_path(str(Path(__file__).parents[1] / "scripts/sync_sealed_vectors.py"))
     source = {"a.json": b"1", "primitives/b.json": b"2"}
     assert script["differences"](source, dict(source)) == []
@@ -135,9 +167,38 @@ def test_the_sync_script_finds_a_stale_copy(tmp_path: Path) -> None:
         "no longer in the gateway: c.json"
     ]
     assert script["differences"](source, {**source, "a.json": b"9"}) == ["differs: a.json"]
+
     gateway = tmp_path / "gateway"
-    (gateway / "testdata" / "sealed-batches").mkdir(parents=True)
-    assert script["main"](["--gateway", str(gateway)]) == 1
+    vectors_dir = gateway / "testdata" / "sealed-batches"
+    (vectors_dir / "primitives").mkdir(parents=True)
+    for name, data in source.items():
+        (vectors_dir / name).write_bytes(data)
+    (gateway / "other.txt").write_bytes(b"not a vector")
+    _git(gateway, "init", "-q")
+    _git(gateway, "add", "-A")
+    _git(gateway, "commit", "-q", "-m", "vectors")
+    commit = _git(gateway, "rev-parse", "HEAD")
+    # What is not committed is never copied: the vectors are read from the
+    # commit, not from the working tree.
+    (vectors_dir / "a.json").write_bytes(b"changed, not committed")
+    (vectors_dir / "c.json").write_bytes(b"added, not committed")
+    copy, record = tmp_path / "copy", tmp_path / "record.json"
+
+    def sync(*, write: bool, ref: str = "HEAD") -> int:
+        status: int = script["sync"](gateway, ref, copy=copy, record_path=record, write=write)
+        return status
+
+    assert sync(write=False) == 1  # there is no copy yet
+    assert sync(write=True) == 0
+    assert script["files"](copy) == source
+    document = json.loads(record.read_bytes())
+    assert document["commit"] == commit
+    assert document["files"] == {n: hashlib.sha256(d).hexdigest() for n, d in source.items()}
+    assert sync(write=False) == 0
+    (copy / "a.json").write_bytes(b"9")
+    assert sync(write=False) == 1
+    with pytest.raises(SystemExit):
+        sync(write=False, ref="no-such-ref")
 
 
 # --- epochs: DeriveKeyPair, key ids, the result-signing key -------------------

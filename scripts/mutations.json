@@ -1007,5 +1007,12 @@
     "before": "    private = _shake256_labeled_derive(suite_id, ikm, b\"DeriveKeyPair\", b\"\", 32)",
     "after": "    private = _shake256_labeled_derive(suite_id, ikm, b\"DeriveKeyPair1\", b\"\", 32)",
     "test": "tests/test_sealed_formats.py::test_xwing_composition"
+  },
+  {
+    "name": "sealed-sync-reads-the-commit",
+    "file": "scripts/sync_sealed_vectors.py",
+    "before": "        out[path[len(SOURCE) + 1:]] = git(gateway, \"show\", f\"{commit}:{path}\")",
+    "after": "        out[path[len(SOURCE) + 1:]] = (gateway / path).read_bytes()",
+    "test": "tests/test_sealed_vectors.py::test_the_sync_script_copies_a_commit_and_finds_a_stale_copy"
   }
 ]

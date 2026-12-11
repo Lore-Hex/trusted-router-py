@@ -90,8 +90,8 @@ not verify).
 | `epochs.json` | | The two test epochs: seed, record, its canonical bytes, the derived key pairs and key ids, the result-signing key |
 | `header-and-id.json` | Header and id | For six cases (managed and Pool, both suites, one with the sealing suite and the result suite different, and a Pool case whose runs' names sort in another order than their first items): the inputs, the `pool` block, the header bytes, header hash, `enc` and batch id; and header inputs that must be refused |
 | `sealing.json` | Sealing | The recipient key pair, the sender randomness, the key schedule, each request's plaintext, additional data, nonce and ciphertext, the `seal` block and the whole create body; twelve bodies per case that are read but must not open (another owner, endpoint, model, count, result key, `pool` block, `enc`; a request left out with the count lowered, a request left out with the count kept by repeating another, requests moved, a request repeated, a byte changed), each with the index that fails first; and `bodies_that_are_refused`, creates refused before anything is opened (fields out of order, a field name in another case, an unknown or a duplicate field, a mix of kinds in `requests`, an escape in a request, white space in the `seal` block, no requests, a count that differs from the requests, and result keys that the suite cannot seal to) |
-| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on (also with its members in another order), and handed-on answers that must not be accepted; a 409 body and a handed-on answer with a member given twice; the body of `400 sealed_request_rejected` (`answer_400_json`, also with its members in another order); `answers_as_received`, the 409 body, the handed-on answer and the 400 body as a client may receive them; a signed refusal for each reason, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule); and `detail_plaintexts`, plaintexts of a detail as a JSON parser reads them |
-| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, key schedules, signature inputs and the answers as returned), the final summary, a whole read of the finished job (`read_response_json`; `read_response_out_of_order_json` with its members in another order; `reads_with_a_member_given_twice`; `reads_as_received`, the read as a client may receive it), and `client_checks`: the valid set, the same set in another order (accepted too), and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, of another epoch, with another count, with a `kept` that does not fit the job; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number; and `run_names`, names of a Pool run that a reader reads and refuses, at the bound of int64's range |
+| `receipt-refusal-detail.json` | Receipt, refusal, detail | The receipt and ones that must not verify (another id, another header, another key, a refusal's signature); the `seal` object of the reply; the stored receipt at `accepted/<id>.json` as an instance without the epoch hands it on (also with its members in another order), and handed-on answers that must not be accepted; a 409 body and a handed-on answer with a member given twice; the body of `400 sealed_request_rejected` (`answer_400_json`, also with its members in another order); `answers_as_received`, the 409 body, the handed-on answer and the 400 body as a client may receive them (another member, which is ignored, among them); a signed refusal for each reason, with the body of its `409` (also with its members in another order) and the job file's `refusal`, and refusals that must not verify or be accepted; a validation error's sealed detail with its plaintext, and details that must not be shown (the same detail under another batch, a changed byte, another batch's detail, plaintexts that break a rule); and `detail_plaintexts`, plaintexts of a detail as a JSON parser reads them |
+| `answers.json` | Answers | The result key pair, the stored answers (with their names, infos, key schedules, signature inputs and the answers as returned), the final summary, a whole read of the finished job (`read_response_json`; `read_response_out_of_order_json` with its members in another order; `reads_with_a_member_given_twice`; `reads_as_received`, the read as a client may receive it, another member among them), and `client_checks`: the valid set, the same set in another order (accepted too), and for each rule of "What the client checks" sets that break only that rule (a summary signed by another key, changed after signing, of another batch, of another epoch, with another count, with a `kept` that does not fit the job; a shortened set, a repeated answer; an answer of another batch, of another index, of another run, with a changed byte; an answer that does not open). `check` is the rule's number; and `run_names`, names of a Pool run that a reader reads and refuses, at the bound of int64's range |
 | `deletion-marker.json` | (step 3) | Markers by `owner` and by `age`, one with an owner of 64 zeros, and markers that do not count (under another name, a malformed id, another `by`, `at` 0) |
 | `spelling.json` | (Appendix B) | For each JSON object of Appendix C's table, its valid bytes and the variants a reader refuses: white space, a trailing new line, an unknown, duplicate or missing field, fields out of order, upper-case hex, base64 without its padding or not canonical, an integer with a leading zero, above 2^53, negative or with a fraction or exponent (on the first integer that is not a constant), an escape, a byte that is not ASCII |
 | `primitives/hpke-rfc9180.json` | | Published: RFC 9180's vector for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, in the accumulated form of Go 1.26.12's `src/crypto/hpke/testdata/rfc9180.json`, with the accumulation written out |
@@ -230,30 +230,31 @@ the vectors follow these decisions, and the design documents state them:
     fails FIPS 203's modulus check, and an X-Wing key whose X25519 half is
     of small order. `bodies_that_are_refused` has a create for each.
 18. **Answers of the API are ordinary JSON.** Every answer a client
-    receives (the body of `409 sealing_key_expired`, a stored receipt
-    handed on, a read of a finished job, and the others) is read as stock
-    JSON parsers read it: members in any order, white space as today's,
-    and of a member given twice the last. Only an object that a client
-    hashes or verifies is written again, from the parsed members, in its
-    one spelling: the `seal` object, the refusal, the summary and each
-    answer. So a member given twice cannot change what verifies; stored
-    bytes read in their one spelling still refuse one.
-    `answer_409_out_of_order_json`, `handed_on_out_of_order_json` and
-    `read_response_out_of_order_json` are such answers with the members of
-    every object in reverse order and white space.
-    `answers_with_a_member_given_twice` (the 409 body's `reason`, the
-    handed-on answer's `receipt`) and `reads_with_a_member_given_twice`
-    (the summary's `created_at`) give a member twice: last right, which is
+    receives (the body of `409 sealing_key_expired`, a stored receipt handed
+    on, a read of a finished job, and the others) is read as stock JSON
+    parsers read it: members in any order, white space as today's, and of a
+    member given twice the last. Only an object that a client hashes or
+    verifies is written again, from the parsed members, in its one spelling:
+    the `seal` object, the refusal, the summary and each answer. So a member
+    given twice cannot change what verifies; stored bytes read in their one
+    spelling still refuse one. `answer_409_out_of_order_json`,
+    `handed_on_out_of_order_json` and `read_response_out_of_order_json` are
+    such answers with the members of every object in reverse order and white
+    space. `answers_with_a_member_given_twice` (the 409 body's `reason`, the
+    handed-on answer's `receipt`) and `reads_with_a_member_given_twice` (the
+    summary's `created_at`) give a member twice: last right, which is
     accepted, and last wrong, which the signature refuses. The bytes of an
     answer are valid UTF-8 with no byte order mark, checked before they are
     parsed (JavaScript reads the bytes with a fatal `TextDecoder` with
-    `ignoreBOM: true`, not `response.json()`; Python does not decode them
-    as `utf-8-sig`); member names are compared exactly, after JSON's
-    escapes are read (a Go client does not rely on `encoding/json`'s
-    matching of struct fields, which ignores case); and an integer of an
-    object that is written again is read by its binary64 value and written
-    back as an integer (`3.0` and `0e0` are 3 and 0), a value that is not
-    whole or is outside its range being refused. The body of
+    `ignoreBOM: true`, not `response.json()`; Python decodes them strictly
+    itself, not with `json.loads` on the bytes or `requests`'s `.json()`,
+    which strip a byte order mark); a member other than those shown is
+    ignored, except inside an object that is written again; member names are
+    compared exactly, after JSON's escapes are read (a Go client does not rely
+    on `encoding/json`'s matching of struct fields, which ignores case); and
+    an integer of an object that is written again is read by its binary64
+    value and written back as an integer (`3.0` and `0e0` are 3 and 0), a
+    value that is not whole or is outside its range being refused. The body of
     `400 sealed_request_rejected` is read the same way, its detail written
     again in its one spelling (`answer_400_json`,
     `answer_400_out_of_order_json`). `answers_as_received` and

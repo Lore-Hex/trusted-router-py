@@ -1,6 +1,6 @@
 {
  "set": "receipt, refusal, detail",
- "about": "Ed25519 signatures by the result-signing key of epochs.json's \"epoch\" over the canonical inputs of Appendix C; `signing_key` names an epoch of epochs.json. Each case that must not verify or be accepted changes one thing; `this_batch` and `another_batch` are two batches of the same requests with two seal ids. A signed refusal comes in the body of `409 sealing_key_expired` (answer_409_json), and the sealed job file keeps the base64 of the refusal object's bytes (job_file_refusal_b64). An answer of the API is ordinary JSON: answer_409_out_of_order_json and handed_on_out_of_order_json are the same answers with the members of every object in reverse order and white space, and a client reads the same refusal and the same seal object from them. Of a member given twice the last counts, as stock JSON parsers read it: answers_with_a_member_given_twice has, for the 409 body and the handed-on answer, a member given twice whose last value is the right one (accepted) and one whose last value is wrong (refused by the signature). The body of `400 sealed_request_rejected` is validation_detail's answer_400_json (and answer_400_out_of_order_json). answers_as_received holds, for the cases it names, the 409 body, the handed-on answer and the 400 body as a client may receive them, in body_b64 with what the client makes of each: bytes that are not UTF-8 or begin with a byte order mark (refused), a member name in another case (refused) or with an escape (accepted), and for the 400 body its one spelling, another order, a member given twice and, in the first case, its size limit of 16438 bytes. A validation error's detail is one single-shot HPKE message to the result key (answers.json gives the case's result key) with the batch-create-error info and empty additional data, signed over the hashes of enc and of the ciphertext; `checked_by` names the batch whose header and enc the client holds. detail_plaintexts are plaintexts of a detail as a JSON parser reads them.",
+ "about": "Ed25519 signatures by the result-signing key of epochs.json's \"epoch\" over the canonical inputs of Appendix C; `signing_key` names an epoch of epochs.json. Each case that must not verify or be accepted changes one thing; `this_batch` and `another_batch` are two batches of the same requests with two seal ids. A signed refusal comes in the body of `409 sealing_key_expired` (answer_409_json), and the sealed job file keeps the base64 of the refusal object's bytes (job_file_refusal_b64). An answer of the API is ordinary JSON: answer_409_out_of_order_json and handed_on_out_of_order_json are the same answers with the members of every object in reverse order and white space, and a client reads the same refusal and the same seal object from them. Of a member given twice the last counts, as stock JSON parsers read it: answers_with_a_member_given_twice has, for the 409 body and the handed-on answer, a member given twice whose last value is the right one (accepted) and one whose last value is wrong (refused by the signature). The body of `400 sealed_request_rejected` is validation_detail's answer_400_json (and answer_400_out_of_order_json). answers_as_received holds, for the cases it names, the 409 body, the handed-on answer and the 400 body as a client may receive them, in body_b64 with what the client makes of each: a member other than those shown (accepted: it is ignored), bytes that are not UTF-8 or begin with a byte order mark (refused), a member name in another case (refused) or with an escape (accepted), and for the 400 body its one spelling, another order, a member given twice and, in the first case, its size limit of 16438 bytes. A validation error's detail is one single-shot HPKE message to the result key (answers.json gives the case's result key) with the batch-create-error info and empty additional data, signed over the hashes of enc and of the ciphertext; `checked_by` names the batch whose header and enc the client holds. detail_plaintexts are plaintexts of a detail as a JSON parser reads them.",
  "cases": [
   {
    "name": "managed-x25519",
@@ -2537,6 +2537,15 @@
  ],
  "answers_as_received": [
   {
+   "variant": "409_with_another_member",
+   "answer": "409",
+   "body_b64": "eyJub3RlIjoibSIsImVycm9yIjp7ImNvZGUiOiJzZWFsaW5nX2tleV9leHBpcmVkIiwicmVmdXNhbCI6eyJiYXRjaF9pZCI6ImJhdGNoXzU3NTFhOTkzMWNkMTIyNGExY2I3Zjk3MmY4YzRlYTUwIiwiZXBvY2giOiI2ZGQ5ZTc5NGE2MTFiM2Q0NThlOWNjMWMwZWFjOTlkMCIsInJlYXNvbiI6InNlYWxfd2luZG93X2Nsb3NlZCIsInNpZyI6IjhlSDVpeDdGc1JLWFhlQmNxRDdKQ3FOM1NjRENSWnVXVmM1WFVOMVBXNDBKQkdIOTJyQk9BTERXTWpNb0dNcmhNckRqZFgrTnBGUWJud1E2eURIeUFnPT0ifX19",
+   "expect": {
+    "accepted": true
+   },
+   "case": "managed-x25519"
+  },
+  {
    "variant": "409_with_a_byte_that_is_not_utf8",
    "answer": "409",
    "body_b64": "eyJub3RlIjoi/yIsImVycm9yIjp7ImNvZGUiOiJzZWFsaW5nX2tleV9leHBpcmVkIiwicmVmdXNhbCI6eyJiYXRjaF9pZCI6ImJhdGNoXzU3NTFhOTkzMWNkMTIyNGExY2I3Zjk3MmY4YzRlYTUwIiwiZXBvY2giOiI2ZGQ5ZTc5NGE2MTFiM2Q0NThlOWNjMWMwZWFjOTlkMCIsInJlYXNvbiI6InNlYWxfd2luZG93X2Nsb3NlZCIsInNpZyI6IjhlSDVpeDdGc1JLWFhlQmNxRDdKQ3FOM1NjRENSWnVXVmM1WFVOMVBXNDBKQkdIOTJyQk9BTERXTWpNb0dNcmhNckRqZFgrTnBGUWJud1E2eURIeUFnPT0ifX19",
@@ -2576,6 +2585,15 @@
    "case": "managed-x25519"
   },
   {
+   "variant": "handed_on_with_another_member",
+   "answer": "handed_on",
+   "body_b64": "eyJub3RlIjoibSIsImlkIjoiYmF0Y2hfNTc1MWE5OTMxY2QxMjI0YTFjYjdmOTcyZjhjNGVhNTAiLCJzZWFsZWQiOnRydWUsInNlYWwiOnsiZXBvY2giOiI2ZGQ5ZTc5NGE2MTFiM2Q0NThlOWNjMWMwZWFjOTlkMCIsImhlYWRlcl9oYXNoIjoiNjY3MDMzYTJkNDYxZDQ0YThjYTgwNmYwNTZjYzY1ZjYzZjA1NGZhNTZmNDc2YzNkYzFjNzEwZjYwNmVjOTM1OSIsInJlY2VpcHQiOiJoSzJvdXUwSE9wRHFwQ0xSMFkxSVF5NElld2haUmlGOWJhWEI1SEU5L25HTncxaHU5ODhseUNJMyt1QTJ2SmFQSnVsalBsaytnV2Njc3UwMzhFZDBBZz09In19",
+   "expect": {
+    "accepted": true
+   },
+   "case": "managed-x25519"
+  },
+  {
    "variant": "handed_on_with_a_byte_that_is_not_utf8",
    "answer": "handed_on",
    "body_b64": "eyJub3RlIjoi/yIsImlkIjoiYmF0Y2hfNTc1MWE5OTMxY2QxMjI0YTFjYjdmOTcyZjhjNGVhNTAiLCJzZWFsZWQiOnRydWUsInNlYWwiOnsiZXBvY2giOiI2ZGQ5ZTc5NGE2MTFiM2Q0NThlOWNjMWMwZWFjOTlkMCIsImhlYWRlcl9oYXNoIjoiNjY3MDMzYTJkNDYxZDQ0YThjYTgwNmYwNTZjYzY1ZjYzZjA1NGZhNTZmNDc2YzNkYzFjNzEwZjYwNmVjOTM1OSIsInJlY2VpcHQiOiJoSzJvdXUwSE9wRHFwQ0xSMFkxSVF5NElld2haUmlGOWJhWEI1SEU5L25HTncxaHU5ODhseUNJMyt1QTJ2SmFQSnVsalBsaytnV2Njc3UwMzhFZDBBZz09In19",
@@ -2609,6 +2627,15 @@
    "variant": "handed_on_with_an_escape_in_a_member_name",
    "answer": "handed_on",
    "body_b64": "eyJpZCI6ImJhdGNoXzU3NTFhOTkzMWNkMTIyNGExY2I3Zjk3MmY4YzRlYTUwIiwic2VhbGVkIjp0cnVlLCJzZWFsIjp7ImVwb2NoIjoiNmRkOWU3OTRhNjExYjNkNDU4ZTljYzFjMGVhYzk5ZDAiLCJoZWFkZXJfaGFzaCI6IjY2NzAzM2EyZDQ2MWQ0NGE4Y2E4MDZmMDU2Y2M2NWY2M2YwNTRmYTU2ZjQ3NmMzZGMxYzcxMGY2MDZlYzkzNTkiLCJyZWNcdTAwNjVpcHQiOiJoSzJvdXUwSE9wRHFwQ0xSMFkxSVF5NElld2haUmlGOWJhWEI1SEU5L25HTncxaHU5ODhseUNJMyt1QTJ2SmFQSnVsalBsaytnV2Njc3UwMzhFZDBBZz09In19",
+   "expect": {
+    "accepted": true
+   },
+   "case": "managed-x25519"
+  },
+  {
+   "variant": "400_with_another_member",
+   "answer": "400",
+   "body_b64": "eyJub3RlIjoibSIsImVycm9yIjp7ImNvZGUiOiJzZWFsZWRfcmVxdWVzdF9yZWplY3RlZCIsImRldGFpbCI6eyJlbmMiOiI4aGExU3ZtMGJrMEwyV09TYnh0d0NjVmFNQ3dtdmlSTFpUbllobVV5WFZzPSIsImNpcGhlcnRleHQiOiI2VUFPNWJQQTVTdysyaWNaQVNHdllIZDRvVXk5WGhXeDFOa1hROFVaVllYK1NQS0VLeDhZK2FveURZWVdKYitnYW1LMDUzV3h5aHJnTGZ0MjhTWDlkR2xEL0J1TnJQTkpTS3VPVmowQ0R6dFFIUXJMc01vU1F2YWxwQmF0SlQwbW8zbGRLekU4RVV5bVBEWEFzT2kwRUtDcytEMHFQM01KIiwic2lnIjoidnU3dlpSa1pSd2k1S3I1SHNpZVYzbnRZeDB0NW9TQ09JSGthZWxiUExUSEN3WUpGdWxZdnFhaE44dnU1N0JHKzdnaWtOVUhJcXZIWE9pZGZGZGJDQWc9PSJ9fX0=",
    "expect": {
     "accepted": true
    },
@@ -2710,6 +2737,15 @@
    "case": "managed-x25519"
   },
   {
+   "variant": "409_with_another_member",
+   "answer": "409",
+   "body_b64": "eyJub3RlIjoibSIsImVycm9yIjp7ImNvZGUiOiJzZWFsaW5nX2tleV9leHBpcmVkIiwicmVmdXNhbCI6eyJiYXRjaF9pZCI6ImJhdGNoX3Bvb2xfN2YyMmVjNjViMzY5ZmZjNTY3MDFmZGEzMWU0MDVhZGEiLCJlcG9jaCI6IjZkZDllNzk0YTYxMWIzZDQ1OGU5Y2MxYzBlYWM5OWQwIiwicmVhc29uIjoic2VhbF93aW5kb3dfY2xvc2VkIiwic2lnIjoibk1nbWQxR0FvLzNzY0IxNnhmUkQyRTM1aGF2UmVCMHIyOENOZ1FpcVJnc0Zoc0h0dHZEZjZtdTRydEVHYVhFOEpjcXJiZGlVanhRSVVmOXdWb3ZHQ3c9PSJ9fX0=",
+   "expect": {
+    "accepted": true
+   },
+   "case": "pool-xwing"
+  },
+  {
    "variant": "409_with_a_byte_that_is_not_utf8",
    "answer": "409",
    "body_b64": "eyJub3RlIjoi/yIsImVycm9yIjp7ImNvZGUiOiJzZWFsaW5nX2tleV9leHBpcmVkIiwicmVmdXNhbCI6eyJiYXRjaF9pZCI6ImJhdGNoX3Bvb2xfN2YyMmVjNjViMzY5ZmZjNTY3MDFmZGEzMWU0MDVhZGEiLCJlcG9jaCI6IjZkZDllNzk0YTYxMWIzZDQ1OGU5Y2MxYzBlYWM5OWQwIiwicmVhc29uIjoic2VhbF93aW5kb3dfY2xvc2VkIiwic2lnIjoibk1nbWQxR0FvLzNzY0IxNnhmUkQyRTM1aGF2UmVCMHIyOENOZ1FpcVJnc0Zoc0h0dHZEZjZtdTRydEVHYVhFOEpjcXJiZGlVanhRSVVmOXdWb3ZHQ3c9PSJ9fX0=",
@@ -2749,6 +2785,15 @@
    "case": "pool-xwing"
   },
   {
+   "variant": "handed_on_with_another_member",
+   "answer": "handed_on",
+   "body_b64": "eyJub3RlIjoibSIsImlkIjoiYmF0Y2hfcG9vbF83ZjIyZWM2NWIzNjlmZmM1NjcwMWZkYTMxZTQwNWFkYSIsInNlYWxlZCI6dHJ1ZSwic2VhbCI6eyJlcG9jaCI6IjZkZDllNzk0YTYxMWIzZDQ1OGU5Y2MxYzBlYWM5OWQwIiwiaGVhZGVyX2hhc2giOiI0NDdhNGFjODVjYWIyNmFiYzMxNWIxZGQ1ZjdiYzI5NzBhZTliNzM0ZGYwNjI2YWViZDgxMDY2NDZlZWY0MWM0IiwicmVjZWlwdCI6Iit4QUw2MlZGa1JFL1FZcGlMZ2JydTE1M0dSMVpoK1AvUi81Vko0RXE0b21qR2JTOXRRQ2FQS3FyMWJnVGowN05jRnBsRzA5cHRaNHJlL2oydjFJWkRRPT0ifX0=",
+   "expect": {
+    "accepted": true
+   },
+   "case": "pool-xwing"
+  },
+  {
    "variant": "handed_on_with_a_byte_that_is_not_utf8",
    "answer": "handed_on",
    "body_b64": "eyJub3RlIjoi/yIsImlkIjoiYmF0Y2hfcG9vbF83ZjIyZWM2NWIzNjlmZmM1NjcwMWZkYTMxZTQwNWFkYSIsInNlYWxlZCI6dHJ1ZSwic2VhbCI6eyJlcG9jaCI6IjZkZDllNzk0YTYxMWIzZDQ1OGU5Y2MxYzBlYWM5OWQwIiwiaGVhZGVyX2hhc2giOiI0NDdhNGFjODVjYWIyNmFiYzMxNWIxZGQ1ZjdiYzI5NzBhZTliNzM0ZGYwNjI2YWViZDgxMDY2NDZlZWY0MWM0IiwicmVjZWlwdCI6Iit4QUw2MlZGa1JFL1FZcGlMZ2JydTE1M0dSMVpoK1AvUi81Vko0RXE0b21qR2JTOXRRQ2FQS3FyMWJnVGowN05jRnBsRzA5cHRaNHJlL2oydjFJWkRRPT0ifX0=",
@@ -2782,6 +2827,15 @@
    "variant": "handed_on_with_an_escape_in_a_member_name",
    "answer": "handed_on",
    "body_b64": "eyJpZCI6ImJhdGNoX3Bvb2xfN2YyMmVjNjViMzY5ZmZjNTY3MDFmZGEzMWU0MDVhZGEiLCJzZWFsZWQiOnRydWUsInNlYWwiOnsiZXBvY2giOiI2ZGQ5ZTc5NGE2MTFiM2Q0NThlOWNjMWMwZWFjOTlkMCIsImhlYWRlcl9oYXNoIjoiNDQ3YTRhYzg1Y2FiMjZhYmMzMTViMWRkNWY3YmMyOTcwYWU5YjczNGRmMDYyNmFlYmQ4MTA2NjQ2ZWVmNDFjNCIsInJlY1x1MDA2NWlwdCI6Iit4QUw2MlZGa1JFL1FZcGlMZ2JydTE1M0dSMVpoK1AvUi81Vko0RXE0b21qR2JTOXRRQ2FQS3FyMWJnVGowN05jRnBsRzA5cHRaNHJlL2oydjFJWkRRPT0ifX0=",
+   "expect": {
+    "accepted": true
+   },
+   "case": "pool-xwing"
+  },
+  {
+   "variant": "400_with_another_member",
+   "answer": "400",
+   "body_b64": "eyJub3RlIjoibSIsImVycm9yIjp7ImNvZGUiOiJzZWFsZWRfcmVxdWVzdF9yZWplY3RlZCIsImRldGFpbCI6eyJlbmMiOiJ0OWZITGxleWlqbDlvN3ZzMTB6R2FWc2VGTW1uOVp4TDU2cFR0a2FnOGV2ZnVnZFp3VEFjRFMzdTNvd011Q0Q4c1BSRm9vUmpkeGx0U0I2ZFNvU3hWVkhsSTlNT0hiVHhXSXFOSk9URGV6cnNza095QlIxK0xFS2VUM09wRUVqckZGdTg2K3A0cW13OGxlZG5EZ1RyR3dtY3Y1SUgyQlUwZW9yU20wTmluQnV2eTRHazF5Q1VOLyt4c3NtN1FRSmhGdXN5dXR5b1pGZW8yWDNrMVdXL1JMVWs0L1FUcGZnWHVoT2xjazBNM3dRR1JLZnI0bnE3M3hnTUFLVnlOTFFaaS90dFIrZGZWUERvM2FpMnRLRzFFM3hMaFFmaUxnUWN4QVQreEhIRTNsZUtHeC9BWXY5cCtrVzMwb0p3c0grMjRRYjZYSUIzSE5mUllFWEJSSGRLcEliS08rOWpHMEFTZWdvZ3BLOGZpOG5TRnVydU1vK0hvOUVDL24xNG9IcEZwYXBhTTMvRHdlSFZMS09YazJWMGZrTGJBNGc4MVhPM0J4bEE1ZmJrQW5FcWxBWmkrclhkU3RLbXloZXJDb0h6UzlMemFySUdyM0FkM1RjanVhWWR2bWdyZ0Y2RU96RjRkSmJTRGNWTHVhL2tJZmpWTlVJSXRBNHBQR2swV3RDNVZsa1pTaVBQem9kbEd1OTJNNWVxRE1CTDVGbFRncVJPSHBmdjhJZCtnejlUejYxVURFY2VrMGtGcnRsS3lsaWREbys1WGxUY0ltbnZpcjNnTG1CVkp3YWY1ZWhlR2gyMlRWaU1PRnc3WVJBOGJoMUpuQ1haY3FDUFlwTWNIQVY3bzZLRW5Md0xTMFkwUGdobTJGeUhJcksya3c0YzFzZ0w2ZGxkQ1N2K3dZOG5CVS9sVmpKT0p6TVRrMXhkMzcxTCtudWdKMlJ2Y09BZUhrSkNxdUdQKzJNRTRSQ29FREU3Ym9DOEpJeHgrT2FSNEFLa1VPcmVKRno5UGlObXpsRldYZzlhYXhxRWNuZ3M5cnBYdHBxclM4VGMxU2pBRTcwS2o2a2pUMlVoTVBVMS90OWRMWlVFelBSK2RIeXhlTG9SM1R6Q0hPazNTQ1hLL0RvVUg3dHRBT2xBT0hZVGMwU1RmYU5EcDlQNjBsc0lYWHcvdkk3M050VnZhd1Z3K1RjYzdLbjZOckc2WXVKbzk1R1NaY3FNRjJ1Wm4waUJ5MzVKNXcrOFJmTTUzM2pDSFA1VnFGYUxwajN6VGNhbXUrV1ZvazVpWTAwQ0xOWFhyZk00aWVheVdpWG8rVVVkTFgzQkxVUkE5cjFOaUNFY3NpWndiMUdVZ01OMkIyRE5SbFN0azl1Z25KR3IveklneHVHMitpcE56dnk4TGptUitGT2ZVYUVwYzRxVStMbDRBbk01cTVrSEZCckVoQlVVSnJVZmd4YWFYYk1teUJnQk5IZkFLL2FrVklOT05IVzJnemRBY0E1alo2bEZOMFJtYS9GODgrQUd3V29PaTRyS3cvSEVpcTlzRXRTa01yYXpTQVcrV2FLN0MyeTNvc09aMnk3L1p1SFZ1bWNiMXJ3aXluZE9TdSt2UlliUUJEb2l6NmNhVURITmpLcE9YRE9MTDN6SWllakFjVGxrZ05wWlJPSks1RTlvWDdtZTloU0ZXc1FNcnhlY2tPRUI4QTU0ZDZYaDhYSUVoelYyZ1FoNWdSS0JtMHYxZ0p5RitBRndhZ1k2eS9HNnVFSGZyQzFkQU9UUmRLNno0RkgxSkx3aFBTQjJUMjYzRjd4Ylk3c0dHcEE5VkIxclNrd3o2NkJRbG9hUWt3Q0VXTjZpNStqazVkRi8xSHY3cGJtcEMyZDNYSXVaMnBqcEdnbmFuUzJnRDBsZCtLNnVGbGpzelNNd09XbU5ybEFMcnVPcW4yeFRGOUdreVo2bVdFNkxGbXhxd3N2SEdNQnFCRGdwQWlYNWFMT2VCdndDY2c9PSIsImNpcGhlcnRleHQiOiJoMVlIWVREK09uM0ZCOXB1cFhvdzhRanhFanNhRklJMFBrWGp3R1FJUEpRVk9Id1Z3aVA4ZkpPMThFOUxaVmNKbnYyb005N1RRQlkyK0JLSEcwK1N1SU1sWDZkd0ZEV0JObXE2aDNibGNybUlNeklORWtFMm9QSUt3OGlTZmI3M3ZUWUF4QnQzUnUrSWx0SERoSUpNSndCSGVlV2d1WnA3Iiwic2lnIjoiS3M2M3VTc25PNjlzOURhZWpoeVVKcDJ5aXdsaU16UVkzYXZCK0ZGTmY5ekVEaDRzYWZRSVVsT0k5OTVhbjNiRFQ2bUdCbGFNQ2dMNkw1dTZkeTczQ2c9PSJ9fX0=",
    "expect": {
     "accepted": true
    },
