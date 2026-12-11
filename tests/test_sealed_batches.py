@@ -1530,6 +1530,41 @@ def test_a_job_file_that_appears_meanwhile_is_not_replaced(
     assert world.posts() == []
 
 
+def test_a_job_file_that_cannot_be_written_takes_its_body_with_it(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_space(target: Path, data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_sealed_engine, "write_new_file", no_space)
+    with pytest.raises(OSError, match="No space left"):
+        create(world, tmp_path / "a.sealed.json")
+    assert list(tmp_path.iterdir()) == [] and world.posts() == []
+
+
+def test_an_interrupt_after_the_job_file_is_named_keeps_its_body(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The job file has its name when the interrupt comes (while the directory
+    # is synced, say): the job file and the body it names stay, and the job
+    # is sent from them later, the same bytes.
+    path = tmp_path / "a.sealed.json"
+    write_new_file = _sealed_jobfile.write_new_file
+
+    def named_then_interrupted(target: Path, data: bytes) -> None:
+        write_new_file(target, data)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_sealed_engine, "write_new_file", named_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        create(world, path)
+    assert read_job_file(path).state == "sealed" and body_path(path).exists()
+    assert world.posts() == []
+    stored = body_path(path).read_bytes()
+    job = world.client().batches.create(job_file=path)
+    assert job.state == "accepted" and world.posts() == [stored]
+
+
 def test_a_replaced_batch_read_signed_by_another_epoch_is_not_accepted(
     world: World, tmp_path: Path
 ) -> None:
@@ -1849,6 +1884,26 @@ def test_acceptance_keeps_a_receipt_another_process_wrote(world: World, tmp_path
     assert read_job_file(path).receipt == receipt
 
 
+def test_a_receipt_verified_later_is_added_to_a_job_accepted_without_one(
+    world: World, tmp_path: Path
+) -> None:
+    # Accepted by its summary, the job file holds no receipt; a later read
+    # whose receipt verifies adds it, and the job stays accepted.
+    path = tmp_path / "a.sealed.json"
+    _uncertain(world, path)
+    standin = world.standin
+    stored = _stored(world)
+    stored.ended = True
+    job = world.client().batches.open(path)
+    assert job.refresh().state == "accepted" and read_job_file(path).receipt is None
+    seal = standin.seal_object(stored)
+    running = {"id": job.id, "status": "in_progress", "sealed": True, "seal": seal}
+    standin.read_answers.append(functools.partial(_ok_with, running))
+    status = job.refresh()
+    assert (status.receipt_verified, status.state) == (True, "accepted")
+    assert read_job_file(path).receipt == base64.b64decode(seal["receipt"])
+
+
 def test_a_job_file_that_now_holds_another_batch_is_not_written(
     world: World, tmp_path: Path
 ) -> None:
@@ -1930,10 +1985,11 @@ def test_a_context_leaves_the_api_key_out_of_its_repr() -> None:
 def test_create_never_holds_the_requests_and_the_body_whole_together(
     world: World, tmp_path: Path
 ) -> None:
-    # Step 4: create seals the requests one after another. Each is written to
-    # the body file as it is sealed and its plaintext dropped; the body is read
-    # back to be sent. So about one body is held at a time, never the requests
-    # and the body together, and never three copies.
+    # Step 4: create seals the requests one after another, and each goes to the
+    # body file as it is sealed, so the body is not in memory while they are.
+    # The serialized requests are held until all are sealed, then let go before
+    # the body is read back to be sent: about one copy at a time, never the
+    # requests and the body together, and never three copies.
     import tracemalloc
 
     requests = [{"custom_id": f"r-{i}", "body": {"input": "x" * (256 * 1024)}} for i in range(8)]

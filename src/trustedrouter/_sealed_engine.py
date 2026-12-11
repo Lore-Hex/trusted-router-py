@@ -448,11 +448,23 @@ def create(ctx: Context, *, endpoint: str, model: str,
     try:
         write_new_file(job_file, encoded)
     except BaseException:
-        remove_file(body_path)
+        # The body goes only when its job file did not get its name (another
+        # file took it, say). After an interrupt once the job file has its name,
+        # the two stay: they are a job that create(job_file=...) sends later.
+        if not _holds(job_file, encoded):
+            remove_file(body_path)
         raise
     body = body_path.read_bytes()
     return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
                             external=external, fresh=True))
+
+
+def _holds(path: Path, data: bytes) -> bool:
+    """The file at ``path`` holds exactly ``data``."""
+    try:
+        return path.read_bytes() == data
+    except OSError:
+        return False
 
 
 def _replaces_record(path: Path) -> Replaces:
