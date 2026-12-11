@@ -685,5 +685,327 @@
     "before": "discover(\"trusted_router\", path, target)",
     "after": "discover(\"trusted_router\", path)",
     "test": "tests/test_import_alias.py::test_reload_passes_the_target_to_other_finders"
+  },
+  {
+    "name": "sealed-summary-batch-id",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"batch_id\"] != view.batch_id:\n        raise SealedCheckError(1, \"summary_batch_id\")",
+    "after": "    if False:\n        raise SealedCheckError(1, \"summary_batch_id\")",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-summary-header-hash",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"header_hash\"] != view.header_hash.hex():\n        raise SealedCheckError(1, \"summary_header_hash\")",
+    "after": "    if False:\n        raise SealedCheckError(1, \"summary_header_hash\")",
+    "test": "tests/test_sealed_vectors.py::test_a_summary_signed_for_another_header_is_refused"
+  },
+  {
+    "name": "sealed-summary-epoch",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"epoch\"] != view.epoch:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-summary-count",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"count\"] != count:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-summary-signature",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if not crypto.ed25519_verify(view.signing_key, b64decode(obj[\"sig\"], \"sig\"),\n                                 summary_message(view.batch_id, summary)):",
+    "after": "    if False and not crypto.ed25519_verify(view.signing_key, b64decode(obj[\"sig\"], \"sig\"),\n                                 summary_message(view.batch_id, summary)):",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-kept-every-index",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if len(named) != count:\n        raise SealedFormatError(\"invalid_value\", \"kept does not name every index\")",
+    "after": "    if False:\n        raise SealedFormatError(\"invalid_value\", \"kept does not name every index\")",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-answer-set",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if sorted(answer[0] for answer in parsed) != list(range(view.parsed.count)):",
+    "after": "    if False:",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-answer-run",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "        if run != checked_summary.runs[index]:",
+    "after": "        if False:",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-answer-signature",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "        if not _answer_verifies(view, index, run, enc, ciphertext, sig):",
+    "after": "        if False:",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-answer-info",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "            answer_info(view.batch_id, view.header_hash, answer.index, view.parsed.count,",
+    "after": "            answer_info(view.batch_id, view.header_hash, answer.index, view.parsed.count + 1,",
+    "test": "tests/test_sealed_vectors.py::test_answers"
+  },
+  {
+    "name": "sealed-receipt-signature",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if not crypto.ed25519_verify(view.signing_key, receipt,",
+    "after": "    if False and not crypto.ed25519_verify(view.signing_key, receipt,",
+    "test": "tests/test_sealed_vectors.py::test_receipts"
+  },
+  {
+    "name": "sealed-seal-header-hash",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"header_hash\"] != view.header_hash.hex():\n        raise SealedFormatError(\"receipt_header_hash\"",
+    "after": "    if False:\n        raise SealedFormatError(\"receipt_header_hash\"",
+    "test": "tests/test_sealed_vectors.py::test_receipts"
+  },
+  {
+    "name": "sealed-batch-object-id",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if (not isinstance(document, dict) or document.get(\"id\") != batch_id\n            or document.get(\"sealed\") is not True):",
+    "after": "    if not isinstance(document, dict):",
+    "test": "tests/test_sealed_vectors.py::test_receipts"
+  },
+  {
+    "name": "sealed-refusal-batch-id",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if obj[\"batch_id\"] != view.batch_id:\n        raise SealedFormatError(\"refusal_batch_id\"",
+    "after": "    if False:\n        raise SealedFormatError(\"refusal_batch_id\"",
+    "test": "tests/test_sealed_vectors.py::test_refusals"
+  },
+  {
+    "name": "sealed-refusal-signature",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if not crypto.ed25519_verify(view.signing_key, b64decode(obj[\"sig\"], \"sig\"),\n                                 refusal_message(",
+    "after": "    if False and not crypto.ed25519_verify(view.signing_key, b64decode(obj[\"sig\"], \"sig\"),\n                                 refusal_message(",
+    "test": "tests/test_sealed_vectors.py::test_refusals"
+  },
+  {
+    "name": "sealed-detail-signature",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if len(enc) != suite_info(result_suite).enc_bytes or not crypto.ed25519_verify(",
+    "after": "    if False and not crypto.ed25519_verify(",
+    "test": "tests/test_sealed_vectors.py::test_validation_details"
+  },
+  {
+    "name": "sealed-detail-index-range",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if index is None or not 0 <= index < count:",
+    "after": "    if index is None or not 0 <= index:",
+    "test": "tests/test_sealed_vectors.py::test_detail_plaintexts"
+  },
+  {
+    "name": "sealed-answer-bom",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if text.startswith(\"\\ufeff\"):\n        raise SealedFormatError(\"byte_order_mark\", what)",
+    "after": "    if False:\n        raise SealedFormatError(\"byte_order_mark\", what)",
+    "test": "tests/test_sealed_vectors.py::test_answers_as_received"
+  },
+  {
+    "name": "sealed-binary64",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "        return int(value) if math.isfinite(value) and value.is_integer() else value",
+    "after": "        return value",
+    "test": "tests/test_sealed_vectors.py::test_reads_as_received"
+  },
+  {
+    "name": "sealed-one-spelling",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if _encode_json(checked).encode(\"ascii\") != raw:\n        raise SealedFormatError(\"not_one_spelling\", schema.what)",
+    "after": "    if False:\n        raise SealedFormatError(\"not_one_spelling\", schema.what)",
+    "test": "tests/test_sealed_vectors.py::test_spelling"
+  },
+  {
+    "name": "sealed-hpke-nonce",
+    "file": "src/trustedrouter/_sealed_crypto.py",
+    "before": "        return bytes(a ^ b for a, b in zip(self._base_nonce, sequence, strict=True))",
+    "after": "        return self._base_nonce",
+    "test": "tests/test_sealed_vectors.py::test_sealing"
+  },
+  {
+    "name": "sealed-header-binds-count",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "            field_u64(self.count),\n            field_text(self.owner),",
+    "after": "            field_u64(0),\n            field_text(self.owner),",
+    "test": "tests/test_sealed_vectors.py::test_header_and_id"
+  },
+  {
+    "name": "sealed-refused-read-by-id",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            found = yield from _evidence(view)\n            if found is not None:\n                return _accept(path, job, found.receipt)\n            save(path, job.refused(outcome.refusal))",
+    "after": "            found = None\n            if found is not None:\n                return _accept(path, job, found.receipt)\n            save(path, job.refused(outcome.refusal))",
+    "test": "tests/test_sealed_batches.py::test_one_instance_accepts_another_refuses_the_client_ends_with_one_batch"
+  },
+  {
+    "name": "sealed-unverified-acceptance",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            receipt = checks.check_create_reply(reply.body, view)",
+    "after": "            receipt = None",
+    "test": "tests/test_sealed_batches.py::test_a_receipt_that_does_not_verify_is_not_an_acceptance"
+  },
+  {
+    "name": "sealed-refusal-is-final",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if outcome.kind == \"refused\" and outcome.refusal is not None:",
+    "after": "        if outcome.kind == \"refused\" and outcome.refusal is None:",
+    "test": "tests/test_sealed_batches.py::test_a_signed_refusal_stops_and_the_job_is_refused"
+  },
+  {
+    "name": "sealed-uncertain-time",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if ctx.clock() + wait > deadline:\n            raise SealedCreateUncertainError(",
+    "after": "        if False:\n            raise SealedCreateUncertainError(",
+    "test": "tests/test_sealed_batches.py::test_a_create_that_stays_uncertain_says_the_batch_may_exist"
+  },
+  {
+    "name": "sealed-not-taken",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if code != \"sealed_request_invalid\" and _unknown_field_seal(reply):",
+    "after": "        if False:",
+    "test": "tests/test_sealed_batches.py::test_today_the_gateway_does_not_take_sealed_batches"
+  },
+  {
+    "name": "sealed-detail-shown-unchecked",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        plaintext = checks.open_validation_detail(detail, view, result_key_of(job, external))",
+    "after": "        plaintext = checks.DetailPlaintext(0, \"rule\", \"shown without its checks\")",
+    "test": "tests/test_sealed_batches.py::test_a_validation_error_that_does_not_verify_is_reported_as_unchecked"
+  },
+  {
+    "name": "sealed-stored-body-check",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if header != job.header or seal.enc != job.enc:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_batches.py::test_a_stored_body_of_another_batch_is_not_sent"
+  },
+  {
+    "name": "sealed-resend-owner",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if _owner(ctx) != view_of(job).parsed.owner:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_batches.py::test_a_stored_body_is_sent_only_with_its_owner_s_key"
+  },
+  {
+    "name": "sealed-files-before-send",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    write_new_file(body_path, sealed.body)\n    write_new_file(job_file, encode_job_file(job))\n    return (yield from send(ctx, job_file, job, sealed.body, ctx.clock() + seconds,\n                            external=external))",
+    "after": "    result = yield from send(ctx, job_file, job, sealed.body, ctx.clock() + seconds,\n                             external=external)\n    write_new_file(body_path, sealed.body)\n    write_new_file(job_file, encode_job_file(job))\n    return result",
+    "test": "tests/test_sealed_batches.py::test_create_writes_the_job_and_its_body_before_it_sends"
+  },
+  {
+    "name": "sealed-job-seed",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "    if derived != public:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_jobfile.py::test_a_file_whose_seed_does_not_give_its_public_key_is_refused"
+  },
+  {
+    "name": "sealed-job-not-replaced",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "            os.link(temporary, path)",
+    "after": "            os.replace(temporary, path)",
+    "test": "tests/test_sealed_jobfile.py::test_files_are_written_for_their_owner_only_and_never_replaced"
+  },
+  {
+    "name": "sealed-trust-binding",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if not hmac.compare_digest(claims.nonce, document_binding(parsed.document)):",
+    "after": "    if False:",
+    "test": "tests/test_sealed_trust.py::test_step_3_a_token_bound_to_other_bytes"
+  },
+  {
+    "name": "sealed-trust-image-in-list",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if claims.image_digest not in custody.image_digests:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_trust.py::test_step_5_the_image_must_be_in_the_list"
+  },
+  {
+    "name": "sealed-trust-seal-window",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if not now + SEAL_WINDOW_SPARE_SECONDS < epoch.seal_not_after:",
+    "after": "    if not now < epoch.seal_not_after:",
+    "test": "tests/test_sealed_trust.py::test_step_6_the_preferred_epoch_and_its_window"
+  },
+  {
+    "name": "sealed-trust-audience",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if not (aud == SEALING_KEY_AUDIENCE or aud == [SEALING_KEY_AUDIENCE]):",
+    "after": "    if not (aud == SEALING_KEY_AUDIENCE or isinstance(aud, list)):",
+    "test": "tests/test_sealed_trust.py::test_step_2_each_claim_alone"
+  },
+  {
+    "name": "sealed-trust-crit",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if \"crit\" in header:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_trust.py::test_step_2_the_token_header"
+  },
+  {
+    "name": "sealed-trust-signature",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "        _verify_rs256(jwks, header, f\"{parts[0]}.{parts[1]}\".encode(\"ascii\"), signature)",
+    "after": "        str(signature)",
+    "test": "tests/test_sealed_trust.py::test_step_2_the_signature_and_the_key"
+  },
+  {
+    "name": "sealed-trust-project",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if not isinstance(gce, dict) or gce.get(\"project_number\") != rules.project_number:",
+    "after": "    if not isinstance(gce, dict):",
+    "test": "tests/test_sealed_trust.py::test_step_2_each_claim_alone"
+  },
+  {
+    "name": "sealed-trust-list-expiry",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if now >= custody.expires_at:",
+    "after": "    if now > custody.expires_at:",
+    "test": "tests/test_sealed_trust.py::test_step_4_each_rule_alone"
+  },
+  {
+    "name": "sealed-trust-list-newer",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    if custody.issued_at < document.custody_list_issued_at:",
+    "after": "    if False:",
+    "test": "tests/test_sealed_trust.py::test_step_4_against_the_list_the_document_names"
+  },
+  {
+    "name": "sealed-trust-production-refuses",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    def ready(self) -> None:\n        raise SealingKeyError(self.MESSAGE, reason=\"custody_list_unverifiable\", step=4)",
+    "after": "    def ready(self) -> None:\n        return None",
+    "test": "tests/test_sealed_batches.py::test_without_a_checkable_key_nothing_is_sealed_or_sent"
+  },
+  {
+    "name": "sealed-xwing-combiner",
+    "file": "src/trustedrouter/_sealed_crypto.py",
+    "before": "    return _sha3_256(ss_m + ss_x + ct_x + pk_x + _XWING_LABEL)",
+    "after": "    return _sha3_256(ss_x + ss_m + ct_x + pk_x + _XWING_LABEL)",
+    "test": "tests/test_sealed_formats.py::test_xwing_composition"
+  },
+  {
+    "name": "sealed-xwing-expansion",
+    "file": "src/trustedrouter/_sealed_crypto.py",
+    "before": "    return expanded[:64], expanded[64:]",
+    "after": "    return expanded[32:], expanded[:32]",
+    "test": "tests/test_sealed_formats.py::test_xwing_composition"
+  },
+  {
+    "name": "sealed-xwing-derive-label",
+    "file": "src/trustedrouter/_sealed_crypto.py",
+    "before": "    private = _shake256_labeled_derive(suite_id, ikm, b\"DeriveKeyPair\", b\"\", 32)",
+    "after": "    private = _shake256_labeled_derive(suite_id, ikm, b\"DeriveKeyPair1\", b\"\", 32)",
+    "test": "tests/test_sealed_formats.py::test_xwing_composition"
   }
 ]
