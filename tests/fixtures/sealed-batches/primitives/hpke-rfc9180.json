@@ -1,0 +1,20 @@
+{
+ "source": "RFC 9180 test vectors (the CFRG draft-irtf-cfrg-hpke repository's test-vectors.json), mode_base, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, as Go 1.26.12 carries them in src/crypto/hpke/testdata/rfc9180.json, where the 257 encryptions and the exports are replaced by two accumulated values.",
+ "accumulation": "encryptions_accumulated: a SHAKE128 stream of empty input (the source) and a SHAKE128 sink; 1000 times: read one byte n and n bytes as the additional data, then one byte n and n bytes as the plaintext, seal them with the sender context and write the ciphertext to the sink; the value is the sink's first 16 bytes. exports_accumulated: from a new source and sink, for L from 0 to 999: read one byte n and n bytes as the exporter context, write Export(context, L) to the sink; the value is the sink's first 16 bytes.",
+ "vectors": [
+  {
+   "mode": 0,
+   "kem_id": 32,
+   "kdf_id": 1,
+   "aead_id": 2,
+   "info": "4f6465206f6e2061204772656369616e2055726e",
+   "ikmE": "2cd7c601cefb3d42a62b04b7a9041494c06c7843818e0ce28a8f704ae7ab20f9",
+   "ikmR": "dac33b0e9db1b59dbbea58d59a14e7b5896e9bdf98fad6891e99d1686492b9ee",
+   "skRm": "497b4502664cfea5d5af0b39934dac72242a74f8480451e1aee7d6a53320333d",
+   "pkRm": "430f4b9859665145a6b1ba274024487bd66f03a2dd577d7753c68d7d7d00c00c",
+   "enc": "6c93e09869df3402d7bf231bf540fadd35cd56be14f97178f0954db94b7fc256",
+   "encryptions_accumulated": "1702e73e1e71705faa8241022af1deea",
+   "exports_accumulated": "5cb678bf1c52afbd9afb58b8f7c1ced3"
+  }
+ ]
+}

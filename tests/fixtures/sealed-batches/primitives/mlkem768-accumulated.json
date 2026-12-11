@@ -1,0 +1,8 @@
+{
+ "source": "C2SP CCTV accumulated vectors for ML-KEM-768 (github.com/C2SP/CCTV, ML-KEM), with the expected values that Go 1.26.12 checks in src/crypto/mlkem/mlkem_test.go, TestAccumulated.",
+ "procedure": "A SHAKE128 stream of empty input (the source) and a SHAKE128 sink. For each iteration: read 64 bytes as the seed d || z, run ML-KEM.KeyGen_internal and write ek to the sink; read 32 bytes m, run ML-KEM.Encaps_internal(ek, m) and write the ciphertext and the shared key; read 1088 bytes as a ciphertext that is not valid, decapsulate it and write the result (implicit rejection). The value is the sink's first 32 bytes.",
+ "accumulated": {
+  "100": "1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415",
+  "10000": "8a518cc63da366322a8e7a818c7a0d63483cb3528d34a4cf42f35d5ad73f22fc"
+ }
+}

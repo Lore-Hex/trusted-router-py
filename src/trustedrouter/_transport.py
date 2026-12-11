@@ -452,3 +452,16 @@ async def astream_events(
     finally:
         if recorder is not None:
             recorder.finish(exhausted=exhausted)
+
+
+def pause(seconds: float) -> None:
+    """A wait of the batch client between two of its requests (a create sent
+    again, a job read again). Here because this module is the one that sleeps."""
+    if seconds > 0:
+        time.sleep(seconds)
+
+
+async def apause(seconds: float) -> None:
+    """Async twin of :func:`pause`."""
+    if seconds > 0:
+        await asyncio.sleep(seconds)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -72,6 +72,9 @@ from trustedrouter.models import (
 
 from ._verified_transport import AsyncVerifiedClient, AsyncVerifiedTransport
 from .attestation import AttestationPolicy
+
+if TYPE_CHECKING:
+    from trustedrouter.batches import AsyncBatches
 
 
 class AsyncTrustedRouter:
@@ -997,3 +1000,10 @@ class AsyncTrustedRouter:
         if not response.is_success:
             raise TrustedRouterError(response.status_code, response.text[:240])
         return response.content
+
+    @property
+    def batches(self) -> AsyncBatches:
+        """Async form of `TrustedRouter.batches`."""
+        from trustedrouter.batches import AsyncBatches
+
+        return AsyncBatches(self)
