@@ -25,9 +25,11 @@ folder that only you can read, such as one in your user profile.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import secrets
+import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -268,9 +270,11 @@ def write_new_file(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
-def write_replacing_file(path: Path, data: bytes) -> None:
+def write_replacing_file(path: Path, data: bytes, *, expected_id: str | None = None) -> None:
     temporary = _write_temporary(path.parent, path.name, data)
     try:
+        if expected_id is not None:
+            read_job_file(path, expected_id=expected_id)
         os.replace(temporary, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -283,6 +287,55 @@ def remove_file(path: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         path.unlink()
     _sync_directory(path.parent)
+
+
+def _same_file(first: os.stat_result, second: os.stat_result) -> bool:
+    return (os.path.samestat(first, second) and first.st_size == second.st_size
+            and first.st_mtime_ns == second.st_mtime_ns)
+
+
+def read_regular_file(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
+    """Read a bounded regular file. Check both the name and the handle so a
+    change between looking it up and opening it cannot select another file."""
+    named = path.lstat()
+    if not stat.S_ISREG(named.st_mode):
+        raise OSError("expected a regular file")
+    if named.st_size > limit:
+        raise OSError(errno.EFBIG, "the file is too large")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not _same_file(named, opened):
+            raise OSError("the file changed before it was opened")
+        data = handle.read(opened.st_size + 1)
+        if len(data) != opened.st_size or not _same_file(opened, path.lstat()):
+            raise OSError("the file changed while it was read")
+    return data, opened
+
+
+def remove_checked_file(path: Path, checked: os.stat_result) -> None:
+    """Move the checked file to a private name and verify which file moved.
+    A new arrival at the original name must survive cleanup. This assumes
+    other writers leave private temporary files alone."""
+    if not _same_file(checked, path.lstat()):
+        return
+    temporary = _write_temporary(path.parent, path.name, b"")
+    try:
+        os.replace(path, temporary)
+    except OSError:
+        remove_file(temporary)
+        raise
+    if not _same_file(checked, temporary.lstat()):
+        # Restore the entry itself, even if it is a link. Where a hard
+        # link is unavailable or a later arrival owns the name, retain
+        # the moved entry at its private name and tell the caller.
+        try:
+            os.link(temporary, path, follow_symlinks=False)
+        except (OSError, NotImplementedError) as exc:
+            raise SealedJobFileError(
+                f"the stored body changed during cleanup. The moved file is {temporary.name}",
+                reason="body_changed", path=temporary) from exc
+    remove_file(temporary)
 
 
 # --- reading -----------------------------------------------------------------------
@@ -454,15 +507,29 @@ def _replaces(value: object) -> Replaces:
                     _string(obj["job_file"], "replaces.job_file"))
 
 
-def read_job_file(path: Path) -> JobFile:
+def check_job_id(path: Path, actual: str, expected: str) -> None:
+    if actual != expected:
+        raise SealedJobFileError(f"{path.name} now holds another batch",
+                                 reason="job_file_changed", path=path)
+
+
+def read_job_file(path: Path, *, expected_id: str | None = None) -> JobFile:
     try:
-        with path.open("rb") as handle:
-            raw = handle.read(MAX_JOB_FILE_BYTES + 1)
+        raw, _ = read_regular_file(path, MAX_JOB_FILE_BYTES)
     except FileNotFoundError:
         raise SealedJobFileError(f"no job file at {path.name}", reason="job_file_missing",
                                  path=path) from None
+    except OSError as exc:
+        reason = ("the job file is too large" if exc.errno == errno.EFBIG else
+                  "the job file must be a readable regular file that stays in place")
+        raise SealedJobFileError(reason, reason="job_file_invalid", path=path) from None
     try:
-        return decode_job_file(raw)
+        job = decode_job_file(raw)
+        if expected_id is not None:
+            check_job_id(path, job.batch_id, expected_id)
+        if job.body is not None and job.body != body_file_name(path):
+            raise _refused("the stored body must have this job file's companion name")
     except SealedJobFileError as exc:
         exc.path = path
         raise
+    return job

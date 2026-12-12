@@ -2067,3 +2067,427 @@ def test_create_never_holds_the_requests_and_the_body_whole_together(
         tracemalloc.stop()
     peak, body = seen[0]
     assert peak < 1.5 * body, (peak, body)
+
+
+# --- job identity and companion ownership -------------------------------------
+
+
+@pytest.mark.parametrize("target", ["orders.json", "notes.txt", "other.body"])
+def test_the_body_must_name_this_jobs_companion(
+    world: World, tmp_path: Path, target: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    neighbor = tmp_path / target
+    forged = dataclasses.replace(read_job_file(path), body=target)
+    path.write_bytes(_sealed_jobfile.encode_job_file(forged))
+    if neighbor != path:
+        neighbor.write_bytes(b"keep this file")
+    before = {file: file.read_bytes() for file in tmp_path.iterdir()}
+    seen = len(world.standin.seen)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.open(path)
+    assert caught.value.reason == "job_file_invalid" and caught.value.path == path
+    with pytest.raises(SealedJobFileError):
+        world.client().batches.create(job_file=path)
+    assert len(world.standin.seen) == seen
+    assert before == {file: file.read_bytes() for file in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize("kind", ["link", "directory", "oversize"])
+def test_resend_and_cleanup_require_a_regular_bounded_body(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    _stored(world)
+    body = body_path(path)
+    if kind == "oversize":
+        monkeypatch.setattr(_sealed_engine, "MAX_CREATE_BODY_BYTES", body.stat().st_size - 1)
+    else:
+        original = body.rename(tmp_path / "original")
+        if kind == "link":
+            body.symlink_to(original)
+        else:
+            body.mkdir()
+    before = body.lstat()
+    opened: list[Path] = []
+    original_open = os.open
+
+    def record_open(target: Path, flags: int, *args: Any, **kwargs: Any) -> int:
+        opened.append(target)
+        return original_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", record_open)
+    seen = len(world.standin.seen)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.create(job_file=path)
+    assert caught.value.reason == "body_invalid" and len(world.standin.seen) == seen
+    assert world.client().batches.open(path).refresh().state == "accepted"
+    assert os.path.samestat(before, body.lstat()) and body not in opened
+
+
+@pytest.mark.parametrize("part", ["header", "enc"])
+def test_resend_and_cleanup_both_check_the_header_and_enc(
+    world: World, tmp_path: Path, part: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    _stored(world)
+    body = body_path(path)
+    saved = body.read_bytes()
+    if part == "header":
+        changed = saved.replace(MODEL.encode(), b"different-model")
+    else:
+        enc = read_job_file(path).enc
+        changed = saved.replace(base64.b64encode(enc), base64.b64encode(enc[::-1]))
+    assert saved != changed
+    body.write_bytes(changed)
+    seen = len(world.standin.seen)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.create(job_file=path)
+    assert caught.value.reason == "body_mismatch" and len(world.standin.seen) == seen
+    assert world.client().batches.open(path).refresh().state == "accepted"
+    assert body.read_bytes() == changed
+
+
+def test_a_second_job_with_the_same_body_name_keeps_its_create(
+    world: World, tmp_path: Path
+) -> None:
+    first, second = tmp_path / "orders.json", tmp_path / "orders"
+    _uncertain(world, first)
+    _stored(world)
+    body_path(first).unlink()
+    _uncertain(world, second)
+    saved = body_path(first).read_bytes()
+    assert world.client().batches.open(first).refresh().state == "accepted"
+    assert body_path(first).read_bytes() == saved
+    assert world.client().batches.create(job_file=second).state == "accepted"
+    assert world.posts()[-1] == saved
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("bytes", "body_mismatch"), ("copy", "body_changed"), ("missing", "body_missing"),
+    ("job", "job_file_changed"),
+])
+def test_first_post_uses_the_two_files_just_written(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, reason: str
+) -> None:
+    path = tmp_path / "orders.json"
+    body = body_path(path)
+
+    def publish(target: Path, data: bytes) -> None:
+        _sealed_jobfile.write_new_file(target, data)
+        if change == "job":
+            target.write_bytes(b"different job")
+        elif change == "missing":
+            body.unlink()
+        elif change == "copy":
+            copy = tmp_path / "copy"
+            copy.write_bytes(body.read_bytes())
+            copy.replace(body)
+        else:
+            body.write_bytes(body.read_bytes() + b" ")
+
+    monkeypatch.setattr(_sealed_engine, "write_new_file", publish)
+    with pytest.raises(SealedJobFileError) as caught:
+        create(world, path)
+    assert caught.value.reason == reason and world.posts() == []
+    assert path.exists() and body.exists() == (change != "missing")
+
+
+def test_failed_publication_keeps_a_different_companion(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "orders.json"
+
+    def no_space(target: Path, data: bytes) -> None:
+        body_path(target).write_bytes(b"another file")
+        raise OSError("no space")
+
+    monkeypatch.setattr(_sealed_engine, "write_new_file", no_space)
+    with pytest.raises(OSError, match="no space"):
+        create(world, path)
+    assert body_path(path).read_bytes() == b"another file" and world.posts() == []
+
+
+@pytest.mark.parametrize("when", ["save", "cleanup"])
+def test_a_replacement_during_acceptance_is_never_removed(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    _stored(world)
+    body = body_path(path)
+    other = tmp_path / "other"
+    other.write_bytes(body.read_bytes() if when == "save" else b"another file")
+    before = other.stat()
+    replace = os.replace
+
+    def swap(source: Path, dest: Path) -> None:
+        if (when == "save" and dest == path) or (when == "cleanup" and source == body):
+            other.rename(body)
+        replace(source, dest)
+
+    monkeypatch.setattr(os, "replace", swap)
+    assert world.client().batches.open(path).refresh().state == "accepted"
+    assert os.path.samestat(before, body.stat())
+    assert set(tmp_path.iterdir()) == {path, body}
+
+
+async def test_opened_handles_never_follow_a_different_job(world: World, tmp_path: Path) -> None:
+    path = tmp_path / "first.json"
+    create(world, path)
+    other = create(world, tmp_path / "second.json")
+    job = world.client().batches.open(path)
+    async_job = world.async_client().batches.open(path)
+    results, partial = job.results(), job.partial_results()
+    async_results, async_partial = async_job.results(), async_job.partial_results()
+    seen = len(world.standin.seen)
+    path.write_bytes(other.job_file.read_bytes())
+    for call in (
+        lambda: job.state, lambda: async_job.state, job.refresh, lambda: job.wait(timeout=10),
+        lambda: next(results), lambda: next(partial), job.delete,
+    ):
+        with pytest.raises(SealedJobFileError) as caught:
+            call()
+        assert caught.value.reason == "job_file_changed"
+    for action in (
+        async_job.refresh, lambda: async_job.wait(timeout=10), lambda: anext(async_results),
+        lambda: anext(async_partial), async_job.delete,
+    ):
+        with pytest.raises(SealedJobFileError) as caught:
+            await action()
+        assert caught.value.reason == "job_file_changed"
+    assert len(world.standin.seen) == seen and path.read_bytes() == other.job_file.read_bytes()
+
+
+def test_each_wait_poll_checks_the_opened_id(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = create(world, tmp_path / "first.json")
+    other = create(world, tmp_path / "second.json")
+    seen = len(world.standin.seen)
+
+    def switch(seconds: float) -> None:
+        world.clock["now"] += seconds
+        job.job_file.write_bytes(other.job_file.read_bytes())
+
+    monkeypatch.setattr(_transport, "pause", switch)
+    with pytest.raises(SealedJobFileError) as caught:
+        job.wait(timeout=10)
+    assert caught.value.reason == "job_file_changed" and len(world.standin.seen) == seen + 1
+
+
+def test_the_replaced_job_must_still_be_at_its_name(world: World, tmp_path: Path) -> None:
+    first = tmp_path / "first.json"
+    _uncertain(world, first)
+    stored = _stored(world)
+    job = create(world, tmp_path / "second.json", replaces=first)
+    first.write_bytes(job.job_file.read_bytes())
+    report = job.refresh().replaced
+    assert report is not None and report.accepted and report.batch_id == stored.batch_id
+    assert not report.job_file_found and first.read_bytes() == job.job_file.read_bytes()
+
+
+@pytest.mark.parametrize("when", ["open", "read"])
+def test_a_body_swapped_while_it_is_being_read_is_never_sent(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    body = body_path(path)
+    other = tmp_path / "copy"
+    other.write_bytes(body.read_bytes())
+    before = other.stat()
+    seen = len(world.standin.seen)
+    lookup = Path.lstat
+    calls = 0
+
+    def swap(target: Path) -> os.stat_result:
+        nonlocal calls
+        if target == body:
+            calls += 1
+            if when == "open" and calls == 1:
+                named = lookup(target)
+                other.replace(body)
+                return named
+            if when == "read" and calls == 2:
+                other.replace(body)
+        return lookup(target)
+
+    monkeypatch.setattr(Path, "lstat", swap)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.create(job_file=path)
+    assert caught.value.reason == "body_invalid" and len(world.standin.seen) == seen
+    assert os.path.samestat(before, body.stat())
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_if_the_job_changes_while_saving_the_new_file_and_body_stay(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    original = body_path(path).read_bytes()
+    _stored(world)
+    other = create(world, tmp_path / "other.json").job_file.read_bytes()
+    write = _sealed_jobfile._write_temporary
+    save = _sealed_engine.save
+
+    def before(directory: Path, name: str, data: bytes) -> Path:
+        result = write(directory, name, data)
+        if when == "before" and name == path.name:
+            path.write_bytes(other)
+        return result
+
+    def after(target: Path, job: _sealed_jobfile.JobFile) -> None:
+        save(target, job)
+        if when == "after":
+            path.write_bytes(other)
+
+    monkeypatch.setattr(_sealed_jobfile, "_write_temporary", before)
+    monkeypatch.setattr(_sealed_engine, "save", after)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.open(path).refresh()
+    assert caught.value.reason == "job_file_changed"
+    assert path.read_bytes() == other and body_path(path).read_bytes() == original
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_opening_results_rechecks_the_job_after_the_read(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    path = tmp_path / "orders.json"
+    job = create(world, path)
+    original = path.read_bytes()
+    stored = world.standin.jobs[job.id]
+    stored.ended = True
+    other = create(world, tmp_path / "other.json").job_file.read_bytes()
+    async_job = world.async_client().batches.open(path)
+    if partial:
+        answer = {"id": job.id, "sealed": True, "partial": True,
+                  "results": [world.standin.answer(stored, 0)]}
+        world.standin.read_answers.extend([functools.partial(_ok_with, answer)] * 2)
+    run, arun = batches_module._SyncDriver.run, batches_module._AsyncDriver.run
+
+    def swap(driver: Any, flow: Any) -> Any:
+        result = run(driver, flow)
+        path.write_bytes(other)
+        return result
+
+    async def aswap(driver: Any, flow: Any) -> Any:
+        result = await arun(driver, flow)
+        path.write_bytes(other)
+        return result
+
+    monkeypatch.setattr(batches_module._SyncDriver, "run", swap)
+    monkeypatch.setattr(batches_module._AsyncDriver, "run", aswap)
+    with pytest.raises(SealedJobFileError) as caught:
+        next(job.partial_results() if partial else job.results())
+    assert caught.value.reason == "job_file_changed"
+    path.write_bytes(original)
+    with pytest.raises(SealedJobFileError) as caught:
+        await anext(async_job.partial_results() if partial else async_job.results())
+    assert caught.value.reason == "job_file_changed" and path.read_bytes() == other
+
+
+async def test_a_create_cannot_return_a_handle_for_another_job(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = create(world, tmp_path / "other.json").job_file.read_bytes()
+    first, second = tmp_path / "first.json", tmp_path / "second.json"
+    _uncertain(world, first)
+    _uncertain(world, second)
+    run, arun = batches_module._SyncDriver.run, batches_module._AsyncDriver.run
+
+    def swap(driver: Any, flow: Any) -> Any:
+        result = run(driver, flow)
+        first.write_bytes(other)
+        return result
+
+    async def aswap(driver: Any, flow: Any) -> Any:
+        result = await arun(driver, flow)
+        second.write_bytes(other)
+        return result
+
+    monkeypatch.setattr(batches_module._SyncDriver, "run", swap)
+    monkeypatch.setattr(batches_module._AsyncDriver, "run", aswap)
+    with pytest.raises(SealedJobFileError) as caught:
+        world.client().batches.create(job_file=first)
+    assert caught.value.reason == "job_file_changed"
+    with pytest.raises(SealedJobFileError) as caught:
+        await world.async_client().batches.create(job_file=second)
+    assert caught.value.reason == "job_file_changed" and first.read_bytes() == other
+    assert second.read_bytes() == other
+
+
+@pytest.mark.parametrize("kind", ["link", "directory", "pipe", "oversize"])
+def test_recovery_refuses_nonregular_job_paths_before_opening(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    job = world.client().batches.open(path)
+    saved = path.read_bytes()
+    original = path.rename(tmp_path / "original")
+    if kind == "link":
+        path.symlink_to(original)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "pipe":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_bytes(saved)
+        monkeypatch.setattr(_sealed_jobfile, "MAX_JOB_FILE_BYTES", len(saved) - 1)
+    seen = len(world.standin.seen)
+    original_open = os.open
+
+    def stop(target: Path, flags: int, *args: Any, **kwargs: Any) -> int:
+        assert target != path, "this entry must be refused before opening"
+        return original_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", stop)
+    for call in (job.refresh, lambda: world.client().batches.create(job_file=path)):
+        with pytest.raises(SealedJobFileError) as caught:
+            call()
+        assert caught.value.reason == "job_file_invalid" and caught.value.path == path
+        if kind == "oversize":
+            assert "too large" in str(caught.value)
+    assert len(world.standin.seen) == seen and original.read_bytes() == saved
+    assert body_path(path).exists()
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_a_link_arriving_during_cleanup_is_preserved(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collision: bool
+) -> None:
+    path = tmp_path / "orders.json"
+    _uncertain(world, path)
+    _stored(world)
+    body = body_path(path)
+    target = tmp_path / "keep"
+    target.write_bytes(b"keep this file")
+    replace = os.replace
+
+    def arrive(source: Path, dest: Path) -> None:
+        if source == body:
+            body.unlink()
+            body.symlink_to(target.name)
+        replace(source, dest)
+        if source == body and collision:
+            body.write_bytes(b"later arrival")
+
+    monkeypatch.setattr(os, "replace", arrive)
+    job = world.client().batches.open(path)
+    if collision:
+        with pytest.raises(SealedJobFileError) as caught:
+            job.refresh()
+        assert caught.value.reason == "body_changed"
+        kept = caught.value.path
+        assert kept is not None and body.read_bytes() == b"later arrival"
+    else:
+        assert job.refresh().state == "accepted"
+        kept = body
+    assert kept.is_symlink() and kept.readlink() == Path(target.name)
+    assert target.read_bytes() == b"keep this file" and job.state == "accepted"
