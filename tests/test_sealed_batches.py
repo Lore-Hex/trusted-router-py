@@ -1385,6 +1385,59 @@ def test_an_answer_lost_after_the_gateway_stored_the_batch(world: World, tmp_pat
     assert len(set(world.posts())) == 1 and world.key_fetches() == 1
 
 
+@pytest.mark.parametrize(
+    "model", ["trustedrouter/confidential", "nyte/e2e:fast", "trustedrouter/trusted"]
+)
+def test_private_sealed_create_and_resend_require_verified_transport(
+    world: World, tmp_path: Path, model: str
+) -> None:
+    from trustedrouter._verified_transport import VerifiedClient
+    from trustedrouter.attestation import AttestationVerificationError
+
+    path = tmp_path / "private.sealed.json"
+    with pytest.raises(AttestationVerificationError):
+        create(world, path, model=model)
+    stored = body_path(path).read_bytes()
+    assert read_job_file(path).state == "sealed"
+    with pytest.raises(AttestationVerificationError):
+        world.client().batches.create(job_file=path)
+    assert world.posts() == [] and world.pauses == [] and world.key_fetches() == 1
+    assert body_path(path).read_bytes() == stored
+    with VerifiedClient(transport=httpx.MockTransport(world.standin.handler)) as verified:
+        client = world.client()
+        client._verified = verified
+        assert client.batches.create(job_file=path).state == "accepted"
+    assert world.posts() == [stored]
+
+
+async def test_private_sealed_create_and_resend_async(world: World, tmp_path: Path) -> None:
+    from trustedrouter._verified_transport import AsyncVerifiedClient
+    from trustedrouter.attestation import AttestationVerificationError
+
+    path = tmp_path / "private.sealed.json"
+    client = world.async_client()
+    with pytest.raises(AttestationVerificationError):
+        await client.batches.create(endpoint=ENDPOINT, model="trustedrouter/e2e",
+                                    requests=REQUESTS, job_file=path)
+    stored = body_path(path).read_bytes()
+    with pytest.raises(AttestationVerificationError):
+        await client.batches.create(job_file=path)
+    assert world.posts() == [] and world.pauses == [] and world.key_fetches() == 1
+    assert read_job_file(path).state == "sealed"
+    transport = httpx.MockTransport(world.standin.handler)
+    async with AsyncVerifiedClient(transport=transport) as verified:
+        client._verified = verified
+        assert (await client.batches.create(job_file=path)).state == "accepted"
+    assert world.posts() == [stored]
+
+
+def test_sealed_body_without_a_model_cannot_be_sent(world: World) -> None:
+    request = _sealed_engine.HttpRequest("POST", "/api/beta/batches", content=b"{}")
+    with pytest.raises(ValueError, match="missing its model"):
+        batches_module._request_kwargs(world.client(), request)
+    assert world.posts() == []
+
+
 def test_an_unsealed_batch_for_a_private_model_needs_the_verified_transport() -> None:
     # The SDK's check of a private-inference body applies to an unsealed batch,
     # whose requests travel in the clear to the gateway.

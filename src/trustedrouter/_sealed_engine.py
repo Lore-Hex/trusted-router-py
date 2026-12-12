@@ -114,6 +114,7 @@ class HttpRequest:
     headers: tuple[tuple[str, str], ...] = ()
     content: bytes | None = field(default=None, repr=False)
     params: tuple[tuple[str, str], ...] = ()
+    sealed_model: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -602,7 +603,8 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
     while True:
         attempts += 1
         reply = _answer((yield HttpRequest("POST", BATCHES_PATH,
-                                           (("content-type", "application/json"),), body)))
+                                           (("content-type", "application/json"),), body,
+                                           sealed_model=view.parsed.model)))
         outcome = classify_create(reply, view)
         if outcome.kind == "accepted":
             return _accept(path, job, outcome.receipt)

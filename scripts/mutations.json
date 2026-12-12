@@ -1335,5 +1335,26 @@
     "before": "    except OSError:\n        return False",
     "after": "    except OSError:\n        return True",
     "test": "tests/test_sealed_batches.py::test_a_job_file_that_cannot_be_written_takes_its_body_with_it"
+  },
+  {
+    "name": "sealed-private-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "{\"json\": {\"model\": step.sealed_model}}",
+    "after": "{}",
+    "test": "tests/test_sealed_batches.py::test_private_sealed_create_and_resend_require_verified_transport"
+  },
+  {
+    "name": "sealed-private-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "{\"json\": {\"model\": step.sealed_model}}",
+    "after": "{}",
+    "test": "tests/test_sealed_batches.py::test_private_sealed_create_and_resend_async"
+  },
+  {
+    "name": "sealed-private-missing-model",
+    "file": "src/trustedrouter/batches.py",
+    "before": "if not step.sealed_model:",
+    "after": "if False:",
+    "test": "tests/test_sealed_batches.py::test_sealed_body_without_a_model_cannot_be_sent"
   }
 ]

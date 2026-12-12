@@ -81,6 +81,7 @@ from trustedrouter._sealed_errors import (
 )
 from trustedrouter._sealed_formats import check_batch_id
 from trustedrouter._sealed_jobfile import read_job_file
+from trustedrouter._verified_transport import require_verified
 
 if TYPE_CHECKING:
     from trustedrouter._client_async import AsyncTrustedRouter
@@ -165,6 +166,13 @@ def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.Htt
         headers["authorization"] = f"Bearer {client.api_key}"
     kwargs: dict[str, Any] = {"headers": headers}
     if step.content is not None:
+        # Sealed creates send the stored bytes, so the ordinary JSON check
+        # cannot see the model. Use the header bound to these bytes on every
+        # attempt, including a resend from a job file.
+        if not step.sealed_model:
+            raise ValueError("sealed create missing its model")
+        require_verified(client._verified or client._client, _host_root(client) + step.path,
+                         {"json": {"model": step.sealed_model}})
         kwargs["content"] = step.content
     if step.params:
         kwargs["params"] = dict(step.params)
@@ -406,6 +414,8 @@ class Batches:
         beside it), sends the create, checks the receipt, marks the job file
         accepted and removes the stored body. A create whose outcome is not
         known is sent again, the same bytes, for up to ``timeout`` seconds.
+        Private models require an image-pinned gateway policy even when
+        sealed. Without one the SDK keeps both files and sends no create.
 
         ``job_file`` alone sends a stored body again: the job file of a create
         whose outcome was not known (``pool``, ``keep_custom_ids`` and
