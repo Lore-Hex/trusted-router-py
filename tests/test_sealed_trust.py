@@ -1,8 +1,8 @@
 """Getting and checking the sealing key: each check alone, with a test issuer.
 
 The token is signed by an RSA key made here and served in a test key set; the
-custody list is given as if its Sigstore bundle had verified (that check is
-not built yet, and the production checker refuses at step 4 for it).
+custody list is given as if its Sigstore bundle had verified. The separate
+test_sealed_custody.py suite checks signed bundles with an offline log.
 """
 
 from __future__ import annotations

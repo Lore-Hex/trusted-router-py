@@ -17,12 +17,9 @@ them:
 5. The token's image digest is in that list.
 6. The preferred epoch is inside its seal window, with a minute to spare.
 
-This build makes steps 2, 3, 5 and 6, and every rule of step 4 on a list it
-is given with the log's time of its signature. It does not yet fetch the
-custody list from the trust hosts or verify its Sigstore bundle, so the
-production checker refuses to seal at step 4 before anything is sent: a
-client that cannot make a check refuses to seal and says why. There is no
-switch that turns a check off.
+The offline verifier in _sealed_custody checks both signed list pairs.
+The production checker still refuses before sending anything while trust
+transport and refresh are unavailable.
 """
 
 from __future__ import annotations
@@ -523,6 +520,17 @@ def choose_key(document: SealingKeyDocument, *, now: int, suites: Sequence[str]
     raise _refuse(6, "no_usable_suite", "the preferred epoch has no key of a suite this client has")
 
 
+def _authenticated_document(envelope: bytes, *, jwks: Mapping[str, object], now: int,
+                            rules: TokenRules
+                            ) -> tuple[SealingKeyEnvelope, TokenClaims, SealingKeyDocument]:
+    parsed = parse_envelope(envelope)
+    claims = verify_token(parsed.att, jwks=jwks, now=now, rules=rules)
+    if not hmac.compare_digest(claims.nonce, document_binding(parsed.document)):
+        raise _refuse(3, "document_binding_mismatch",
+                      "the token's nonce is not the binding of the document")
+    return parsed, claims, parse_sealing_key_document(parsed.document)
+
+
 def check_envelope(envelope: bytes, *, jwks: Mapping[str, object], custody_list: bytes,
                    custody_bundle: bytes, integrated_time: int, now: int,
                    suites: Sequence[str], rules: TokenRules = PRODUCTION_TOKEN_RULES
@@ -530,14 +538,18 @@ def check_envelope(envelope: bytes, *, jwks: Mapping[str, object], custody_list:
     """Steps 2 to 6 on a ``/sealing-key`` answer, with a custody list whose
     Sigstore signature verified at ``integrated_time`` (step 4's signature
     check is the caller's)."""
-    parsed = parse_envelope(envelope)
-    claims = verify_token(parsed.att, jwks=jwks, now=now, rules=rules)
-    if not hmac.compare_digest(claims.nonce, document_binding(parsed.document)):
-        raise _refuse(3, "document_binding_mismatch",
-                      "the token's nonce is not the binding of the document")
-    document = parse_sealing_key_document(parsed.document)
+    parsed, claims, document = _authenticated_document(
+        envelope, jwks=jwks, now=now, rules=rules
+    )
     custody = parse_custody_list(custody_list)
     check_custody_list(custody, integrated_time=integrated_time, now=now, document=document)
+    return _checked_key(parsed, claims, document, custody, custody_list, custody_bundle,
+                        now=now, suites=suites)
+
+
+def _checked_key(parsed: SealingKeyEnvelope, claims: TokenClaims, document: SealingKeyDocument,
+                 custody: CustodyList, custody_list: bytes, custody_bundle: bytes, *,
+                 now: int, suites: Sequence[str]) -> CheckedSealingKey:
     if claims.image_digest not in custody.image_digests:
         raise _refuse(5, "image_digest_not_in_custody_list",
                       "the token's image digest is not in the custody list")
@@ -560,15 +572,12 @@ class SealingKeyChecker(Protocol):
 
 
 class ProductionSealingKeyChecker:
-    """Production's trust. This build cannot make step 4 (it neither fetches
-    the custody list from the trust hosts nor verifies its Sigstore bundle),
-    so it refuses to seal, by name, before anything is sent."""
+    """Refuse until trust transport and root refresh are available."""
 
     MESSAGE: Final = (
-        "sealing key check 4 cannot be made (custody_list_unverifiable): this build of the "
-        "SDK does not yet fetch the custody list from the trust hosts or verify its Sigstore "
-        "bundle, and no check is skipped, so nothing was sealed. Sealed batches are a "
-        "preview; create_unsealed() makes an unsealed batch"
+        "sealing key check 4 cannot be made (custody_list_unverifiable). This preview checks "
+        "Sigstore bundles offline with trustedrouter[sealed] but cannot fetch and refresh "
+        "custody evidence yet. Nothing was sealed. create_unsealed() makes an unsealed batch"
     )
 
     def ready(self) -> None:
