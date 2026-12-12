@@ -1484,6 +1484,10 @@ provenance = [
 receipts = [
     { name = "cryptography" },
 ]
+sealed = [
+    { name = "cryptography" },
+    { name = "sigstore" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -1506,13 +1510,15 @@ requires-dist = [
     { name = "cbor2", marker = "extra == 'attestation'", specifier = ">=6.1.4,<7" },
     { name = "cryptography", marker = "extra == 'attestation'" },
     { name = "cryptography", marker = "extra == 'receipts'" },
+    { name = "cryptography", marker = "extra == 'sealed'", specifier = ">=47.0.0" },
     { name = "httpcore", specifier = ">=1,<2" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "pydantic", specifier = ">=2.6" },
     { name = "pyopenssl", marker = "extra == 'attestation'", specifier = ">=24.0" },
     { name = "sigstore", marker = "extra == 'provenance'", specifier = "==4.5.1" },
+    { name = "sigstore", marker = "extra == 'sealed'", specifier = "==4.5.1" },
 ]
-provides-extras = ["attestation", "receipts", "provenance"]
+provides-extras = ["attestation", "receipts", "provenance", "sealed"]
 
 [package.metadata.requires-dev]
 dev = [

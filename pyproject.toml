@@ -27,6 +27,7 @@ classifiers = [
 attestation = ["pyopenssl>=24.0", "cryptography", "cbor2>=6.1.4,<7"]
 receipts = ["cryptography"]
 provenance = ["sigstore==4.5.1"]
+sealed = ["cryptography>=47.0.0", "sigstore==4.5.1"]
 
 [project.urls]
 Homepage = "https://trustedrouter.com"

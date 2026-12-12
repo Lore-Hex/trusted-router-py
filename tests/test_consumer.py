@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
@@ -24,7 +25,8 @@ SOURCES = {
     "_constants.py", "_errors.py", "_headers.py", "_orchestration.py", "_requests.py",
     "_retry.py", "_routing.py", "_sse.py", "_telemetry.py", "_transport.py",
     "_verified_transport.py", "_nitro.py", "_release_provenance.py",
-    "_sealed_checks.py", "_sealed_crypto.py", "_sealed_engine.py", "_sealed_errors.py",
+    "_sealed_checks.py", "_sealed_crypto.py", "_sealed_custody.py", "_sealed_engine.py",
+    "_sealed_errors.py",
     "_sealed_formats.py", "_sealed_jobfile.py", "_sealed_trust.py", "batches.py",
     "attestation.py", "client.py", "models.py", "oauth.py", "py.typed", "receipts.py", "session.py",
 }
@@ -125,8 +127,30 @@ def test_artifact_metadata(installed: Installed) -> None:
         assert metadata["Name"] == "trustedrouter"
         assert metadata["Version"] == "0.12.0"
         assert set(metadata.get_all("Provides-Extra", [])) == {
-            "attestation", "receipts", "provenance",
+            "attestation", "receipts", "provenance", "sealed",
         }
+        requires = [Requirement(dep) for dep in metadata.get_all("Requires-Dist", [])]
+        for minor in range(10, 15):
+            for extra, expected in (
+                ("", []),
+                ("attestation", [("cryptography", "")]),
+                ("receipts", [("cryptography", "")]),
+                ("provenance", [("sigstore", "==4.5.1")]),
+                ("sealed", [("cryptography", ">=47.0.0"), ("sigstore", "==4.5.1")]),
+            ):
+                env = {"extra": extra, "python_version": f"3.{minor}",
+                       "python_full_version": f"3.{minor}.0"}
+                selected = [
+                    dep for dep in requires if dep.name in {"cryptography", "sigstore"}
+                    and (dep.marker is None or dep.marker.evaluate(env))
+                ]
+                assert sorted((dep.name, str(dep.specifier)) for dep in selected) == expected
+                if extra == "sealed":
+                    (crypto,) = (dep for dep in selected if dep.name == "cryptography")
+                    assert "46.0.6" not in crypto.specifier
+                    assert "47.0.0rc1" not in crypto.specifier
+                    assert "47.0.0" in crypto.specifier
+                    assert "50.0.2" in crypto.specifier
         assert wheel.read(f"{DIST}.dist-info/entry_points.txt").decode() == (
             "[console_scripts]\ntrustedrouter = trustedrouter.__main__:main\n"
         )

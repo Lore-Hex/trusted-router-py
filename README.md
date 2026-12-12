@@ -551,12 +551,15 @@ knowing that a second batch may then run and be charged beside the first.
 
 Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
 suite; otherwise it uses X25519, which loses the protection against a later
-quantum computer for that batch, and nothing else. Sealed batches need the
-`cryptography` package.
+quantum computer for that batch, and nothing else. The optional
+`trustedrouter[sealed]` extra requires `cryptography>=47.0.0` and includes the
+Sigstore verifier. X-Wing also requires ML-KEM-768 support in the installed
+cryptographic backend.
 
-This is a preview. This build cannot yet check the sealing key's custody list
-(its fetch from the trust hosts and its Sigstore verification are not built), so
-`create` refuses to seal and sends nothing; no option turns a check off:
+This preview checks signed custody evidence offline with the packaged
+Sigstore root. Trust host retrieval and root refresh are still pending.
+Even with the extra installed, `create` refuses to seal and sends nothing.
+Every check is required.
 
 ```python
 from trustedrouter.batches import SealingKeyError

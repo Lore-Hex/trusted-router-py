@@ -13,8 +13,10 @@
   `retrieve_unsealed` and `delete_unsealed` keep today's unsealed batches.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
-- This build cannot yet check the sealing key's custody list, so `create`
-  refuses to seal (`SealingKeyError`, check 4). Until the gateway accepts
+- Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
+  and offline verification of signed custody lists. X-Wing also requires
+  backend support for ML-KEM-768. Trust retrieval and root refresh are pending,
+  so `create` refuses to seal (`SealingKeyError`, check 4). Until the gateway accepts
   sealed creates, it answers one as an unknown field
   (`SealedBatchesNotTakenError` on a body's first sending; after an attempt
   whose answer was lost, `SealedCreateUncertainError`, since another instance

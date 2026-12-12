@@ -1,7 +1,7 @@
 """Whether the X-Wing steps of the sealed batch tests run here.
 
-The X-Wing suite needs ML-KEM-768, which cryptography has from version 50 on;
-the SDK's lock pins an older one. Where it is missing, the sealed tests check
+The X-Wing suite needs ML-KEM-768. Cryptography 47 introduced the Python API.
+Backend support varies. Where it is missing, the sealed tests check
 each X-Wing step as the SDK's refusal of X-Wing by name, and run every other
 step. CI's ``xwing`` job pins cryptography to 50.0.2 (the version the
 gateway's CI uses) and sets ``TRUSTEDROUTER_TEST_XWING=required``: there a
