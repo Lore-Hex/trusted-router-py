@@ -899,8 +899,8 @@
   {
     "name": "sealed-files-before-send",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        # The body goes only when its job file did not get its name (another\n        # file took it, say). After an interrupt once the job file has its name,\n        # the two stay: they are a job that create(job_file=...) sends later.\n        if not _holds(job_file, encoded):\n            remove_file(body_path)\n        raise\n    body = body_path.read_bytes()\n    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                            external=external, fresh=True))",
-    "after": "    body = body_path.read_bytes()\n    result = yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                             external=external, fresh=True)\n    write_new_file(job_file, encoded)\n    return result",
+    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        # The body goes only when its job file did not get its name (another\n        # file took it, say). After an interrupt once the job file has its name,\n        # the two stay: they are a job that create(job_file=...) sends later.\n        if not _holds(job_file, encoded):\n            _remove_body(body_path, job, original)\n        raise\n    try:\n        body, info = _owned_body(body_path, job, digest.digest())\n    except FileNotFoundError:\n        raise SealedJobFileError(\"the body just sealed is gone\", reason=\"body_missing\",\n                                 path=body_path) from None\n    if not os.path.samestat(original, info):\n        raise SealedJobFileError(\"the body just sealed was replaced\", reason=\"body_changed\",\n                                 path=body_path)\n    if not _holds(job_file, encoded):\n        raise SealedJobFileError(\"the job file changed before the first send\",\n                                 reason=\"job_file_changed\", path=job_file)\n    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                            external=external, fresh=True))",
+    "after": "    body, _ = _owned_body(body_path, job, digest.digest())\n    result = yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                             external=external, fresh=True)\n    write_new_file(job_file, encoded)\n    return result",
     "test": "tests/test_sealed_batches.py::test_create_writes_the_job_and_its_body_before_it_sends"
   },
   {
@@ -1060,8 +1060,8 @@
   {
     "name": "sealed-resend-is-not-fresh",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "external=external,\n                            fresh=False))",
-    "after": "external=external,\n                            fresh=True))",
+    "before": "external=external, fresh=False))",
+    "after": "external=external, fresh=True))",
     "test": "tests/test_sealed_batches.py::test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist"
   },
   {
@@ -1147,8 +1147,8 @@
   },
   {
     "name": "sealed-job-file-same-batch",
-    "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    if current.batch_id != job.batch_id:",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "    if actual != expected:",
     "after": "    if False:",
     "test": "tests/test_sealed_batches.py::test_a_job_file_that_now_holds_another_batch_is_not_written"
   },
@@ -1169,8 +1169,8 @@
   {
     "name": "sealed-job-file-race-removes-body",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not _holds(job_file, encoded):\n            remove_file(body_path)",
-    "after": "        if False:\n            remove_file(body_path)",
+    "before": "        if not _holds(job_file, encoded):\n            _remove_body(body_path, job, original)",
+    "after": "        if False:\n            _remove_body(body_path, job, original)",
     "test": "tests/test_sealed_batches.py::test_a_job_file_that_appears_meanwhile_is_not_replaced"
   },
   {
@@ -1311,14 +1311,14 @@
   {
     "name": "sealed-named-job-file-keeps-its-body",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not _holds(job_file, encoded):\n            remove_file(body_path)",
-    "after": "        if True:\n            remove_file(body_path)",
+    "before": "        if not _holds(job_file, encoded):\n            _remove_body(body_path, job, original)",
+    "after": "        if True:\n            _remove_body(body_path, job, original)",
     "test": "tests/test_sealed_batches.py::test_an_interrupt_after_the_job_file_is_named_keeps_its_body"
   },
   {
     "name": "sealed-named-job-file-is-ours",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        return path.read_bytes() == data",
+    "before": "        return read_regular_file(path, len(data))[0] == data",
     "after": "        return path.exists()",
     "test": "tests/test_sealed_batches.py::test_a_job_file_that_appears_meanwhile_is_not_replaced"
   },
@@ -1356,5 +1356,56 @@
     "before": "if not step.sealed_model:",
     "after": "if False:",
     "test": "tests/test_sealed_batches.py::test_sealed_body_without_a_model_cannot_be_sent"
+  },
+  {
+    "name": "sealed-companion-name",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "if job.body is not None and job.body != body_file_name(path):",
+    "after": "if False:",
+    "test": "tests/test_sealed_batches.py::test_the_body_must_name_this_jobs_companion"
+  },
+  {
+    "name": "sealed-companion-bounds",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "if named.st_size > limit:",
+    "after": "if False:",
+    "test": "tests/test_sealed_batches.py::test_resend_and_cleanup_require_a_regular_bounded_body[oversize]"
+  },
+  {
+    "name": "sealed-first-body-bytes",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "elif hashlib.sha256(body).digest() != digest:",
+    "after": "elif False:",
+    "test": "tests/test_sealed_batches.py::test_first_post_uses_the_two_files_just_written[bytes-body_mismatch]"
+  },
+  {
+    "name": "sealed-cleanup-arrival",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "if not _same_file(checked, temporary.lstat()):",
+    "after": "if False:",
+    "test": "tests/test_sealed_batches.py::test_a_replacement_during_acceptance_is_never_removed[cleanup]"
+  },
+  {
+    "name": "sealed-opened-job-delete",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    job = read_job_file(path, expected_id=batch_id)",
+    "after": "    job = read_job_file(path)",
+    "test": "tests/test_sealed_batches.py::test_opened_handles_never_follow_a_different_job",
+    "expected_count": 4,
+    "occurrence": 3
+  },
+  {
+    "name": "sealed-replaced-job-id",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "read_job_file(candidate, expected_id=replaces.batch_id)",
+    "after": "read_job_file(candidate)",
+    "test": "tests/test_sealed_batches.py::test_the_replaced_job_must_still_be_at_its_name"
+  },
+  {
+    "name": "sealed-path-regular",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "if not stat.S_ISREG(named.st_mode):",
+    "after": "if False:",
+    "test": "tests/test_sealed_batches.py::test_recovery_refuses_nonregular_job_paths_before_opening"
   }
 ]

@@ -20,6 +20,8 @@ does when the gateway says no":
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 from collections.abc import Callable, Generator, Iterable, Mapping
@@ -38,6 +40,7 @@ from trustedrouter._sealed_errors import (
     SealedCreateError,
     SealedCreateRefusedError,
     SealedCreateUncertainError,
+    SealedCryptoUnavailableError,
     SealedFormatError,
     SealedJobFileError,
     SealedRequestRejectedError,
@@ -85,7 +88,8 @@ from trustedrouter._sealed_jobfile import (
     job_file_bytes,
     new_file,
     read_job_file,
-    remove_file,
+    read_regular_file,
+    remove_checked_file,
     write_new_file,
     write_replacing_file,
 )
@@ -216,18 +220,45 @@ def result_key_of(job: JobFile, external: crypto.Decapsulator | None) -> checks.
 
 
 def save(path: Path, job: JobFile) -> None:
-    write_replacing_file(path, job_file_bytes(job))
+    write_replacing_file(path, job_file_bytes(job), expected_id=job.batch_id)
 
 
 def _current(path: Path, job: JobFile) -> JobFile:
     """The job file as it is now. It is read again before its state is
     written, since another process may have written it meanwhile (a receipt
     that it got, say); it must still be this job's."""
-    current = read_job_file(path)
-    if current.batch_id != job.batch_id:
-        raise SealedJobFileError(f"{path.name} now holds another batch; it is not written",
-                                 reason="job_file_changed", path=path)
-    return current
+    return read_job_file(path, expected_id=job.batch_id)
+
+
+def _owned_body(path: Path, job: JobFile, digest: bytes | None = None
+                ) -> tuple[bytes, os.stat_result]:
+    """Check the stored header and encapsulation. For a new create we can
+    compare every byte to the stream just sealed, without parsing a second
+    copy of the whole body into memory before the first POST."""
+    try:
+        body, info = read_regular_file(path, MAX_CREATE_BODY_BYTES)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise SealedJobFileError("the stored body cannot be read", reason="body_invalid",
+                                 path=path) from exc
+    if digest is None:
+        _check_stored_body(body, job)
+    elif hashlib.sha256(body).digest() != digest:
+        raise SealedJobFileError("the stored body differs from the bytes just sealed",
+                                 reason="body_mismatch", path=path)
+    return body, info
+
+
+def _remove_body(path: Path, job: JobFile, original: os.stat_result) -> None:
+    """Leave a missing, changed or unrelated companion alone."""
+    try:
+        _, checked = _owned_body(path, job)
+    except (FileNotFoundError, SealedJobFileError):
+        return
+    if os.path.samestat(original, checked):
+        with contextlib.suppress(FileNotFoundError):
+            remove_checked_file(path, checked)
 
 
 def _accept(path: Path, job: JobFile, receipt: bytes | None) -> JobFile:
@@ -236,11 +267,15 @@ def _accept(path: Path, job: JobFile, receipt: bytes | None) -> JobFile:
     current = _current(path, job)
     if current.state == "accepted" and (receipt is None or current.receipt is not None):
         return current
-    body = path.parent / current.body if current.body is not None else None
+    body = path.parent / body_file_name(path)
+    original = None
+    if current.body is not None:
+        with contextlib.suppress(OSError):
+            original = body.lstat()
     updated = current.accepted(receipt)
     save(path, updated)
-    if body is not None:
-        remove_file(body)
+    if original is not None and _current(path, job).state == "accepted":
+        _remove_body(body, job, original)
     return updated
 
 
@@ -431,12 +466,18 @@ def create(ctx: Context, *, endpoint: str, model: str,
     # The body goes to its file as it is sealed, and the job file's bytes are
     # read back before either file has its name: a job that would not reopen
     # as itself leaves nothing behind and sends nothing.
+    digest = hashlib.sha256()
     with new_file(body_path) as body_out:
+        def write_chunk(chunk: bytes) -> None:
+            digest.update(chunk)
+            body_out.write(chunk)
+
         sealed, record = _seal_create_with(
             _fresh_randomness(), endpoint=endpoint, model=model, plaintexts=plaintexts,
             sealing=sealing, owner=owner, pool=pool,
             result=ResultKeyPlan(suites[0] if external is None else external.suite, external),
-            write=body_out.write)
+            write=write_chunk)
+        original = os.fstat(body_out.fileno())
         job = JobFile(
             batch_id=sealed.batch_id, endpoint=endpoint, model=model, count=len(custom_ids),
             header=sealed.header, enc=sealed.enc, result_key=record,
@@ -453,9 +494,19 @@ def create(ctx: Context, *, endpoint: str, model: str,
         # file took it, say). After an interrupt once the job file has its name,
         # the two stay: they are a job that create(job_file=...) sends later.
         if not _holds(job_file, encoded):
-            remove_file(body_path)
+            _remove_body(body_path, job, original)
         raise
-    body = body_path.read_bytes()
+    try:
+        body, info = _owned_body(body_path, job, digest.digest())
+    except FileNotFoundError:
+        raise SealedJobFileError("the body just sealed is gone", reason="body_missing",
+                                 path=body_path) from None
+    if not os.path.samestat(original, info):
+        raise SealedJobFileError("the body just sealed was replaced", reason="body_changed",
+                                 path=body_path)
+    if not _holds(job_file, encoded):
+        raise SealedJobFileError("the job file changed before the first send",
+                                 reason="job_file_changed", path=job_file)
     return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
                             external=external, fresh=True))
 
@@ -463,7 +514,7 @@ def create(ctx: Context, *, endpoint: str, model: str,
 def _holds(path: Path, data: bytes) -> bool:
     """The file at ``path`` holds exactly ``data``."""
     try:
-        return path.read_bytes() == data
+        return read_regular_file(path, len(data))[0] == data
     except OSError:
         return False
 
@@ -486,19 +537,21 @@ def resend(ctx: Context, *, job_file: Path, seconds: float,
         raise SealedCreateError(
             "this job was sealed for another API key; the gateway takes it from that key only",
             reason="owner_mismatch", outcome="stopped", job_file=job_file)
-    body_path = job_file.parent / job.body if job.body is not None else None
-    if body_path is None or not body_path.is_file():
-        found = yield from _evidence(view_of(job))
-        if found is not None:
-            return _accept(job_file, job, found.receipt)
-        raise SealedCreateUncertainError(
-            "the stored body is gone, so the create cannot be sent again; a read of the batch "
-            "by its id found nothing that the epoch signed. The batch may exist all the same",
-            reason="body_missing", outcome="uncertain", job_file=job_file)
-    body = body_path.read_bytes()
-    _check_stored_body(body, job)
-    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds, external=external,
-                            fresh=False))
+    if job.body is not None:
+        try:
+            body, _ = _owned_body(job_file.parent / job.body, job)
+        except FileNotFoundError:
+            pass
+        else:
+            return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
+                                    external=external, fresh=False))
+    found = yield from _evidence(view_of(job))
+    if found is not None:
+        return _accept(job_file, job, found.receipt)
+    raise SealedCreateUncertainError(
+        "the stored body is gone, so the create cannot be sent again; a read of the batch "
+        "by its id found nothing that the epoch signed. The batch may exist all the same",
+        reason="body_missing", outcome="uncertain", job_file=job_file)
 
 
 def _check_stored_body(body: bytes, job: JobFile) -> None:
@@ -834,11 +887,11 @@ def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
         yield Pause(wait)
 
 
-def refresh(ctx: Context, path: Path, *, seconds: float) -> Flow[Status]:
+def refresh(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[Status]:
     """Reads the job with its two headers: status and counts of a running job
     (and its receipt, checked, when the job file holds none yet); the summary
     of a job that has ended, checked."""
-    job = read_job_file(path)
+    job = read_job_file(path, expected_id=batch_id)
     view = view_of(job)
     try:
         reply, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
@@ -906,17 +959,27 @@ def _replaced_report(path: Path, replaces: Replaces) -> Flow[ReplacedReport]:
     view = replaced_view(replaces)
     found = yield from _evidence(view)
     named = Path(replaces.job_file)
-    exists = (named if named.is_absolute() else path.parent / named).is_file() or named.is_file()
+    candidates = [named] if named.is_absolute() else [path.parent / named, named]
+    exists = False
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                read_job_file(candidate, expected_id=replaces.batch_id)
+                exists = True
+                break
+        except (OSError, ValueError, SealedCryptoUnavailableError):
+            continue
     return ReplacedReport(replaces.batch_id, replaces.job_file, found is not None, exists,
                           None if found is None else found.kind)
 
 
-def wait(ctx: Context, path: Path, *, seconds: float) -> Flow[Status]:
+def wait(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[Status]:
     """``refresh`` until the job has ended, with the pauses the server suggests."""
     deadline = ctx.clock() + seconds
     pause = _WAIT_FIRST_PAUSE
     while True:
-        status = yield from refresh(ctx, path, seconds=max(0.0, deadline - ctx.clock()))
+        status = yield from refresh(ctx, path, batch_id=batch_id,
+                                    seconds=max(0.0, deadline - ctx.clock()))
         if status.ended:
             return status
         delay = _pause_for(status.retry_after, pause)
@@ -936,10 +999,11 @@ class CheckedSet:
     partial: bool
 
 
-def finished_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[CheckedSet]:
+def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
+                     ) -> Flow[CheckedSet]:
     """The finished job's summary and every answer, with checks 1 to 3 made
     over the whole set. Nothing is opened here."""
-    job = read_job_file(path)
+    job = read_job_file(path, expected_id=batch_id)
     view = view_of(job)
     _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
     if not isinstance(document, dict) or "final" not in document:
@@ -958,10 +1022,10 @@ def finished_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[Checke
     return CheckedSet(view, summary, tuple(answers), False)
 
 
-def partial_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[CheckedSet]:
+def partial_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[CheckedSet]:
     """For a job given up before it ended: the answers that exist, each
     verified on its own. Not the whole job."""
-    job = read_job_file(path)
+    job = read_job_file(path, expected_id=batch_id)
     view = view_of(job)
     _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock,
                                              partial=True)
@@ -988,9 +1052,9 @@ def partial_answers(ctx: Context, path: Path, *, seconds: float) -> Flow[Checked
     return CheckedSet(view, None, tuple(answers), True)
 
 
-def delete(ctx: Context, path: Path, *, seconds: float) -> Flow[None]:
+def delete(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[None]:
     """Deletes a finished job's answers on the gateway's side. The job file stays."""
-    job = read_job_file(path)
+    job = read_job_file(path, expected_id=batch_id)
     view = view_of(job)
     deadline = ctx.clock() + seconds
     pause = _FIRST_PAUSE

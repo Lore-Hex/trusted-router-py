@@ -80,7 +80,7 @@ from trustedrouter._sealed_errors import (
     SealingKeyError,
 )
 from trustedrouter._sealed_formats import check_batch_id
-from trustedrouter._sealed_jobfile import read_job_file
+from trustedrouter._sealed_jobfile import check_job_id, read_job_file
 from trustedrouter._verified_transport import require_verified
 
 if TYPE_CHECKING:
@@ -286,7 +286,7 @@ class SealedBatchJob:
         self.job_file = job_file
         self._result_key = result_key
         job = read_job_file(job_file)
-        self.id = job.batch_id
+        self.id = self._opened_id = job.batch_id
         self.suite, self.result_suite = engine.suites_of(job)
 
     def __repr__(self) -> str:
@@ -295,20 +295,20 @@ class SealedBatchJob:
     @property
     def state(self) -> str:
         """``sealed``, ``accepted`` or ``refused``, as the job file says now."""
-        return read_job_file(self.job_file).state
+        return read_job_file(self.job_file, expected_id=self._opened_id).state
 
     def refresh(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> SealedBatchStatus:
         """Reads the job: its status and counts while it runs (and its receipt,
         checked, when the job file holds none yet); its summary, checked, once
         it has ended."""
-        return self._driver.run(engine.refresh(_context(self._client), self.job_file,
-                                               seconds=timeout))
+        return self._driver.run(engine.refresh(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
     def wait(self, *, timeout: float) -> SealedBatchStatus:
         """``refresh`` until the job has ended, with the pauses the server
         suggests, for at most ``timeout`` seconds."""
-        return self._driver.run(engine.wait(_context(self._client), self.job_file,
-                                            seconds=timeout))
+        return self._driver.run(engine.wait(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
     def results(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> Iterator[SealedBatchResult]:
         """Every answer of the finished job, in request order, each verified
@@ -316,9 +316,10 @@ class SealedBatchJob:
         answers have passed their checks; an answer that then fails to open
         ends the iteration with ``SealedCheckError`` (check 4). One opened
         answer is held at a time."""
-        checked = self._driver.run(engine.finished_answers(_context(self._client), self.job_file,
-                                                           seconds=timeout))
-        key = engine.result_key_of(read_job_file(self.job_file), self._result_key)
+        checked = self._driver.run(engine.finished_answers(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+        job = read_job_file(self.job_file, expected_id=self._opened_id)
+        key = engine.result_key_of(job, self._result_key)
         for answer in checked.answers:
             yield _result(answer, checked.view, key, partial=False)
 
@@ -326,16 +327,18 @@ class SealedBatchJob:
                         ) -> Iterator[SealedBatchResult]:
         """For a job given up before it ended (its key was lost): the answers
         that exist, each verified, in index order. Not the whole job."""
-        checked = self._driver.run(engine.partial_answers(_context(self._client), self.job_file,
-                                                          seconds=timeout))
-        key = engine.result_key_of(read_job_file(self.job_file), self._result_key)
+        checked = self._driver.run(engine.partial_answers(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+        job = read_job_file(self.job_file, expected_id=self._opened_id)
+        key = engine.result_key_of(job, self._result_key)
         for answer in checked.answers:
             yield _result(answer, checked.view, key, partial=True)
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
         """Deletes the finished job's answers on the gateway's side. The job
         file stays."""
-        self._driver.run(engine.delete(_context(self._client), self.job_file, seconds=timeout))
+        self._driver.run(engine.delete(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
 
 class AsyncSealedBatchJob:
@@ -348,7 +351,7 @@ class AsyncSealedBatchJob:
         self.job_file = job_file
         self._result_key = result_key
         job = read_job_file(job_file)
-        self.id = job.batch_id
+        self.id = self._opened_id = job.batch_id
         self.suite, self.result_suite = engine.suites_of(job)
 
     def __repr__(self) -> str:
@@ -356,35 +359,37 @@ class AsyncSealedBatchJob:
 
     @property
     def state(self) -> str:
-        return read_job_file(self.job_file).state
+        return read_job_file(self.job_file, expected_id=self._opened_id).state
 
     async def refresh(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> SealedBatchStatus:
-        return await self._driver.run(engine.refresh(_context(self._client), self.job_file,
-                                                     seconds=timeout))
+        return await self._driver.run(engine.refresh(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
     async def wait(self, *, timeout: float) -> SealedBatchStatus:
-        return await self._driver.run(engine.wait(_context(self._client), self.job_file,
-                                                  seconds=timeout))
+        return await self._driver.run(engine.wait(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
     async def results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                       ) -> AsyncIterator[SealedBatchResult]:
         checked = await self._driver.run(engine.finished_answers(
-            _context(self._client), self.job_file, seconds=timeout))
-        key = engine.result_key_of(read_job_file(self.job_file), self._result_key)
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+        job = read_job_file(self.job_file, expected_id=self._opened_id)
+        key = engine.result_key_of(job, self._result_key)
         for answer in checked.answers:
             yield _result(answer, checked.view, key, partial=False)
 
     async def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                               ) -> AsyncIterator[SealedBatchResult]:
         checked = await self._driver.run(engine.partial_answers(
-            _context(self._client), self.job_file, seconds=timeout))
-        key = engine.result_key_of(read_job_file(self.job_file), self._result_key)
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+        job = read_job_file(self.job_file, expected_id=self._opened_id)
+        key = engine.result_key_of(job, self._result_key)
         for answer in checked.answers:
             yield _result(answer, checked.view, key, partial=True)
 
     async def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
-        await self._driver.run(engine.delete(_context(self._client), self.job_file,
-                                             seconds=timeout))
+        await self._driver.run(engine.delete(
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
 
 class Batches:
@@ -440,8 +445,10 @@ class Batches:
             _check_resend_arguments(pool, keep_custom_ids, replaces)
             flow = engine.resend(_context(self._client), job_file=path, seconds=timeout,
                                  external=result_key)
-        self._driver.run(flow)
-        return SealedBatchJob(self._client, path, result_key)
+        created = self._driver.run(flow)
+        opened = SealedBatchJob(self._client, path, result_key)
+        check_job_id(path, opened.id, created.batch_id)
+        return opened
 
     def open(self, job_file: str | os.PathLike[str], *,
              result_key: ExternalResultKey | None = None) -> SealedBatchJob:
@@ -511,8 +518,10 @@ class AsyncBatches:
             _check_resend_arguments(pool, keep_custom_ids, replaces)
             flow = engine.resend(_context(self._client), job_file=path, seconds=timeout,
                                  external=result_key)
-        await self._driver.run(flow)
-        return AsyncSealedBatchJob(self._client, path, result_key)
+        created = await self._driver.run(flow)
+        opened = AsyncSealedBatchJob(self._client, path, result_key)
+        check_job_id(path, opened.id, created.batch_id)
+        return opened
 
     def open(self, job_file: str | os.PathLike[str], *,
              result_key: ExternalResultKey | None = None) -> AsyncSealedBatchJob:
