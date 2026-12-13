@@ -660,16 +660,35 @@ release; like `verify_gateway_attestation_document()`, it reports
 same-socket follow-up challenge. `--connect-ip` is accepted only
 with `--session` and must not be empty.
 
+### Offline batch verification
+
+Run `trustedrouter batch inspect JOB` or
+`trustedrouter batch verify JOB SAVED_RESPONSE` to read local files without
+service calls or edits. `batch inspect` prints `batch_id`, `state`, `count`,
+`suite`, and `result_suite` without secrets. `batch verify` checks the signed
+summary, the complete index set, and each answer's run, encapsulation length,
+and signature against the job file while answers remain encrypted. Keep the
+sensitive job file safe and obtain it from a trusted source because these
+checks do not establish attestation. Both commands use compact JSON regardless
+of `--json`. On success, `verify` prints `verified` as true with `batch_id`,
+`status` and `count`. On failure it prints `verified` as false with the failed
+`check` number (1–3) or `null` if no check applies. Errors go to stderr in
+plain text. Exit codes are `0` for success, `1` for refusal or a file error and
+`2` for incorrect usage.
+
 ### Agent and JSON contract
 
-Pass global `--json` before or after a subcommand. Non-streaming successes emit
-one compact JSON object on stdout:
+Pass `--json` before or after a subcommand. The envelope and JSON error
+contract below applies only to commands other than offline `batch inspect` and
+`batch verify`. For those other commands, non-streaming successes emit one
+compact JSON object on stdout:
 
 ```json
 {"command":"chat","data":{"id":"chatcmpl-example","choices":[]},"ok":true}
 ```
 
-Errors emit one compact object on stderr and never mix in usage text:
+For all commands other than `batch inspect` and `batch verify`, errors emit one
+compact object on stderr and never mix in usage text:
 
 ```json
 {"error":{"message":"invalid","status_code":401,"type":"authentication_error"},"ok":false}
