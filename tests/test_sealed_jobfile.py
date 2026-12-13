@@ -35,6 +35,37 @@ def b64(value: str) -> bytes:
     return base64.b64decode(value)
 
 
+def sealing_document(epoch_name: str = "epoch") -> bytes:
+    raw = EPOCHS[epoch_name]
+    record = raw["record"]
+    document = {
+        "v": 1,
+        "as_of": record["created_at"] + 60,
+        "custody_list": {"issued_at": record["genesis_list_issued_at"], "sha256": "00" * 32},
+        "epochs": [
+            {
+                "epoch_id": record["epoch_id"],
+                "created_at": record["created_at"],
+                "seal_not_after": record["seal_not_after"],
+                "open_not_after": record["open_not_after"],
+                "rule": record["rule"],
+                "genesis_digest": record["genesis_digest"],
+                "genesis_list_issued_at": record["genesis_list_issued_at"],
+                "keys": [
+                    {"key_id": info["id"], "suite": suite, "public_key": info["public_b64"]}
+                    for suite, info in raw["suites"].items()
+                ],
+                "result_signing_key": {
+                    "alg": raw["result_signing"]["alg"],
+                    "public_key": raw["result_signing"]["public_b64"],
+                },
+                "preferred": True,
+            }
+        ],
+    }
+    return json.dumps(document, separators=(",", ":")).encode("ascii")
+
+
 def job_of(name: str, **changes: Any) -> jobfile.JobFile:
     """A job file for a vector case: the case's header, enc and result key from its seed."""
     case = ANSWERS[name]
@@ -57,7 +88,7 @@ def job_of(name: str, **changes: Any) -> jobfile.JobFile:
             EPOCHS["epoch"]["record"]["seal_not_after"],
             EPOCHS["epoch"]["record"]["open_not_after"],
         ),
-        key_evidence=KeyEvidence(b'{"v":1}', "a.b.c", b'{"schema":"x"}', b"{}"),
+        key_evidence=KeyEvidence(sealing_document(), "a.b.c", b'{"schema":"x"}', b"{}"),
         state="sealed",
         body="orders.sealed.body",
         custom_ids=tuple(f"request-{i}" for i in range(parsed.count)),
@@ -89,13 +120,47 @@ def test_a_job_file_in_each_state_reads_back(name: str) -> None:
         return
     refusal = next(c for c in REFUSALS if c["name"] == name)["refusals"][0]["json"].encode()
     receipt = b64(next(c for c in REFUSALS if c["name"] == name)["receipt"]["receipt_b64"])
-    for job in (job_of(name), job_of(name).accepted(receipt), job_of(name).refused(refusal)):
+    sealed = job_of(name)
+    accepted_with_receipt = sealed.accepted(receipt)
+    accepted_without_receipt = sealed.accepted(None)
+    refused_job = sealed.refused(refusal)
+    recovered_with_receipt = refused_job.accepted(receipt)
+    recovered_without_receipt = refused_job.accepted(None)
+    refreshed_accepted = accepted_with_receipt.accepted(None)
+    for job in (
+        sealed,
+        accepted_with_receipt,
+        accepted_without_receipt,
+        refused_job,
+        recovered_with_receipt,
+        recovered_without_receipt,
+        refreshed_accepted,
+    ):
         raw = jobfile.encode_job_file(job)
         assert jobfile.decode_job_file(raw) == job
-        assert raw.endswith(b"\n") and list(json.loads(raw))[:3] == ["v", "batch_id", "endpoint"]
-    accepted = job_of(name).accepted(receipt)
-    assert (accepted.state, accepted.body, accepted.receipt) == ("accepted", None, receipt)
-    assert job_of(name).refused(refusal).refusal == refusal
+        assert jobfile.job_file_bytes(job) == raw
+        assert not raw.endswith(b"\n") and raw.isascii()
+        assert list(json.loads(raw))[:3] == ["v", "batch_id", "endpoint"]
+    assert (
+        accepted_with_receipt.state,
+        accepted_with_receipt.body,
+        accepted_with_receipt.receipt,
+        accepted_with_receipt.refusal,
+    ) == ("accepted", None, receipt, None)
+    assert (
+        recovered_with_receipt.state,
+        recovered_with_receipt.body,
+        recovered_with_receipt.receipt,
+        recovered_with_receipt.refusal,
+    ) == ("accepted", None, receipt, None)
+    assert (
+        recovered_without_receipt.state,
+        recovered_without_receipt.body,
+        recovered_without_receipt.receipt,
+        recovered_without_receipt.refusal,
+    ) == ("accepted", None, None, None)
+    assert refreshed_accepted == accepted_with_receipt
+    assert refused_job.refusal == refusal
 
 
 @pytest.mark.parametrize("name", sorted(ANSWERS))
@@ -140,18 +205,36 @@ def test_exactly_one_of_seed_and_external() -> None:
 
 
 def test_a_file_that_does_not_hold_together_is_refused() -> None:
-    base = raw_of(job_of("managed-x25519"))
+    job = job_of("managed-x25519")
+    base = raw_of(job)
     other = ANSWERS["managed-xwing-result-x25519"]
+    case_refusals = next(c for c in REFUSALS if c["name"] == "managed-x25519")
+    valid_receipt_b64 = case_refusals["receipt"]["receipt_b64"]
+    valid_refusal_bytes = case_refusals["refusals"][0]["json"].encode()
+    valid_refusal_b64 = base64.b64encode(valid_refusal_bytes).decode()
+    other_refusal_bytes = next(
+        c for c in REFUSALS if c["name"] == "pool-x25519"
+    )["refusals"][0]["json"].encode()
 
     def changed(**members: Any) -> bytes:
         return encoded({**base, **members})
 
+    def without(*names: str) -> dict[str, Any]:
+        return {k: v for k, v in base.items() if k not in names}
+
     refused(changed(batch_id="batch_" + "0" * 32), "job_file_mismatch")
+    refused(changed(batch_id=123))
     refused(changed(model="another/model"), "job_file_mismatch")
     refused(changed(count=4), "job_file_mismatch")
+    refused(changed(count=True))
+    refused(changed(count=3.0))
     refused(changed(enc=other["enc_b64"]))
     refused(changed(header=base64.b64encode(b"x" * 40).decode()))
-    refused(changed(v=2), "job_file_version")
+    newer = refused(changed(v=2), "job_file_version")
+    assert "newer" in str(newer)
+    refused(changed(v=2, future_field=1), "job_file_version")
+    refused(changed(v=0), "job_file_version")
+    refused(changed(v=True), "job_file_version")
     refused(changed(state="done"))
     refused(changed(unknown=1))
     refused(changed(receipt=base64.b64encode(b"x" * 63).decode()))
@@ -160,6 +243,98 @@ def test_a_file_that_does_not_hold_together_is_refused() -> None:
     refused(changed(epoch={**base["epoch"], "id": "X" * 32}))
     refused(changed(epoch={**base["epoch"], "seal_not_after": -1}))
     refused(changed(key_evidence={**base["key_evidence"], "att": ""}))
+
+    # State/body/receipt/refusal consistency and cryptographic verification.
+    refused(encoded(without("body")))
+    refused(changed(receipt=valid_receipt_b64))
+    refused(changed(refusal=valid_refusal_b64))
+    accepted_base = {**without("body"), "state": "accepted"}
+    refused(encoded({**accepted_base, "body": "orders.sealed.body"}))
+    refused(encoded({**accepted_base, "body": None}))
+    refused(encoded({**accepted_base, "refusal": valid_refusal_b64}))
+    refused(encoded({**accepted_base, "receipt": base64.b64encode(b"x" * 63).decode()}))
+    bad_receipt = bytearray(b64(valid_receipt_b64))
+    bad_receipt[0] ^= 1
+    refused(encoded({**accepted_base, "receipt": base64.b64encode(bytes(bad_receipt)).decode()}))
+    refused_base = {**base, "state": "refused", "refusal": valid_refusal_b64}
+    refused(encoded({k: v for k, v in refused_base.items() if k != "body"}))
+    refused(encoded({k: v for k, v in refused_base.items() if k != "refusal"}))
+    refused(encoded({**refused_base, "receipt": valid_receipt_b64}))
+    refused(encoded({**refused_base, "refusal": base64.b64encode(b'{"batch_id":1}').decode()}))
+    refused(encoded({**refused_base, "refusal": base64.b64encode(other_refusal_bytes).decode()}))
+    wrong_epoch_refusal = json.loads(valid_refusal_bytes)
+    wrong_epoch_refusal["epoch"] = EPOCHS["other-epoch"]["record"]["epoch_id"]
+    refused(
+        encoded({
+            **refused_base,
+            "refusal": base64.b64encode(
+                json.dumps(wrong_epoch_refusal, separators=(",", ":")).encode()
+            ).decode(),
+        }),
+        "job_file_mismatch",
+    )
+    bad_sig_refusal = json.loads(valid_refusal_bytes)
+    bad_sig = bytearray(b64(bad_sig_refusal["sig"]))
+    bad_sig[0] ^= 1
+    bad_sig_refusal["sig"] = base64.b64encode(bytes(bad_sig)).decode()
+    refused(
+        encoded({
+            **refused_base,
+            "refusal": base64.b64encode(
+                json.dumps(bad_sig_refusal, separators=(",", ":")).encode()
+            ).decode(),
+        })
+    )
+
+    # Epoch / document / result_signing_key / times / header sealing key consistency.
+    refused(changed(key_evidence={
+        **base["key_evidence"],
+        "document": base64.b64encode(b'{"v":1}').decode(),
+    }))
+    refused(
+        changed(epoch={**base["epoch"], "id": EPOCHS["other-epoch"]["record"]["epoch_id"]}),
+        "job_file_mismatch",
+    )
+    refused(
+        changed(epoch={
+            **base["epoch"],
+            "result_signing_key": EPOCHS["other-epoch"]["result_signing"]["public_b64"],
+        }),
+        "job_file_mismatch",
+    )
+    refused(
+        changed(epoch={**base["epoch"], "seal_not_after": base["epoch"]["seal_not_after"] + 1}),
+        "job_file_mismatch",
+    )
+    refused(
+        changed(epoch={**base["epoch"], "open_not_after": base["epoch"]["open_not_after"] + 1}),
+        "job_file_mismatch",
+    )
+    doc_without_x25519 = json.loads(sealing_document())
+    doc_without_x25519["epochs"][0]["keys"] = [
+        k for k in doc_without_x25519["epochs"][0]["keys"] if k["suite"] != formats.SUITE_X25519
+    ]
+    refused(
+        changed(key_evidence={
+            **base["key_evidence"],
+            "document": base64.b64encode(json.dumps(doc_without_x25519).encode()).decode(),
+        }),
+        "job_file_mismatch",
+    )
+    doc_bad_key = json.loads(sealing_document())
+    for key_entry in doc_bad_key["epochs"][0]["keys"]:
+        if key_entry["suite"] == formats.SUITE_X25519:
+            tampered_pub = bytearray(b64(key_entry["public_key"]))
+            tampered_pub[0] ^= 1
+            key_entry["public_key"] = base64.b64encode(bytes(tampered_pub)).decode()
+    refused(
+        changed(key_evidence={
+            **base["key_evidence"],
+            "document": base64.b64encode(json.dumps(doc_bad_key).encode()).decode(),
+        }),
+        "job_file_mismatch",
+    )
+
     # Another public key with the seed: the seed does not give it.
     result_key = {**base["result_key"], "public_key": other["result_key"]["public_b64"]}
     refused(changed(result_key=result_key), "job_file_seed_mismatch")
@@ -172,11 +347,64 @@ def test_a_file_that_does_not_hold_together_is_refused() -> None:
     refused(changed(result_key=result_key), "job_file_mismatch")
     for name in ("../orders.body", "/var/orders.body", "..", "", "a\\b"):
         refused(changed(body=name))
-    refused(encoded(base)[:-1] + b',"v":1}')
+
+    # Step 4: repeated JSON names follow last-wins, and the last value is validated.
+    assert jobfile.decode_job_file(encoded(base)[:-1] + b',"v":1}') == job
+    assert jobfile.decode_job_file(b'{"model":"another/model",' + encoded(base)[1:]) == job
+    refused(encoded(base)[:-1] + b',"v":2}', "job_file_version")
+    refused(encoded(base)[:-1] + b',"model":"another/model"}', "job_file_mismatch")
+    refused(encoded(base)[:-1] + b',"count":true}')
+
+    # Flexible input whitespace is accepted; a UTF-8 BOM is not valid JSON input.
+    pretty = ("\n  " + json.dumps(base, indent=2) + "\n").encode("utf-8")
+    assert jobfile.decode_job_file(pretty) == job
+    refused(b"\xef\xbb\xbf" + encoded(base))
     refused(b"[]")
     refused(b"\xff")
     refused(b"x" * (jobfile.MAX_JOB_FILE_BYTES + 1))
     refused(json.dumps({**base, "count": float("nan")}).encode())
+
+
+def test_strict_integer_count_refuses_bool_for_single_request() -> None:
+    epoch_data = EPOCHS["epoch"]
+    record = epoch_data["record"]
+    x25519 = epoch_data["suites"][formats.SUITE_X25519]
+    result_pub = b64(ANSWERS["managed-x25519"]["result_key"]["public_b64"])
+    header = formats.Header(
+        suite=formats.SUITE_X25519,
+        key_id=x25519["id"],
+        endpoint="/v1/chat/completions",
+        model="meta-llama/llama-3.3-70b-instruct",
+        count=1,
+        owner="00" * 32,
+        seal_id=b"\x01" * 16,
+        result_suite=formats.SUITE_X25519,
+        result_public_key=result_pub,
+    ).encode()
+    enc = b"\x02" * 32
+    batch_id = formats.compute_batch_id(header, enc)
+    job = jobfile.JobFile(
+        batch_id=batch_id,
+        endpoint="/v1/chat/completions",
+        model="meta-llama/llama-3.3-70b-instruct",
+        count=1,
+        header=header,
+        enc=enc,
+        result_key=jobfile.ResultKeyRecord(formats.SUITE_X25519, result_pub, None, "key-1"),
+        epoch=jobfile.EpochRef(
+            record["epoch_id"],
+            b64(epoch_data["result_signing"]["public_b64"]),
+            record["seal_not_after"],
+            record["open_not_after"],
+        ),
+        key_evidence=KeyEvidence(sealing_document(), "a.b.c", b'{"schema":"x"}', b"{}"),
+        state="sealed",
+        body="orders.sealed.body",
+    )
+    base = raw_of(job)
+    assert jobfile.decode_job_file(encoded(base)) == job
+    refused(encoded({**base, "count": True}))
+    refused(encoded({**base, "count": 1.0}))
 
 
 def test_replaces_names_the_job_and_holds_nothing_of_its_result_key() -> None:
@@ -201,6 +429,12 @@ def test_replaces_names_the_job_and_holds_nothing_of_its_result_key() -> None:
     refused(encoded(document), "job_file_mismatch")
     document["replaces"]["enc"] = "AA=="
     refused(encoded(document))
+    # Replacing itself is refused.
+    self_replacing = job_of("managed-x25519", replaces=replaces)
+    refused(jobfile.encode_job_file(self_replacing), "job_file_mismatch")
+    with pytest.raises(SealedJobFileError) as caught:
+        jobfile.job_file_bytes(self_replacing)
+    assert caught.value.reason == "job_file_mismatch"
 
 
 def test_repr_holds_no_key_material() -> None:

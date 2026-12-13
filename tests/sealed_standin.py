@@ -11,6 +11,7 @@ answer, and so on.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,6 +45,9 @@ class Epoch:
     created_at: int
     keys: dict[str, tuple[bytes, bytes, str]]  # suite: (private, public, key id)
     signing_seed: bytes = field(repr=False)
+    rule: str = "release-list-v1"
+    genesis_digest: str = "sha256:" + "ab" * 32
+    genesis_list_issued_at: int | None = None
 
     @property
     def signing_public(self) -> bytes:
@@ -57,28 +61,64 @@ class Epoch:
     def checked(self, suites: tuple[str, ...]) -> CheckedSealingKey:
         suite = next(s for s in suites if s in self.keys)
         _, public, key_id = self.keys[suite]
+        genesis_list_issued_at = (
+            max(0, self.created_at - 3600)
+            if self.genesis_list_issued_at is None
+            else self.genesis_list_issued_at
+        )
         epoch = SealingEpoch(
             self.id,
             self.created_at,
             self.seal_not_after,
             self.open_not_after,
-            "release-list-v1",
-            "sha256:" + "ab" * 32,
-            self.created_at - 3600,
+            self.rule,
+            self.genesis_digest,
+            genesis_list_issued_at,
             tuple(EpochKey(k, s, p) for s, (_, p, k) in self.keys.items()),
             self.signing_public,
             True,
         )
+        custody_list_issued_at = NOW - 3600
+        custody_list = b'{"schema":"tr.custody-accepted/1"}'
+        document = json.dumps(
+            {
+                "v": 1,
+                "as_of": max(epoch.created_at, NOW - 120),
+                "custody_list": {
+                    "issued_at": custody_list_issued_at,
+                    "sha256": hashlib.sha256(custody_list).hexdigest(),
+                },
+                "epochs": [
+                    {
+                        "epoch_id": epoch.epoch_id,
+                        "created_at": epoch.created_at,
+                        "seal_not_after": epoch.seal_not_after,
+                        "open_not_after": epoch.open_not_after,
+                        "rule": epoch.rule,
+                        "genesis_digest": epoch.genesis_digest,
+                        "genesis_list_issued_at": epoch.genesis_list_issued_at,
+                        "keys": [
+                            {"key_id": k.key_id, "suite": k.suite, "public_key": b64(k.public_key)}
+                            for k in epoch.keys
+                        ],
+                        "result_signing_key": {
+                            "alg": "Ed25519",
+                            "public_key": b64(epoch.result_signing_key),
+                        },
+                        "preferred": epoch.preferred,
+                    }
+                ],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
         return CheckedSealingKey(
             epoch=epoch,
             suite=suite,
             key_id=key_id,
             public_key=public,
             image_digest="sha256:" + "ab" * 32,
-            custody_list_issued_at=NOW - 3600,
-            evidence=KeyEvidence(
-                b'{"v":1}', "header.claims.signature", b'{"schema":"tr.custody-accepted/1"}', b"{}"
-            ),
+            custody_list_issued_at=custody_list_issued_at,
+            evidence=KeyEvidence(document, "header.claims.signature", custody_list, b"{}"),
         )
 
 
@@ -97,6 +137,9 @@ def epoch(name: str) -> Epoch:
         record["created_at"],
         keys,
         bytes.fromhex(raw["result_signing"]["seed_hex"]),
+        record["rule"],
+        record["genesis_digest"],
+        record["genesis_list_issued_at"],
     )
 
 

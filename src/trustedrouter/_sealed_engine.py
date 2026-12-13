@@ -78,6 +78,7 @@ from trustedrouter._sealed_formats import (
     sealed_request_bytes,
     sealed_request_size,
     suite_info,
+    summary_from_read,
 )
 from trustedrouter._sealed_jobfile import (
     EpochRef,
@@ -402,7 +403,7 @@ def _seal_create_with(randomness: _SealingRandomness, *, endpoint: str, model: s
 
 
 def _check_body_size(prefix: int, plaintexts: list[bytes]) -> None:
-    """The create's body stays within 32 MiB; when it would not, say how many
+    """The create's body stays within 10 MiB; when it would not, say how many
     of the requests fit, before anything is sent."""
     size = prefix + len(CREATE_BODY_SUFFIX)
     for index, plaintext in enumerate(plaintexts):
@@ -410,7 +411,7 @@ def _check_body_size(prefix: int, plaintexts: list[bytes]) -> None:
         if size > MAX_CREATE_BODY_BYTES:
             raise SealedFormatError(
                 "create_too_large",
-                f"the sealed body would exceed the create's 32 MiB; the first {index} of the "
+                f"the sealed body would exceed the create's 10 MiB; the first {index} of the "
                 f"{len(plaintexts)} requests fit")
 
 
@@ -521,6 +522,12 @@ def _holds(path: Path, data: bytes) -> bool:
 
 def _replaces_record(path: Path) -> Replaces:
     old = read_job_file(path)
+    if old.state == "accepted":
+        raise SealedJobFileError(
+            "the job to replace was accepted already",
+            reason="already_accepted",
+            path=path,
+        )
     return Replaces(old.batch_id, old.header, old.enc, old.epoch.id,
                     old.epoch.result_signing_key, str(path))
 
@@ -766,6 +773,35 @@ def _read(view: checks.BatchView, *, partial: bool = False) -> Flow[HttpAnswer |
     return reply
 
 
+def _signed_evidence(document: object, view: checks.BatchView) -> Evidence | None:
+    """A receipt, a final summary or an individual answer in a parsed read,
+    each checked independently with the key the client holds; no key and no
+    statement is taken from the answer, and no warnings are emitted."""
+    if not isinstance(document, dict) or document.get("sealed") is not True:
+        return None
+    try:
+        return Evidence("receipt", checks.check_batch_object_receipt(document, view))
+    except SealedFormatError:
+        pass
+    if "final" in document:
+        try:
+            checks.check_summary(summary_from_read(document), view)
+        except SealedFormatError:
+            pass
+        else:
+            return Evidence("summary")
+    results = document.get("results")
+    if isinstance(results, list):
+        for position, item in enumerate(results):
+            try:
+                raw = rebuild(item, RETURNED_ANSWER)
+                checks.check_partial_answer(raw, view, position=position)
+            except SealedFormatError:
+                continue
+            return Evidence("answer")
+    return None
+
+
 def evidence_in(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> Evidence | None:
     """A receipt, a final summary or an answer in a read, verified with the
     key the client holds; no key and no statement is taken from the answer."""
@@ -775,22 +811,7 @@ def evidence_in(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> Evidenc
         document = read_api_answer(reply.body, limit=None, what="read answer")
     except SealedFormatError:
         return None
-    if isinstance(document, dict) and "final" in document:
-        try:
-            parts = finished_read_parts(document)
-        except SealedFormatError:
-            return None
-        try:
-            checks.check_summary(parts.summary, view)
-        except SealedFormatError:
-            # No summary that verifies: an answer that verifies on its own proves it.
-            answers = checks.check_partial_answers(parts.answers, view)
-            return Evidence("answer") if answers else None
-        return Evidence("summary")
-    try:
-        return Evidence("receipt", checks.check_batch_object_receipt(document, view))
-    except SealedFormatError:
-        return None
+    return _signed_evidence(document, view)
 
 
 def _evidence(view: checks.BatchView) -> Flow[Evidence | None]:
@@ -887,26 +908,60 @@ def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
         yield Pause(wait)
 
 
-def refresh(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[Status]:
+@dataclass
+class ReplacementHistory:
+    """Retains the original predecessor and its first verified evidence
+    across ``refresh`` and ``wait`` calls."""
+
+    original: Replaces | None = None
+    verified: ReplacedReport | None = None
+
+
+def refresh(
+    ctx: Context,
+    path: Path,
+    *,
+    batch_id: str,
+    seconds: float,
+    history: ReplacementHistory | None = None,
+) -> Flow[Status]:
     """Reads the job with its two headers: status and counts of a running job
     (and its receipt, checked, when the job file holds none yet); the summary
     of a job that has ended, checked."""
     job = read_job_file(path, expected_id=batch_id)
     view = view_of(job)
+    if history is None:
+        history = ReplacementHistory()
+    if history.original is None:
+        history.original = job.replaces
+    replaces = history.original
     try:
         reply, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
     except SealedBatchReadError as exc:
-        if job.replaces is None:
+        if replaces is None:
             raise
         # The new job has no answer of its own; what is known of the one it
         # replaces is reported all the same, and this job's state is unchanged.
-        report = yield from _replaced_report(path, job.replaces)
-        raise _with_replaced(exc, report, job) from None
+        report = yield from _resolve_replaced(path, replaces, history)
+        raise _with_replaced(exc, report, job.state) from None
+    except SealedFormatError as exc:
+        if replaces is None:
+            raise
+        report = yield from _resolve_replaced(path, replaces, history)
+        raise _attach_replaced(exc, report, job.state) from None
     summary = None
     receipt_verified = False
     if isinstance(document, dict) and "final" in document:
-        parts = finished_read_parts(document)
-        checked = checks.check_summary(parts.summary, view)
+        try:
+            checked = checks.check_summary(summary_from_read(document), view)
+        except SealedFormatError as exc:
+            evidence = _signed_evidence(document, view)
+            if evidence is not None:
+                job = _accept(path, job, evidence.receipt)
+            if replaces is not None:
+                report = yield from _resolve_replaced(path, replaces, history)
+                raise _attach_replaced(exc, report, job.state) from None
+            raise
         summary = Summary(checked.status, checked.count, checked.completed, checked.failed,
                           checked.created_at, checked.finalized_at, checked.ended_at,
                           checked.usage)
@@ -918,9 +973,16 @@ def refresh(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[
             job = _accept(path, job, receipt if job.receipt is None else None)
         except SealedFormatError:
             receipt_verified = False
+            evidence = _signed_evidence(document, view)
+            if evidence is not None:
+                job = _accept(path, job, evidence.receipt)
+    elif isinstance(document, dict):
+        evidence = _signed_evidence(document, view)
+        if evidence is not None:
+            job = _accept(path, job, evidence.receipt)
     replaced = None
-    if job.replaces is not None:
-        replaced = yield from _replaced_report(path, job.replaces)
+    if replaces is not None:
+        replaced = yield from _resolve_replaced(path, replaces, history)
     status = document.get("status") if isinstance(document, dict) else None
     if summary is not None:
         status = summary.status
@@ -934,23 +996,50 @@ def refresh(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[
         retry_after=_retry_after(reply))
 
 
-def _with_replaced(exc: SealedBatchReadError, report: ReplacedReport, job: JobFile
-                   ) -> SealedBatchReadError:
+def _replaced_note(report: ReplacedReport, state: str) -> str:
     if report.accepted:
         where = (f"its job file is {report.job_file}" if report.job_file_found else
                  f"its job file ({report.job_file}) cannot be found; it alone opens that batch's "
                  "answers")
-        said = (f"{exc} The batch this job replaces ({report.batch_id}) was accepted after all, "
+        return (f"The batch this job replaces ({report.batch_id}) was accepted after all, "
                 f"by something its epoch signed; {where}. This job's own state is still "
-                f"{job.state}.")
-    else:
-        said = (f"{exc} Nothing that its epoch signed was found for the batch this job "
-                f"replaces ({report.batch_id}).")
+                f"{state}.")
+    return (f"Nothing that its epoch signed was found for the batch this job "
+            f"replaces ({report.batch_id}).")
+
+
+def _with_replaced(exc: SealedBatchReadError, report: ReplacedReport, state: str
+                   ) -> SealedBatchReadError:
+    said = f"{exc} {_replaced_note(report, state)}"
     out = SealedBatchReadError(said, reason=exc.reason, outcome=exc.outcome,
                                status_code=exc.status_code,
                                proof_of_acceptance=exc.proof_of_acceptance)
     out.replaced = report
     return out
+
+
+def _attach_replaced(exc: SealedFormatError, report: ReplacedReport, state: str
+                     ) -> SealedFormatError:
+    exc.replaced = report
+    exc.args = (f"{exc} {_replaced_note(report, state)}",)
+    return exc
+
+
+def _resolve_replaced(
+    path: Path, replaces: Replaces, history: ReplacementHistory
+) -> Flow[ReplacedReport]:
+    report = yield from _replaced_report(path, replaces)
+    if history.verified is not None:
+        report = ReplacedReport(
+            batch_id=history.verified.batch_id,
+            job_file=history.verified.job_file,
+            accepted=history.verified.accepted,
+            job_file_found=report.job_file_found,
+            evidence=history.verified.evidence,
+        )
+    elif report.accepted:
+        history.verified = report
+    return report
 
 
 def _replaced_report(path: Path, replaces: Replaces) -> Flow[ReplacedReport]:
@@ -963,32 +1052,64 @@ def _replaced_report(path: Path, replaces: Replaces) -> Flow[ReplacedReport]:
     exists = False
     for candidate in candidates:
         try:
-            if candidate.is_file():
-                read_job_file(candidate, expected_id=replaces.batch_id)
-                exists = True
-                break
+            old = read_job_file(candidate, expected_id=replaces.batch_id)
         except (OSError, ValueError, SealedCryptoUnavailableError):
             continue
+        if (
+            old.epoch.id == replaces.epoch_id
+            and old.epoch.result_signing_key == replaces.result_signing_key
+        ):
+            exists = True
+            break
     return ReplacedReport(replaces.batch_id, replaces.job_file, found is not None, exists,
                           None if found is None else found.kind)
 
 
-def wait(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[Status]:
+def wait(
+    ctx: Context,
+    path: Path,
+    *,
+    batch_id: str,
+    seconds: float,
+    history: ReplacementHistory | None = None,
+) -> Flow[Status]:
     """``refresh`` until the job has ended, with the pauses the server suggests."""
     deadline = ctx.clock() + seconds
     pause = _WAIT_FIRST_PAUSE
+    if history is None:
+        history = ReplacementHistory()
     while True:
-        status = yield from refresh(ctx, path, batch_id=batch_id,
-                                    seconds=max(0.0, deadline - ctx.clock()))
+        status = yield from refresh(
+            ctx,
+            path,
+            batch_id=batch_id,
+            seconds=max(0.0, deadline - ctx.clock()),
+            history=history,
+        )
         if status.ended:
             return status
         delay = _pause_for(status.retry_after, pause)
         pause = min(pause * 1.5, _WAIT_LAST_PAUSE)
         if ctx.clock() + delay > deadline:
-            raise SealedBatchReadError(
+            timeout_exc = SealedBatchReadError(
                 f"the job had not ended when the time allowed was over (its status was "
                 f"{status.status or 'unknown'})", reason="timeout", outcome="timeout")
+            if status.replaced is not None:
+                timeout_exc = _with_replaced(timeout_exc, status.replaced, status.state)
+            raise timeout_exc
         yield Pause(delay)
+
+
+@dataclass(frozen=True)
+class PartialCandidate:
+    position: int
+    answer: checks.CheckedAnswer
+
+
+@dataclass(frozen=True)
+class PartialRejection:
+    position: int
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -997,6 +1118,8 @@ class CheckedSet:
     summary: Summary | None
     answers: tuple[checks.CheckedAnswer, ...]
     partial: bool
+    candidates: tuple[PartialCandidate, ...] = ()
+    rejected: tuple[PartialRejection, ...] = ()
 
 
 def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
@@ -1012,8 +1135,14 @@ def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
         raise SealedBatchReadError(
             f"the job has not ended (its status is {named}); its answers are served once it has",
             reason="not_finished", outcome="not_finished")
-    parts: FinishedRead = finished_read_parts(document)
-    checked_summary, answers = checks.check_answers(parts.summary, parts.answers, view)
+    try:
+        parts: FinishedRead = finished_read_parts(document)
+        checked_summary, answers = checks.check_answers(parts.summary, parts.answers, view)
+    except SealedFormatError:
+        evidence = _signed_evidence(document, view)
+        if evidence is not None:
+            _accept(path, job, evidence.receipt)
+        raise
     _accept(path, job, None)
     summary = Summary(checked_summary.status, checked_summary.count, checked_summary.completed,
                       checked_summary.failed, checked_summary.created_at,
@@ -1037,19 +1166,40 @@ def partial_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float) 
         raise SealedBatchReadError("the job ended with its summary; results() gives its "
                                    "whole set of answers", reason="not_partial",
                                    outcome="stopped")
+    if document.get("id") != view.batch_id:
+        raise SealedFormatError("read_batch_id", "not an answer about this batch")
     results = document.get("results")
-    if not isinstance(results, list):
-        raise SealedFormatError("read_answer", "results")
-    rebuilt = []
-    for result in results:
+    if document.get("partial") is not True or not isinstance(results, list):
+        raise SealedFormatError("read_answer", "partial results")
+    candidates: list[PartialCandidate] = []
+    rejected: list[PartialRejection] = []
+    for position, result in enumerate(results):
         try:
-            rebuilt.append(rebuild(result, RETURNED_ANSWER))
+            raw = rebuild(result, RETURNED_ANSWER)
         except SealedFormatError:
-            continue  # not an answer in its form: left out, as one that does not verify
-    answers = checks.check_partial_answers(rebuilt, view)
-    if answers:
+            rejected.append(PartialRejection(position, "answer_spelling"))
+            continue
+        try:
+            checked = checks.check_partial_answer(raw, view, position=position)
+        except SealedFormatError as exc:
+            rejected.append(PartialRejection(position, exc.reason))
+            continue
+        candidates.append(PartialCandidate(position, checked))
+    if candidates:
         _accept(path, job, None)
-    return CheckedSet(view, None, tuple(answers), True)
+    ordered = sorted(candidates, key=lambda item: item.answer.index)
+    chosen: dict[int, checks.CheckedAnswer] = {}
+    for item in ordered:
+        if item.answer.index not in chosen:
+            chosen[item.answer.index] = item.answer
+    return CheckedSet(
+        view,
+        None,
+        tuple(chosen.values()),
+        True,
+        candidates=tuple(ordered),
+        rejected=tuple(rejected),
+    )
 
 
 def delete(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[None]:

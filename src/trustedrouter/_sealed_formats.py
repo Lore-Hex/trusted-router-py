@@ -89,7 +89,7 @@ MAX_ENDPOINT_BYTES: Final = 256
 MAX_MODEL_BYTES: Final = 1024
 MAX_POOL_TEXT_BYTES: Final = 128
 MAX_REQUESTS: Final = 50_000
-MAX_CREATE_BODY_BYTES: Final = 32 * 1024 * 1024
+MAX_CREATE_BODY_BYTES: Final = 10 * 1024 * 1024
 MAX_SEAL_BLOCK_BYTES: Final = 4096
 MAX_API_SEAL_BYTES: Final = 4096
 MAX_SIGNED_REFUSAL_BYTES: Final = 4096
@@ -991,6 +991,19 @@ class FinishedRead:
 
     summary: bytes
     answers: tuple[bytes, ...]
+
+
+def summary_from_read(document: object) -> bytes:
+    """The ``final`` summary of a read, written back in its one spelling
+    (fields checked; rules and size left to check 1)."""
+    if not isinstance(document, dict):
+        raise SealedFormatError("read_answer", "not a read of a batch")
+    if document.get("sealed") is not True:
+        raise SealedFormatError("not_sealed", "the read does not say that the batch is sealed")
+    final = document.get("final")
+    if not isinstance(final, dict):
+        raise SealedFormatError("read_answer", "final")
+    return rebuild(final, FINAL_SUMMARY, rules=False)
 
 
 def finished_read_parts(document: object) -> FinishedRead:

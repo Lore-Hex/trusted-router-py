@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -241,15 +242,44 @@ def test_answers_of_the_api_as_stock_parsers_read_them() -> None:
 
 def test_sealed_creates_read_as_the_gateway_reads_them() -> None:
     body = SEALING[0]["create_body_json"]
+    assert formats.MAX_CREATE_BODY_BYTES == 10 * 1024 * 1024
     refused(formats.sealed_request_bytes, b"x" * 16, reason="invalid_value")
     refused(
         formats.parse_sealed_create,
         b"x" * (formats.MAX_CREATE_BODY_BYTES + 1),
         reason="create_too_large",
     )
+    # Exact 10 MiB create body with real base64 ciphertext is accepted; one byte over is refused.
+    document = json.loads(body)
+    single_seal = {**document["seal"], "count": 1}
+    base_prefix = (
+        json.dumps(
+            {"endpoint": document["endpoint"], "model": document["model"], "seal": single_seal},
+            separators=(",", ":"),
+        )[:-1]
+        + ',"requests":["'
+    ).encode("ascii")
+    suffix = b'"]}'
+    pad = (-(len(base_prefix) + len(suffix))) % 4
+    exact_prefix = (
+        json.dumps(
+            {
+                "endpoint": document["endpoint"],
+                "model": document["model"] + "m" * pad,
+                "seal": single_seal,
+            },
+            separators=(",", ":"),
+        )[:-1]
+        + ',"requests":["'
+    ).encode("ascii")
+    b64_len = formats.MAX_CREATE_BODY_BYTES - len(exact_prefix) - len(suffix)
+    assert b64_len % 4 == 0
+    exact_body = exact_prefix + base64.b64encode(b"x" * ((b64_len // 4) * 3)) + suffix
+    assert len(exact_body) == formats.MAX_CREATE_BODY_BYTES
+    assert len(formats.parse_sealed_create(exact_body).requests) == 1
+    refused(formats.parse_sealed_create, exact_body + b" ", reason="create_too_large")
     refused(formats.parse_sealed_create, b"{", reason="create_not_json")
     refused(formats.parse_sealed_create, b"[]", reason="create_fields")
-    document = json.loads(body)
     compact = {**document, "requests": {}}
     refused(
         formats.parse_sealed_create,
@@ -352,6 +382,47 @@ def test_a_409_body_is_read_after_a_size_check() -> None:
     refused(formats.refusal_from_answer, b" " + at_limit, reason="too_large")
 
 
+def test_receipt_and_refusal_epoch_labels_match_saved_epoch_and_verify_signature() -> None:
+    case = json.loads((VECTORS / "receipt-refusal-detail.json").read_bytes())["cases"][0]
+    view = _view()
+    other_epoch = EPOCHS["other-epoch"]["record"]["epoch_id"]
+    other_signing_key = base64.b64decode(EPOCHS["other-epoch"]["result_signing"]["public_b64"])
+    assert other_epoch != view.epoch
+
+    # Receipt: valid signature with wrong epoch label is refused.
+    seal_obj = json.loads(case["api_seal_json"])
+    wrong_epoch_seal = formats.write_one_spelling(
+        {**seal_obj, "epoch": other_epoch}, formats.API_SEAL
+    )
+    refused(checks.check_api_seal, wrong_epoch_seal, view, reason="receipt_epoch")
+
+    # A matching epoch still requires a valid receipt signature.
+    wrong_key_view = checks.batch_view(
+        header=view.header, enc=view.enc, epoch=view.epoch, signing_key=other_signing_key
+    )
+    refused(
+        checks.check_api_seal,
+        case["api_seal_json"].encode(),
+        wrong_key_view,
+        reason="receipt_signature",
+    )
+
+    # Refusal: valid signature with wrong epoch label is refused.
+    refusal_obj = json.loads(case["refusals"][0]["json"])
+    wrong_epoch_refusal = formats.write_one_spelling(
+        {**refusal_obj, "epoch": other_epoch}, formats.SIGNED_REFUSAL
+    )
+    refused(checks.check_refusal, wrong_epoch_refusal, view, reason="refusal_epoch")
+
+    # A matching epoch still requires a valid refusal signature.
+    refused(
+        checks.check_refusal,
+        case["refusals"][0]["json"].encode(),
+        wrong_key_view,
+        reason="refusal_signature",
+    )
+
+
 def test_partial_answers_take_each_answer_on_its_own() -> None:
     case = ANSWERS[0]
     view = _view()
@@ -361,10 +432,14 @@ def test_partial_answers_take_each_answer_on_its_own() -> None:
     beyond["index"] = 7
     with_run = {**json.loads(returned[1]), "run": "9-1"}
     bad_run = {**json.loads(returned[2]), "run": "01-1"}
-    found = checks.check_partial_answers(
-        [json.dumps(x, separators=(",", ":")).encode() for x in (beyond, with_run, bad_run)], view
-    )
-    assert found == []
+    invalid = [json.dumps(x, separators=(",", ":")).encode() for x in (beyond, with_run, bad_run)]
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        found = checks.check_partial_answers(invalid, view)
+    assert found == [] and recorded == []
+    refused(checks.check_partial_answer, invalid[0], view, reason="answer_index")
+    refused(checks.check_partial_answer, invalid[1], view, reason="answer_run")
+    refused(checks.check_partial_answer, invalid[2], view, reason="answer_spelling")
 
 
 def test_a_detail_that_does_not_open() -> None:

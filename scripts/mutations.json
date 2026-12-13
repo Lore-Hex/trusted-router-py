@@ -703,8 +703,8 @@
   {
     "name": "sealed-summary-epoch",
     "file": "src/trustedrouter/_sealed_checks.py",
-    "before": "    if obj[\"epoch\"] != view.epoch:",
-    "after": "    if False:",
+    "before": "    if obj[\"epoch\"] != view.epoch:\n        raise SealedCheckError(1, \"summary_epoch\")",
+    "after": "    if False:\n        raise SealedCheckError(1, \"summary_epoch\")",
     "test": "tests/test_sealed_vectors.py::test_answers"
   },
   {
@@ -1018,15 +1018,15 @@
   {
     "name": "sealed-evidence-summary-checked",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        try:\n            checks.check_summary(parts.summary, view)\n        except SealedFormatError:\n            # No summary",
-    "after": "        try:\n            pass\n        except SealedFormatError:\n            # No summary",
+    "before": "        try:\n            checks.check_summary(summary_from_read(document), view)\n        except SealedFormatError:\n            pass\n        else:\n            return Evidence(\"summary\")",
+    "after": "        try:\n            pass\n        except SealedFormatError:\n            pass\n        else:\n            return Evidence(\"summary\")",
     "test": "tests/test_sealed_batches.py::test_after_a_refusal_a_read_signed_by_another_epoch_proves_nothing"
   },
   {
     "name": "sealed-evidence-answers-checked",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "            answers = checks.check_partial_answers(parts.answers, view)",
-    "after": "            answers = list(parts.answers)",
+    "before": "                raw = rebuild(item, RETURNED_ANSWER)\n                checks.check_partial_answer(raw, view, position=position)",
+    "after": "                raw = rebuild(item, RETURNED_ANSWER)\n                pass",
     "test": "tests/test_sealed_batches.py::test_after_a_refusal_a_read_signed_by_another_epoch_proves_nothing"
   },
   {
@@ -1039,8 +1039,8 @@
   {
     "name": "sealed-partial-signature",
     "file": "src/trustedrouter/_sealed_checks.py",
-    "before": "        if _answer_verifies(view, index, run, enc, ciphertext, sig):\n            chosen[index]",
-    "after": "        if True:\n            chosen[index]",
+    "before": "    if not _answer_verifies(view, index, run, enc, ciphertext, sig):\n        raise SealedCheckError(3, \"answer_signature\", index=index)\n    return CheckedAnswer(index, run, enc, ciphertext)",
+    "after": "    if False:\n        raise SealedCheckError(3, \"answer_signature\", index=index)\n    return CheckedAnswer(index, run, enc, ciphertext)",
     "test": "tests/test_sealed_batches.py::test_a_forged_partial_answer_alone_for_its_index_is_not_yielded"
   },
   {
@@ -1234,8 +1234,8 @@
   {
     "name": "sealed-read-says-sealed",
     "file": "src/trustedrouter/_sealed_formats.py",
-    "before": "    if document.get(\"sealed\") is not True:\n        raise SealedFormatError(\"not_sealed\", \"the read does not say",
-    "after": "    if False:\n        raise SealedFormatError(\"not_sealed\", \"the read does not say",
+    "before": "    if document.get(\"sealed\") is not True:\n        raise SealedFormatError(\"not_sealed\", \"the read does not say that the batch is sealed\")\n    final, results = document.get(\"final\"), document.get(\"results\")",
+    "after": "    if False:\n        raise SealedFormatError(\"not_sealed\", \"the read does not say that the batch is sealed\")\n    final, results = document.get(\"final\"), document.get(\"results\")",
     "test": "tests/test_sealed_formats.py::test_answers_of_the_api_as_stock_parsers_read_them"
   },
   {
@@ -1248,15 +1248,15 @@
   {
     "name": "sealed-partial-index-range",
     "file": "src/trustedrouter/_sealed_checks.py",
-    "before": "        if index >= view.parsed.count:\n            continue",
-    "after": "        if False:\n            continue",
+    "before": "    if index >= view.parsed.count:\n        raise SealedCheckError(2, \"answer_index\", index=index)",
+    "after": "    if False:\n        raise SealedCheckError(2, \"answer_index\", index=index)",
     "test": "tests/test_sealed_batches.py::test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out"
   },
   {
     "name": "sealed-partial-run-kind",
     "file": "src/trustedrouter/_sealed_checks.py",
-    "before": "index in chosen or (run == \"\") == pool or not _enc_fits(view, enc):",
-    "after": "index in chosen or not _enc_fits(view, enc):",
+    "before": "    if (run == \"\") == is_pool_batch(view.batch_id):\n        raise SealedCheckError(3, \"answer_run\", index=index)",
+    "after": "    if False:\n        raise SealedCheckError(3, \"answer_run\", index=index)",
     "test": "tests/test_sealed_batches.py::test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out"
   },
   {
@@ -1269,8 +1269,8 @@
   {
     "name": "sealed-partial-enc-length",
     "file": "src/trustedrouter/_sealed_checks.py",
-    "before": "(run == \"\") == pool or not _enc_fits(view, enc):",
-    "after": "(run == \"\") == pool:",
+    "before": "    if not _enc_fits(view, enc):\n        raise SealedCheckError(3, \"answer_enc_length\", index=index)\n    if not _answer_verifies(",
+    "after": "    if False:\n        raise SealedCheckError(3, \"answer_enc_length\", index=index)\n    if not _answer_verifies(",
     "test": "tests/test_sealed_batches.py::test_an_answer_whose_enc_has_another_length_fails_check_3"
   },
   {

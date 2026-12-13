@@ -43,9 +43,11 @@ gateway accepts sealed creates, it answers one as an unknown field, which
 
 from __future__ import annotations
 
+import contextlib
 import os
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+import warnings
+from collections.abc import AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -144,6 +146,39 @@ def _result(answer: checks.CheckedAnswer, view: checks.BatchView, key: checks.Re
     custom_id, response, error = engine.answer_plaintext(plaintext)
     return SealedBatchResult(answer.index, custom_id, response, error, answer.run, plaintext,
                              partial)
+
+
+def _warn_partial_rejections(rejected: Sequence[engine.PartialRejection]) -> None:
+    if not rejected:
+        return
+    ordered = sorted(rejected, key=lambda item: item.position)
+    details = ", ".join(f"{item.position}:{item.reason}" for item in ordered)
+    noun = "answer" if len(ordered) == 1 else "answers"
+    warnings.warn(
+        f"partial_results rejected {len(ordered)} {noun} (position:reason): {details}",
+        UserWarning,
+        stacklevel=4,
+    )
+
+
+def _open_partial_results(
+    checked: engine.CheckedSet, key: checks.ResultKey
+) -> Generator[SealedBatchResult, None, None]:
+    rejected = list(checked.rejected)
+    opened_indices: set[int] = set()
+    try:
+        for candidate in checked.candidates:
+            if candidate.answer.index in opened_indices:
+                continue
+            try:
+                result = _result(candidate.answer, checked.view, key, partial=True)
+            except SealedCheckError as exc:
+                rejected.append(engine.PartialRejection(candidate.position, exc.reason))
+                continue
+            opened_indices.add(candidate.answer.index)
+            yield result
+    finally:
+        _warn_partial_rejections(rejected)
 
 
 def _path(value: str | os.PathLike[str]) -> Path:
@@ -288,6 +323,7 @@ class SealedBatchJob:
         job = read_job_file(job_file)
         self.id = self._opened_id = job.batch_id
         self.suite, self.result_suite = engine.suites_of(job)
+        self._replacement_history = engine.ReplacementHistory(original=job.replaces)
 
     def __repr__(self) -> str:
         return f"SealedBatchJob(id={self.id!r}, job_file={str(self.job_file)!r})"
@@ -302,13 +338,15 @@ class SealedBatchJob:
         checked, when the job file holds none yet); its summary, checked, once
         it has ended."""
         return self._driver.run(engine.refresh(
-            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
+            history=self._replacement_history))
 
     def wait(self, *, timeout: float) -> SealedBatchStatus:
         """``refresh`` until the job has ended, with the pauses the server
         suggests, for at most ``timeout`` seconds."""
         return self._driver.run(engine.wait(
-            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
+            history=self._replacement_history))
 
     def results(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> Iterator[SealedBatchResult]:
         """Every answer of the finished job, in request order, each verified
@@ -331,8 +369,7 @@ class SealedBatchJob:
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
         key = engine.result_key_of(job, self._result_key)
-        for answer in checked.answers:
-            yield _result(answer, checked.view, key, partial=True)
+        yield from _open_partial_results(checked, key)
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
         """Deletes the finished job's answers on the gateway's side. The job
@@ -353,6 +390,7 @@ class AsyncSealedBatchJob:
         job = read_job_file(job_file)
         self.id = self._opened_id = job.batch_id
         self.suite, self.result_suite = engine.suites_of(job)
+        self._replacement_history = engine.ReplacementHistory(original=job.replaces)
 
     def __repr__(self) -> str:
         return f"AsyncSealedBatchJob(id={self.id!r}, job_file={str(self.job_file)!r})"
@@ -363,11 +401,13 @@ class AsyncSealedBatchJob:
 
     async def refresh(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> SealedBatchStatus:
         return await self._driver.run(engine.refresh(
-            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
+            history=self._replacement_history))
 
     async def wait(self, *, timeout: float) -> SealedBatchStatus:
         return await self._driver.run(engine.wait(
-            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
+            _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
+            history=self._replacement_history))
 
     async def results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                       ) -> AsyncIterator[SealedBatchResult]:
@@ -384,8 +424,9 @@ class AsyncSealedBatchJob:
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
         key = engine.result_key_of(job, self._result_key)
-        for answer in checked.answers:
-            yield _result(answer, checked.view, key, partial=True)
+        with contextlib.closing(_open_partial_results(checked, key)) as results:
+            for result in results:
+                yield result
 
     async def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
         await self._driver.run(engine.delete(
