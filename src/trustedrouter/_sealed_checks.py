@@ -83,10 +83,12 @@ def check_receipt(receipt: bytes, view: BatchView) -> None:
 
 def check_api_seal(seal: bytes, view: BatchView) -> bytes:
     """A ``seal`` object of the API's answers, in its one spelling: this
-    header's hash, and a receipt that verifies. Returns the receipt."""
+    header's hash, this epoch, and a receipt that verifies. Returns the receipt."""
     obj = read_one_spelling(seal, API_SEAL)
     if obj["header_hash"] != view.header_hash.hex():
         raise SealedFormatError("receipt_header_hash", "the seal object names another header")
+    if obj["epoch"] != view.epoch:
+        raise SealedFormatError("receipt_epoch", "the seal object names another epoch")
     receipt = b64decode(obj["receipt"], "receipt")
     check_receipt(receipt, view)
     return receipt
@@ -116,6 +118,8 @@ def check_refusal(refusal: bytes, view: BatchView) -> str:
     obj = read_one_spelling(refusal, SIGNED_REFUSAL)
     if obj["batch_id"] != view.batch_id:
         raise SealedFormatError("refusal_batch_id", "the refusal names another batch")
+    if obj["epoch"] != view.epoch:
+        raise SealedFormatError("refusal_epoch", "the refusal names another epoch")
     reason = obj["reason"]
     if not isinstance(reason, str):  # pragma: no cover - the schema checked it
         raise SealedFormatError("invalid_value", "reason")
@@ -283,6 +287,22 @@ def check_finished(summary: bytes, answers: Sequence[bytes], view: BatchView,
     return [(answer, open_answer(answer, view, result_key)) for answer in checked]
 
 
+def check_partial_answer(raw: bytes, view: BatchView, *, position: int = 0) -> CheckedAnswer:
+    """One answer of a job given up before it ended, checked on its own:
+    there is no summary, so for a Pool job its own run is the one its
+    signature must bind."""
+    index, run, enc, ciphertext, sig = _returned_answer(raw, position, 2)
+    if index >= view.parsed.count:
+        raise SealedCheckError(2, "answer_index", index=index)
+    if (run == "") == is_pool_batch(view.batch_id):
+        raise SealedCheckError(3, "answer_run", index=index)
+    if not _enc_fits(view, enc):
+        raise SealedCheckError(3, "answer_enc_length", index=index)
+    if not _answer_verifies(view, index, run, enc, ciphertext, sig):
+        raise SealedCheckError(3, "answer_signature", index=index)
+    return CheckedAnswer(index, run, enc, ciphertext)
+
+
 def check_partial_answers(answers: Sequence[bytes], view: BatchView) -> list[CheckedAnswer]:
     """The answers of a job given up before it ended, each checked on its
     own: there is no summary, so for a Pool job each answer's own run is
@@ -291,17 +311,12 @@ def check_partial_answers(answers: Sequence[bytes], view: BatchView) -> list[Che
     below the count, when its run is not of the job's kind (a Pool job's
     answers name a run, a managed job's do not), when its ``enc`` does not
     have the result suite's length, and when it does not verify."""
-    pool = is_pool_batch(view.batch_id)
     chosen: dict[int, CheckedAnswer] = {}
     for position, raw in enumerate(answers):
         try:
-            index, run, enc, ciphertext, sig = _returned_answer(raw, position, 3)
+            answer = check_partial_answer(raw, view, position=position)
         except SealedFormatError:
             continue
-        if index >= view.parsed.count:
-            continue
-        if index in chosen or (run == "") == pool or not _enc_fits(view, enc):
-            continue
-        if _answer_verifies(view, index, run, enc, ciphertext, sig):
-            chosen[index] = CheckedAnswer(index, run, enc, ciphertext)
+        if answer.index not in chosen:
+            chosen[answer.index] = answer
     return [chosen[index] for index in sorted(chosen)]

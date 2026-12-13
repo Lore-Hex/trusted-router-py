@@ -834,7 +834,9 @@ def test_partial_results_are_verified_and_never_the_whole(world: World, tmp_path
         )
 
     standin.read_answers.append(partial)
-    results = list(job.partial_results())
+    with pytest.warns(UserWarning, match=r"1:answer_signature") as recorded:
+        results = list(job.partial_results())
+    assert len(recorded) == 1
     assert [(r.index, r.partial) for r in results] == [(0, True), (2, True)]
     stored.ended = True
     with pytest.raises(SealedBatchReadError) as caught:
@@ -1011,6 +1013,7 @@ def test_a_body_too_large_says_how_many_requests_fit(
     with pytest.raises(SealedFormatError) as caught:
         create(world, tmp_path / "a.sealed.json", requests=REQUESTS * 3)
     assert caught.value.reason == "create_too_large" and "requests fit" in str(caught.value)
+    assert "10 MiB" in str(caught.value)
     assert world.posts() == [] and list(tmp_path.iterdir()) == []
 
 
@@ -1155,6 +1158,21 @@ async def test_async_create_wait_results_and_delete(world: World, tmp_path: Path
                 "id": job.id,
                 "status": "expired",
                 "sealed": True,
+                "results": [standin.answer(standin.jobs[job.id], 1)],
+            },
+        )
+    )
+    with pytest.raises(SealedFormatError) as caught:
+        _ = [r async for r in opened.partial_results()]
+    assert caught.value.reason == "read_answer"
+    standin.read_answers.append(
+        lambda r: json_response(
+            200,
+            {
+                "id": job.id,
+                "status": "expired",
+                "sealed": True,
+                "partial": True,
                 "results": [standin.answer(standin.jobs[job.id], 1)],
             },
         )
@@ -1308,9 +1326,16 @@ def test_partial_reads_that_are_not_sealed_reads(world: World, tmp_path: Path) -
     standin = world.standin
     stored = standin.jobs[job.id]
     for document, reason in (
-        ({"id": job.id, "sealed": False}, "not_sealed"),
-        ({"id": job.id}, "not_sealed"),
+        ({"id": job.id, "sealed": False, "partial": True, "results": []}, "not_sealed"),
+        ({"id": job.id, "partial": True, "results": []}, "not_sealed"),
+        ({"id": "batch_" + "0" * 32, "sealed": True, "partial": True, "results": []},
+         "read_batch_id"),
+        ({"sealed": True, "partial": True, "results": []}, "read_batch_id"),
         ({"id": job.id, "sealed": True}, "read_answer"),
+        ({"id": job.id, "sealed": True, "results": []}, "read_answer"),
+        ({"id": job.id, "sealed": True, "partial": False, "results": []}, "read_answer"),
+        ({"id": job.id, "sealed": True, "partial": "true", "results": []}, "read_answer"),
+        ({"id": job.id, "sealed": True, "partial": True}, "read_answer"),
         ([job.id], "read_answer"),
     ):
         standin.read_answers.append(functools.partial(_ok_with, document))
@@ -1320,10 +1345,18 @@ def test_partial_reads_that_are_not_sealed_reads(world: World, tmp_path: Path) -
     broken = {**standin.answer(stored, 1), "run": "01-1"}
     standin.read_answers.append(
         lambda r: json_response(
-            200, {"id": job.id, "sealed": True, "results": [broken, standin.answer(stored, 2)]}
+            200,
+            {
+                "id": job.id,
+                "sealed": True,
+                "partial": True,
+                "results": [broken, standin.answer(stored, 2)],
+            },
         )
     )
-    assert [r.index for r in job.partial_results()] == [2]
+    with pytest.warns(UserWarning, match=r"0:answer_spelling") as recorded:
+        assert [r.index for r in job.partial_results()] == [2]
+    assert len(recorded) == 1
 
 
 def test_nothing_found_of_the_replaced_batch(world: World, tmp_path: Path) -> None:
@@ -1495,7 +1528,8 @@ def _read_signed_by_another_epoch(world: World, job: Job) -> Answer:
 
 def _partial_read(batch_id: str, results: list[Any], request: httpx.Request) -> httpx.Response:
     return json_response(
-        200, {"id": batch_id, "status": "expired", "sealed": True, "results": results}
+        200,
+        {"id": batch_id, "status": "expired", "sealed": True, "partial": True, "results": results},
     )
 
 
@@ -1665,7 +1699,9 @@ def test_a_forged_partial_answer_alone_for_its_index_is_not_yielded(
     other = standin.epochs["other-epoch"]
     results = [standin.answer(stored, 0), standin.answer(stored, 1, sign_with=other)]
     standin.read_answers.append(functools.partial(_partial_read, job.id, results))
-    assert [r.index for r in job.partial_results()] == [0]
+    with pytest.warns(UserWarning, match=r"1:answer_signature") as recorded:
+        assert [r.index for r in job.partial_results()] == [0]
+    assert len(recorded) == 1
 
 
 def test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out(
@@ -1680,7 +1716,9 @@ def test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out(
     with_a_run = standin.answer(stored, 1, run="9-1")
     results = [standin.answer(stored, 0), beyond, with_a_run]
     standin.read_answers.append(functools.partial(_partial_read, managed.id, results))
-    assert [r.index for r in managed.partial_results()] == [0]
+    with pytest.warns(UserWarning, match=r"1:answer_index, 2:answer_run") as recorded:
+        assert [r.index for r in managed.partial_results()] == [0]
+    assert len(recorded) == 1
     pool = create(
         world,
         tmp_path / "pool.sealed.json",
@@ -1692,7 +1730,9 @@ def test_partial_answers_beyond_the_count_or_of_another_kind_are_left_out(
     standin.read_answers.append(
         functools.partial(_partial_read, pool.id, [standin.answer(pool_stored, 0), without_a_run])
     )
-    assert [r.index for r in pool.partial_results()] == [0]
+    with pytest.warns(UserWarning, match=r"1:answer_run") as recorded:
+        assert [r.index for r in pool.partial_results()] == [0]
+    assert len(recorded) == 1
 
 
 def _enc_of_the_other_length(result_suite: str) -> bytes:
@@ -1724,7 +1764,9 @@ def test_an_answer_whose_enc_has_another_length_fails_check_3(
         1,
     )
     standin.read_answers.append(functools.partial(_partial_read, job.id, answers))
-    assert [r.index for r in job.partial_results()] == [0, 2]
+    with pytest.warns(UserWarning, match=r"1:answer_enc_length") as recorded:
+        assert [r.index for r in job.partial_results()] == [0, 2]
+    assert len(recorded) == 1
 
 
 def test_a_detail_whose_enc_has_another_length_is_not_shown(world: World, tmp_path: Path) -> None:

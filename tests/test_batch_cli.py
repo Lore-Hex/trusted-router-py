@@ -291,7 +291,7 @@ def test_verify_outputs_only_verified_fields_and_supports_external_key(
         ),
     ],
 )
-def test_verify_duplicate_api_members_follow_last_value_while_job_files_refuse_duplicates(
+def test_verify_duplicate_api_members_follow_last_value(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -325,28 +325,72 @@ def test_verify_duplicate_api_members_follow_last_value_while_job_files_refuse_d
     )
 
 
-def test_job_file_duplicate_member_is_refused_by_verify_and_inspect(
+def test_job_file_duplicate_members_follow_last_value_for_verify_and_inspect(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _guard_offline_invariants(monkeypatch)
-    job_path, response_path, _ = _write_verify_pair(tmp_path, variant="valid")
-    dup_job = tmp_path / "canary-dup-job.sealed.json"
-    dup_job.write_text(job_path.read_text(encoding="utf-8")[:-1] + ',"v":1}', encoding="utf-8")
+    job_path, response_path, valid_case = _write_verify_pair(tmp_path, variant="valid")
+    valid_text = job_path.read_text(encoding="utf-8")
+    job_doc = json.loads(valid_text)
 
-    _assert_verify_refusal(
-        capsys,
-        ["batch", "verify", str(dup_job), str(response_path)],
-        expected_check=None,
-        forbidden=(str(dup_job), "canary-dup-job"),
+    # Step 4: repeated JSON names in job files follow last-wins and validate the last value.
+    dup_valid_cases = (
+        ("dup-v-valid", valid_text[:-1] + ',"v":1}'),
+        ("dup-model-valid", '{"model":"another/model",' + valid_text[1:]),
     )
+    for stem, content in dup_valid_cases:
+        dup_job = tmp_path / f"canary-{stem}.sealed.json"
+        dup_job.write_text(content, encoding="utf-8")
 
-    assert cli.main(["batch", "inspect", str(dup_job)]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.strip()
-    assert "canary-dup-job" not in captured.err
+        assert cli.main(["batch", "verify", str(dup_job), str(response_path)]) == 0
+        captured = capsys.readouterr()
+        assert captured.out == valid_case["expect"]["stdout"]
+        assert captured.err == ""
+        for marker in (*_seed_markers(job_doc), "canary"):
+            assert marker not in captured.out + captured.err
+
+        assert cli.main(["batch", "inspect", str(dup_job)]) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert json.loads(captured.out) == {
+            "batch_id": job_doc["batch_id"],
+            "state": "accepted",
+            "count": 3,
+            "suite": "x25519-hkdf-sha256-aes-256-gcm",
+            "result_suite": "x25519-hkdf-sha256-aes-256-gcm",
+        }
+        for marker in (*_seed_markers(job_doc), "canary"):
+            assert marker not in captured.out + captured.err
+
+    # When the last value of a repeated member is invalid, both verify and inspect refuse it.
+    dup_invalid_cases = (
+        ("dup-v-newer", valid_text[:-1] + ',"v":2}', "unsupported job file version"),
+        (
+            "dup-model-wrong",
+            valid_text[:-1] + ',"model":"another/model"}',
+            "job file metadata does not match header",
+        ),
+    )
+    for stem, content, expected_err in dup_invalid_cases:
+        dup_job = tmp_path / f"canary-{stem}.sealed.json"
+        dup_job.write_text(content, encoding="utf-8")
+
+        _assert_verify_refusal(
+            capsys,
+            ["batch", "verify", str(dup_job), str(response_path)],
+            expected_check=None,
+            forbidden=(str(dup_job), "canary", *_seed_markers(job_doc)),
+            stderr_contains=expected_err,
+        )
+
+        assert cli.main(["batch", "inspect", str(dup_job)]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert expected_err in captured.err
+        for marker in (*_seed_markers(job_doc), "canary"):
+            assert marker not in captured.err
 
 
 @pytest.mark.parametrize(
@@ -797,14 +841,26 @@ def test_optional_dependencies_stay_lazy_for_help_and_external_inspect(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    job_doc = json.loads(_verify_section()["job_file_json"])
-    job_doc["result_key"] = {
-        "suite": job_doc["result_key"]["suite"],
-        "public_key": job_doc["result_key"]["public_key"],
+    base_doc = json.loads(_verify_section()["job_file_json"])
+    base_doc["result_key"] = {
+        "suite": base_doc["result_key"]["suite"],
+        "public_key": base_doc["result_key"]["public_key"],
         "external": "external-key-ref",
     }
-    job_path = tmp_path / "external.sealed.json"
-    job_path.write_text(json.dumps(job_doc), encoding="utf-8")
+    accepted_with_receipt = tmp_path / "external-with-receipt.sealed.json"
+    accepted_with_receipt.write_text(json.dumps(base_doc), encoding="utf-8")
+
+    accepted_no_receipt_doc = {k: v for k, v in base_doc.items() if k != "receipt"}
+    accepted_no_receipt = tmp_path / "external-accepted.sealed.json"
+    accepted_no_receipt.write_text(json.dumps(accepted_no_receipt_doc), encoding="utf-8")
+
+    sealed_doc = {
+        **accepted_no_receipt_doc,
+        "state": "sealed",
+        "body": "external-sealed.sealed.body",
+    }
+    sealed_path = tmp_path / "external-sealed.sealed.json"
+    sealed_path.write_text(json.dumps(sealed_doc), encoding="utf-8")
 
     real_import = builtins.__import__
 
@@ -834,9 +890,37 @@ def test_optional_dependencies_stay_lazy_for_help_and_external_inspect(
         assert raised.value.code == 0
         capsys.readouterr()
 
-    assert cli.main(["batch", "inspect", str(job_path)]) == 0
+    for path, expected_state in (
+        (sealed_path, "sealed"),
+        (accepted_no_receipt, "accepted"),
+    ):
+        assert cli.main(["batch", "inspect", str(path)]) == 0
+        captured = capsys.readouterr()
+        parsed = json.loads(captured.out)
+        assert parsed["batch_id"] == base_doc["batch_id"]
+        assert parsed["state"] == expected_state
+
+    # A file with a receipt must verify its Ed25519 signature and therefore refuses
+    # cleanly when optional cryptography is unavailable rather than skipping the check.
+    def missing_crypto(
+        name: str,
+        globals_: Mapping[str, object] | None = None,
+        locals_: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> object:
+        root = name.split(".", 1)[0]
+        if root == "cryptography":
+            raise ModuleNotFoundError("No module named 'cryptography'")
+        if root == "sigstore":
+            raise AssertionError("unexpected eager import of sigstore")
+        return real_import(name, globals_, locals_, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", missing_crypto)
+    assert cli.main(["batch", "inspect", str(accepted_with_receipt)]) == 1
     captured = capsys.readouterr()
-    assert json.loads(captured.out)["batch_id"] == job_doc["batch_id"]
+    assert captured.out == ""
+    assert "required cryptography package is not installed" in captured.err
 
 
 @pytest.mark.parametrize(

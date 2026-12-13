@@ -71,4 +71,5 @@ jobs:
           uv run --no-sync pytest -o addopts= --no-cov
           tests/test_sealed_vectors.py tests/test_sealed_formats.py
           tests/test_sealed_jobfile.py tests/test_sealed_batches.py
-          tests/test_sealed_trust.py
+          tests/test_sealed_trust.py tests/test_batch_jobs.py
+          tests/test_batch_recovery.py tests/test_batch_cli.py

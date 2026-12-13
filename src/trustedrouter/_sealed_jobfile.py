@@ -35,20 +35,27 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Final
 
+from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
-from trustedrouter._sealed_errors import SealedFormatError, SealedJobFileError
+from trustedrouter._sealed_errors import (
+    SealedFormatError,
+    SealedJobFileError,
+    SealingKeyError,
+)
 from trustedrouter._sealed_formats import (
     SIGNED_REFUSAL,
+    Header,
     b64decode,
     b64encode,
     check_batch_id,
     check_hex,
     compute_batch_id,
+    key_id,
     parse_header,
     read_one_spelling,
     suite_info,
 )
-from trustedrouter._sealed_trust import KeyEvidence
+from trustedrouter._sealed_trust import KeyEvidence, parse_sealing_key_document
 
 JOB_FILE_VERSION: Final = 1
 STATES: Final = ("sealed", "accepted", "refused")
@@ -106,9 +113,10 @@ class JobFile:
 
     def accepted(self, receipt: bytes | None) -> JobFile:
         """The job once something the epoch signed for it has verified; the
-        body file is no longer named."""
+        body file and any prior refusal are no longer kept."""
         return replace(self, state="accepted", body=None,
-                       receipt=receipt if receipt is not None else self.receipt)
+                       receipt=receipt if receipt is not None else self.receipt,
+                       refusal=None)
 
     def refused(self, refusal: bytes) -> JobFile:
         return replace(self, state="refused", refusal=refusal)
@@ -169,7 +177,8 @@ def encode_job_file(job: JobFile) -> bytes:
         }
     if job.custom_ids is not None:
         document["custom_ids"] = list(job.custom_ids)
-    return (json.dumps(document, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=True,
+                      allow_nan=False).encode("ascii")
 
 
 def job_file_bytes(job: JobFile) -> bytes:
@@ -345,15 +354,6 @@ def _refused(message: str, reason: str = "job_file_invalid") -> SealedJobFileErr
     return SealedJobFileError(message, reason=reason)
 
 
-def _duplicates_refused(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for name, value in pairs:
-        if name in out:
-            raise _refused(f"the job file gives {name!r} twice")
-        out[name] = value
-    return out
-
-
 def _refuse_constant(value: str) -> object:
     raise _refused(f"the job file holds the constant {value}")
 
@@ -402,22 +402,36 @@ def _hex32(value: object, what: str) -> str:
 def decode_job_file(raw: bytes) -> JobFile:
     """A job file, checked to hold together: the id is the hash of the header
     and ``enc``, the endpoint, model, count and result key are the header's,
-    and the seed gives the public key."""
+    the seed gives the public key, the epoch and header sealing key agree with
+    ``key_evidence.document``, the state agrees with ``body``, ``receipt`` and
+    ``refusal`` (which verifies), and ``replaces`` names another valid batch."""
     if len(raw) > MAX_JOB_FILE_BYTES:
         raise _refused("the job file is too large")
     try:
-        document: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_duplicates_refused,
-                                      parse_constant=_refuse_constant)
+        document: object = json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
     except SealedJobFileError:
         raise
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise _refused("the job file is not JSON") from None
+    if not isinstance(document, dict):
+        raise _refused("the job file must be an object")
+    if "v" in document:
+        version = document["v"]
+        if type(version) is not int or version != JOB_FILE_VERSION:
+            if type(version) is int and version > JOB_FILE_VERSION:
+                raise _refused(
+                    f"this job file is version {version}, newer than this SDK's version "
+                    f"{JOB_FILE_VERSION}",
+                    "job_file_version",
+                )
+            raise _refused(
+                f"this SDK reads job files of version {JOB_FILE_VERSION}",
+                "job_file_version",
+            )
     top = _object(document, "the job file",
                   ("v", "batch_id", "endpoint", "model", "count", "header", "enc", "result_key",
                    "epoch", "key_evidence", "state"),
                   ("body", "receipt", "refusal", "replaces", "custom_ids"))
-    if top["v"] != JOB_FILE_VERSION or type(top["v"]) is not int:
-        raise _refused("this SDK reads job files of version 1", "job_file_version")
     header = _bytes(top["header"], "header")
     enc = _bytes(top["enc"], "enc")
     try:
@@ -425,8 +439,13 @@ def decode_job_file(raw: bytes) -> JobFile:
         batch_id = compute_batch_id(header, enc)
     except SealedFormatError as exc:
         raise _refused(f"the header or enc is not a sealed batch's: {exc.reason}") from None
+    if not isinstance(top["batch_id"], str):
+        raise _refused("batch_id must be a string")
     if top["batch_id"] != batch_id:
         raise _refused("batch_id is not the hash of the header and enc", "job_file_mismatch")
+    if (not isinstance(top["endpoint"], str) or not isinstance(top["model"], str)
+            or type(top["count"]) is not int):
+        raise _refused("endpoint, model and count must be strings and a whole number")
     if (top["endpoint"], top["model"], top["count"]) != (parsed.endpoint, parsed.model,
                                                          parsed.count):
         raise _refused("the endpoint, model or count is not the header's", "job_file_mismatch")
@@ -445,18 +464,15 @@ def decode_job_file(raw: bytes) -> JobFile:
                            _string(evidence_obj["att"], "key_evidence.att"),
                            _bytes(evidence_obj["custody_list"], "key_evidence.custody_list"),
                            _bytes(evidence_obj["custody_bundle"], "key_evidence.custody_bundle"))
+    _check_epoch_evidence(epoch, parsed, evidence)
     state = top["state"]
     if not isinstance(state, str) or state not in STATES:
         raise _refused("state must be sealed, accepted or refused")
     body = _bare_name(top["body"], "body") if "body" in top else None
     receipt = _bytes(top["receipt"], "receipt", 64) if "receipt" in top else None
-    refusal = None
-    if "refusal" in top:
-        refusal = _bytes(top["refusal"], "refusal")
-        try:
-            read_one_spelling(refusal, SIGNED_REFUSAL)
-        except SealedFormatError:
-            raise _refused("refusal is not a signed refusal in its one spelling") from None
+    refusal = _bytes(top["refusal"], "refusal") if "refusal" in top else None
+    _check_state_and_proofs(state, body=body, receipt=receipt, refusal=refusal,
+                            header=header, enc=enc, epoch=epoch)
     custom_ids = None
     if "custom_ids" in top:
         ids = top["custom_ids"]
@@ -464,9 +480,78 @@ def decode_job_file(raw: bytes) -> JobFile:
                 or not all(isinstance(i, str) for i in ids):
             raise _refused("custom_ids must be one string for each request")
         custom_ids = tuple(i for i in ids if isinstance(i, str))
+    replaces = _replaces(top["replaces"], batch_id) if "replaces" in top else None
     return JobFile(batch_id, parsed.endpoint, parsed.model, parsed.count, header, enc, result_key,
-                   epoch, evidence, state, body, receipt, refusal,
-                   _replaces(top["replaces"]) if "replaces" in top else None, custom_ids)
+                   epoch, evidence, state, body, receipt, refusal, replaces, custom_ids)
+
+
+def _check_epoch_evidence(epoch: EpochRef, parsed: Header, evidence: KeyEvidence) -> None:
+    try:
+        document = parse_sealing_key_document(evidence.document)
+    except SealingKeyError:
+        raise _refused("key_evidence.document is not a sealing-key document") from None
+    doc_epoch = next((item for item in document.epochs if item.epoch_id == epoch.id), None)
+    if doc_epoch is None:
+        raise _refused("epoch is not named in key_evidence.document", "job_file_mismatch")
+    if doc_epoch.result_signing_key != epoch.result_signing_key:
+        raise _refused("epoch.result_signing_key is not key_evidence.document's",
+                       "job_file_mismatch")
+    if (doc_epoch.seal_not_after, doc_epoch.open_not_after) != (
+        epoch.seal_not_after, epoch.open_not_after
+    ):
+        raise _refused("epoch times are not key_evidence.document's", "job_file_mismatch")
+    matching_keys = [
+        k for k in doc_epoch.keys if k.suite == parsed.suite and k.key_id == parsed.key_id
+    ]
+    if not matching_keys:
+        raise _refused("the header's sealing key is not in the epoch", "job_file_mismatch")
+    for key in matching_keys:
+        if (len(key.public_key) != suite_info(parsed.suite).public_bytes
+                or key_id(parsed.suite, key.public_key) != key.key_id):
+            raise _refused("the epoch's sealing key does not match its key_id",
+                           "job_file_mismatch")
+
+
+def _check_state_and_proofs(
+    state: str,
+    *,
+    body: str | None,
+    receipt: bytes | None,
+    refusal: bytes | None,
+    header: bytes,
+    enc: bytes,
+    epoch: EpochRef,
+) -> None:
+    if state == "sealed":
+        if body is None or receipt is not None or refusal is not None:
+            raise _refused("a sealed job file must hold body and neither receipt nor refusal")
+        return
+    if state == "accepted":
+        if body is not None or refusal is not None:
+            raise _refused("an accepted job file must not hold body or refusal")
+        if receipt is None:
+            return
+        view = checks.batch_view(header=header, enc=enc, epoch=epoch.id,
+                                 signing_key=epoch.result_signing_key)
+        try:
+            checks.check_receipt(receipt, view)
+        except SealedFormatError:
+            raise _refused("receipt does not verify") from None
+        return
+    if body is None or refusal is None or receipt is not None:
+        raise _refused("a refused job file must hold body and refusal, and no receipt")
+    view = checks.batch_view(header=header, enc=enc, epoch=epoch.id,
+                             signing_key=epoch.result_signing_key)
+    try:
+        refusal_obj = read_one_spelling(refusal, SIGNED_REFUSAL)
+    except SealedFormatError:
+        raise _refused("refusal is not a signed refusal in its one spelling") from None
+    if refusal_obj["epoch"] != epoch.id:
+        raise _refused("refusal names another epoch", "job_file_mismatch")
+    try:
+        checks.check_refusal(refusal, view)
+    except SealedFormatError:
+        raise _refused("refusal is not a valid signed refusal for this batch") from None
 
 
 def _result_key(value: object) -> ResultKeyRecord:
@@ -489,7 +574,7 @@ def _result_key(value: object) -> ResultKeyRecord:
     return ResultKeyRecord(suite, public, seed, None)
 
 
-def _replaces(value: object) -> Replaces:
+def _replaces(value: object, current_batch_id: str) -> Replaces:
     obj = _object(value, "replaces", ("batch_id", "header", "enc", "epoch", "job_file"))
     header = _bytes(obj["header"], "replaces.header")
     enc = _bytes(obj["enc"], "replaces.enc")
@@ -501,6 +586,8 @@ def _replaces(value: object) -> Replaces:
     if obj["batch_id"] != batch_id:
         raise _refused("replaces.batch_id is not the hash of its header and enc",
                        "job_file_mismatch")
+    if batch_id == current_batch_id:
+        raise _refused("replaces must not name this batch itself", "job_file_mismatch")
     epoch = _object(obj["epoch"], "replaces.epoch", ("id", "result_signing_key"))
     return Replaces(batch_id, header, enc, _hex32(epoch["id"], "replaces.epoch.id"),
                     _bytes(epoch["result_signing_key"], "replaces.epoch.result_signing_key", 32),
