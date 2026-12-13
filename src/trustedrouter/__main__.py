@@ -10,6 +10,8 @@ Usage:
   trustedrouter attest                # fetch raw attestation JWT
   trustedrouter attest --verify       # fresh nonce + verify the document
   trustedrouter trust                 # show the published trust release
+  trustedrouter batch verify JOB SAVED_RESPONSE  # verify a saved response offline
+  trustedrouter batch inspect JOB     # inspect public metadata of a job file
 
 Reads bearer from $TRUSTEDROUTER_API_KEY (or $TR_API_KEY). Plain mode preserves
 the original text/JSON output. ``--json`` emits stable envelopes suitable for
@@ -104,11 +106,21 @@ def _emit_error(
 class _CLIArgumentParser(argparse.ArgumentParser):
     """ArgumentParser that keeps usage errors machine-readable in JSON mode."""
 
-    def __init__(self, *args: Any, json_mode: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        json_mode: bool = False,
+        safe_errors: bool = False,
+        **kwargs: Any,
+    ) -> None:
         self.json_mode = json_mode
+        self.safe_errors = safe_errors
         super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> NoReturn:
+        if self.safe_errors:
+            self.print_usage(sys.stderr)
+            self.exit(EXIT_USAGE, f"{self.prog}: error: invalid arguments\n")
         if self.json_mode:
             _emit_error(
                 None,
@@ -552,6 +564,18 @@ def _cmd_attest(args: argparse.Namespace) -> int:
                 client.close()
 
 
+def _cmd_batch_verify(args: argparse.Namespace) -> int:
+    from trustedrouter._batch_cli import run_verify
+
+    return run_verify(str(args.job), str(args.saved_response))
+
+
+def _cmd_batch_inspect(args: argparse.Namespace) -> int:
+    from trustedrouter._batch_cli import run_inspect
+
+    return run_inspect(str(args.job))
+
+
 def _add_subcommand_json_option(parser: argparse.ArgumentParser) -> None:
     # Accept both ``trustedrouter --json models`` (canonical global form) and
     # ``trustedrouter models --json`` (the form users naturally try). SUPPRESS
@@ -632,6 +656,39 @@ def _build_parser(*, json_mode: bool = False) -> argparse.ArgumentParser:
                      help="Dial this IP while keeping the base-url host as SNI/Host.")
     att.set_defaults(func=_cmd_attest)
 
+    batch = sub.add_parser("batch", help="Offline sealed batch inspection and verification.")
+    batch.safe_errors = True
+    _add_subcommand_json_option(batch)
+    batch.set_defaults(_parser=batch)
+    batch_sub = batch.add_subparsers(
+        dest="batch_cmd",
+        required=True,
+        parser_class=_CLIArgumentParser,
+    )
+
+    batch_verify = batch_sub.add_parser(
+        "verify",
+        help="Verify a saved sealed batch read response offline.",
+    )
+    batch_verify.safe_errors = True
+    _add_subcommand_json_option(batch_verify)
+    batch_verify.add_argument("job", metavar="JOB", help="Path to the sealed job file.")
+    batch_verify.add_argument(
+        "saved_response",
+        metavar="SAVED_RESPONSE",
+        help="Path to the saved finished read response JSON file.",
+    )
+    batch_verify.set_defaults(func=_cmd_batch_verify, _parser=batch_verify)
+
+    batch_inspect = batch_sub.add_parser(
+        "inspect",
+        help="Inspect validated public metadata of a sealed job file.",
+    )
+    batch_inspect.safe_errors = True
+    _add_subcommand_json_option(batch_inspect)
+    batch_inspect.add_argument("job", metavar="JOB", help="Path to the sealed job file.")
+    batch_inspect.set_defaults(func=_cmd_batch_inspect, _parser=batch_inspect)
+
     return parser
 
 
@@ -639,7 +696,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     option_terminator = raw_args.index("--") if "--" in raw_args else len(raw_args)
     parser = _build_parser(json_mode="--json" in raw_args[:option_terminator])
-    args = parser.parse_args(raw_args)
+    args, unknown = parser.parse_known_args(raw_args)
+    if unknown:
+        if getattr(args, "cmd", None) == "batch":
+            target = getattr(args, "_parser", None)
+            if isinstance(target, _CLIArgumentParser):
+                target.error("invalid arguments")
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     if args.cmd == "chat" and not args.model.strip():
         parser.error("--model cannot be empty")
     if args.cmd == "attest" and args.connect_ip is not None:

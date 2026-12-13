@@ -26,7 +26,7 @@ SOURCES = {
     "_retry.py", "_routing.py", "_sse.py", "_telemetry.py", "_transport.py",
     "_verified_transport.py", "_nitro.py", "_release_provenance.py",
     "_sealed_checks.py", "_sealed_crypto.py", "_sealed_custody.py", "_sealed_engine.py",
-    "_sealed_errors.py",
+    "_batch_cli.py", "_sealed_errors.py",
     "_sealed_formats.py", "_sealed_jobfile.py", "_sealed_trust.py", "batches.py",
     "attestation.py", "client.py", "models.py", "oauth.py", "py.typed", "receipts.py", "session.py",
 }
