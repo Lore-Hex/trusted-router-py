@@ -11,6 +11,7 @@ answer, and so on.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 from collections.abc import Callable
@@ -160,6 +161,11 @@ class Checker:
         assert envelope == self.standin.envelope
         self.checks += 1
         return self.standin.current.checked(tuple(suites))
+
+    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+        # No list history here: the final decision applies the seal window
+        # alone to a stand-in key, which carries no token or list times.
+        return contextlib.nullcontext()
 
 
 @dataclass

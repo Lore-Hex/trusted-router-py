@@ -2,11 +2,11 @@
 
 The vectors are made by the gateway repository and copied here by
 scripts/sync_sealed_vectors.py. Every file and every set in it is either run
-below or named in NOT_RUN with the reason; a set the inventory does not know
-fails the build. Where this Python's cryptography has no ML-KEM-768, the
-X-Wing steps that need it are checked as the SDK's refusal of X-Wing by name,
-and every other step of those cases still runs; CI's X-Wing job runs them all
-(tests/sealed_xwing.py).
+below or named with the reason (a file in NOT_RUN, a set in NOT_RUN_SETS); a
+set the inventory does not know fails the build. Where this Python's
+cryptography has no ML-KEM-768, the X-Wing steps that need it are checked as
+the SDK's refusal of X-Wing by name, and every other step of those cases
+still runs; CI's X-Wing job runs them all (tests/sealed_xwing.py).
 """
 
 from __future__ import annotations
@@ -25,12 +25,15 @@ import pytest
 
 from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
+from trustedrouter import _sealed_custody as custody
 from trustedrouter import _sealed_engine as engine
 from trustedrouter import _sealed_formats as formats
+from trustedrouter import _sealed_trust as trust
 from trustedrouter._sealed_errors import (
     SealedCheckError,
     SealedCryptoUnavailableError,
     SealedFormatError,
+    SealingKeyError,
 )
 from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence, SealingEpoch
 
@@ -57,14 +60,39 @@ RUN = {
     "spelling.json": {"set", "about", "objects"},
     "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
     "primitives/hpke-pq.json": {"source", "randomness", "vectors"},
+    "sealing-document.json": {
+        "set",
+        "about",
+        "now",
+        "policy",
+        "jwks_json",
+        "trusted_root_json",
+        "valid",
+        "cases",
+    },
 }
 NOT_RUN = {
     "README.md": "the vectors' documentation",
+    "job-file.json": "the job file's cases and the bytes every writer makes of them; the SDK's "
+    "job file tests do not run this vector yet",
+    "tool.json": "the command-line tool's create --dry-run, results and verify; the SDK's "
+    "tests do not run this vector yet",
     "deletion-marker.json": "a stored object only the gateway reads; a client is answered "
     '{"id":..,"deleted":true}',
     "primitives/mlkem768-accumulated.json": "checks an ML-KEM-768 implementation with given "
     "encapsulation randomness; the SDK carries none, and "
     "cryptography's ML-KEM-768 takes no given randomness",
+}
+# Sets of a file that is run, which the SDK's tests do not run yet.
+NOT_RUN_SETS = {
+    "answers.json": {
+        "partial_read": "a read with partial=1 whose answer with a changed byte is reported; "
+        "the SDK's tests do not run this set yet",
+    },
+    "receipt-refusal-detail.json": {
+        "replies_as_received": "a create's reply and another 400's body at their size limits; "
+        "the SDK's tests do not run this set yet",
+    },
 }
 # Objects of spelling.json that only the gateway reads or writes.
 STORAGE_ONLY_OBJECTS = {"stored receipt", "manifest, v 2", "stored answer", "deletion marker"}
@@ -117,7 +145,9 @@ def test_every_vector_set_is_run_or_named_with_its_reason() -> None:
     present = {p.relative_to(VECTORS).as_posix() for p in VECTORS.rglob("*") if p.is_file()}
     assert present == RUN.keys() | NOT_RUN.keys()
     for name, sets in RUN.items():
-        assert set(vectors(name)) == sets, name
+        named = NOT_RUN_SETS.get(name, {}).keys()
+        assert set(vectors(name)) == sets | named and not sets & named, name
+    assert NOT_RUN_SETS.keys() <= RUN.keys()
     objects = {o["object"] for o in vectors("spelling.json")["objects"]}
     assert objects == SCHEMAS.keys() | STORAGE_ONLY_OBJECTS
 
@@ -1073,3 +1103,102 @@ def test_hpke_pq(vector: dict[str, Any]) -> None:
 def test_key_evidence_repr_shows_none_of_it() -> None:
     evidence = KeyEvidence(b"document", "token", b"list", b"bundle")
     assert "token" not in repr(evidence) and "list" not in repr(evidence)
+
+
+# --- the key document: step 4's six checks --------------------------------------
+
+KEY_DOCUMENT = vectors("sealing-document.json")
+# The cases whose rule is the bundle's own Sigstore verification.
+SIGNATURE_CASES = [c for c in KEY_DOCUMENT["cases"] if c["variant"].startswith("bundle_")]
+CHECK_CASES = [c for c in KEY_DOCUMENT["cases"] if not c["variant"].startswith("bundle_")]
+
+
+def test_the_key_documents_policy_is_the_sdks() -> None:
+    rules = trust.PRODUCTION_TOKEN_RULES
+    assert KEY_DOCUMENT["policy"] == {
+        "audience": trust.SEALING_KEY_AUDIENCE,
+        "att_kind": trust.ATTESTATION_KIND,
+        "issuer": rules.issuer,
+        "project_number": rules.project_number,
+        "service_account": rules.service_account,
+        "hwmodels": list(trust.ALLOWED_HWMODELS),
+        "custody_list_schema": trust.CUSTODY_LIST_SCHEMA,
+        "custody_list_plane": trust.CUSTODY_LIST_PLANE,
+        "custody_signer_identity": custody.SIGNER,
+        "custody_signer_issuer": custody.ISSUER,
+        "bundle_media_type": custody._MEDIA,
+        "seal_window_margin_seconds": trust.SEAL_WINDOW_SPARE_SECONDS,
+    }
+
+
+def key_case(case: dict[str, Any]) -> tuple[bytes, bytes, bytes]:
+    """The case's answer, list and bundle: what it gives, the valid ones elsewhere."""
+    valid = KEY_DOCUMENT["valid"]
+    return tuple(  # type: ignore[return-value]
+        case.get(name, valid[name]).encode()
+        for name in ("answer_json", "custody_list_json", "custody_bundle_json")
+    )
+
+
+def key_checked(case: dict[str, Any]) -> tuple[CheckedSealingKey, int]:
+    """Every check but the bundle's Sigstore verification, at the vector's clock,
+    with the list's log time read from its bundle."""
+    answer, listed, bundle = key_case(case)
+    integrated, _ = custody._read_bundle(bundle)
+    key = trust.check_envelope(
+        answer, jwks=json.loads(KEY_DOCUMENT["jwks_json"]), custody_list=listed,
+        custody_bundle=bundle, integrated_time=integrated, now=KEY_DOCUMENT["now"],
+        suites=(formats.SUITE_X25519,),
+    )
+    return key, integrated
+
+
+@pytest.mark.parametrize("case", CHECK_CASES, ids=lambda c: c["variant"])
+def test_the_key_document_checks(case: dict[str, Any]) -> None:
+    expect = case["expect"]
+    if expect["accepted"]:
+        key, integrated = key_checked(case)
+        assert (key.epoch.epoch_id, key.image_digest, key.custody_list_issued_at, integrated) == (
+            expect["epoch_id"], expect["image_digest"], expect["list_issued_at"],
+            expect["integrated_time"],
+        )
+        return
+    with pytest.raises(SealingKeyError) as caught:
+        key_checked(case)
+    # The check is numbered as step 4 numbers it; reason words are each
+    # implementation's own.
+    assert caught.value.step == expect["check"], str(caught.value)
+
+
+def vector_root(tmp_path: Path) -> Any:
+    """The vector's test Sigstore root, as the checker holds a refreshed one."""
+    from sigstore.models import TrustedRoot
+    from sigstore.verify import Verifier
+
+    path = tmp_path / "trusted_root.json"
+    path.write_text(KEY_DOCUMENT["trusted_root_json"])
+    return custody._Root(Verifier(trusted_root=TrustedRoot.from_file(str(path))), False)
+
+
+@pytest.mark.parametrize("case", SIGNATURE_CASES, ids=lambda c: c["variant"])
+def test_the_key_document_bundles_that_must_not_verify(
+    case: dict[str, Any], tmp_path: Path
+) -> None:
+    # Until the valid bundle verifies here (the next test), these refusals do
+    # not yet show each rule on its own: see that test's reason.
+    _, listed, bundle = key_case(case)
+    with pytest.raises(SealingKeyError) as caught:
+        custody._verify(vector_root(tmp_path), custody.Pair(listed, bundle))
+    assert caught.value.step == case["expect"]["check"] == 4
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=SealingKeyError,
+    reason="the vector's leaf certificate has no Authority Key Identifier, which "
+    "sigstore-python 4.5.1's certificate path validation requires",
+)
+def test_the_key_documents_valid_bundle_verifies(tmp_path: Path) -> None:
+    _, listed, bundle = key_case(KEY_DOCUMENT["valid"])
+    integrated, _ = custody._read_bundle(bundle)
+    assert custody._verify(vector_root(tmp_path), custody.Pair(listed, bundle)) == integrated

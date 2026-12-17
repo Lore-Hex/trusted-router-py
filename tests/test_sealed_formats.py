@@ -640,7 +640,7 @@ def _document(**changes: Any) -> bytes:
 def test_sealing_key_documents_that_are_refused(raw: bytes) -> None:
     with pytest.raises(SealingKeyError) as caught:
         trust.parse_sealing_key_document(raw)
-    assert (caught.value.step, caught.value.reason) == (1, "invalid_document")
+    assert (caught.value.step, caught.value.reason) == (3, "invalid_document")
 
 
 def test_two_epochs_with_one_id_are_refused() -> None:

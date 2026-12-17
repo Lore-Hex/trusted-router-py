@@ -5,7 +5,7 @@
 - `client.batches` (sync and async): batches, sealed by default, as a preview.
   `create` checks the sealing key, seals every request on this machine to a key
   held only in attested enclaves, writes a sealed job file and the sealed body
-  before it sends anything, and accepts the batch only on a receipt signed by
+  before it sends the batch, and accepts the batch only on a receipt signed by
   the key's epoch. `refresh`, `wait`, `results`, `partial_results` and `delete`
   check the receipt, the signed summary and every signed answer before showing
   anything. A create whose outcome is not known is sent again byte for byte;
@@ -14,10 +14,21 @@
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
-  and offline verification of signed custody lists. X-Wing also requires
-  backend support for ML-KEM-768. Trust retrieval and root refresh are pending,
-  so `create` refuses to seal (`SealingKeyError`, check 4). Until the gateway accepts
-  sealed creates, it answers one as an unknown field
+  and Sigstore verification of signed custody lists. X-Wing also requires
+  backend support for ML-KEM-768. A new `create` reads the `/sealing-key`
+  answer as it arrives (at most 1 MiB once decoded), gets the attestation key
+  set from Google, and asks both trust hosts for their custody list and its
+  Sigstore bundle. These fetches use an HTTP client of its own (no proxy, CA
+  bundle or credential from the environment; 10 seconds per fetch, through the
+  end of its body). It needs one host's list to verify against that host's own
+  bundle, under a Sigstore root refreshed through sigstore-python's TUF update
+  every 12 hours, or 10 minutes after a failed refresh (the packaged root until
+  a refresh succeeds). Just before it seals, it checks the token's and the
+  list's times, the newest list, the Sigstore root and the seal window again
+  at a fresh reading of the clock, and runs the key step once more if they no
+  longer hold. It refuses to seal (`SealingKeyError`) unless every check
+  passes. Sending a stored body again does not fetch or check the key again.
+  Until the gateway accepts sealed creates, it answers one as an unknown field
   (`SealedBatchesNotTakenError` on a body's first sending; after an attempt
   whose answer was lost, `SealedCreateUncertainError`, since another instance
   may have taken it).

@@ -129,6 +129,8 @@ def _credential_free_request(
     client: httpx.Client,
     method: str,
     url: str,
+    *,
+    stream: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     """Send one SDK metadata/OAuth request without ambient credentials.
@@ -137,7 +139,8 @@ def _credential_free_request(
     request.  Building first lets us remove that merged state locally; passing
     ``auth=None`` also disables a configured client Auth object.  Redirects are
     disabled so the credential-free boundary cannot silently become a second
-    cross-origin request.
+    cross-origin request. With ``stream=True`` the body is left unread, for
+    the caller to read and close.
     """
 
     # Standalone helpers accept a caller-owned client without constructing an
@@ -151,13 +154,15 @@ def _credential_free_request(
     _strip_reserved_headers(request.headers)
     request.extensions[_CREDENTIAL_FREE_MARKER] = True
     request.extensions[_RESERVED_MARKER] = None
-    return client.send(request, auth=None, follow_redirects=False)
+    return client.send(request, auth=None, follow_redirects=False, stream=stream)
 
 
 async def _acredential_free_request(
     client: httpx.AsyncClient,
     method: str,
     url: str,
+    *,
+    stream: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     _install_reserved_header_hook(client, is_async=True)
@@ -166,7 +171,7 @@ async def _acredential_free_request(
     _strip_reserved_headers(request.headers)
     request.extensions[_CREDENTIAL_FREE_MARKER] = True
     request.extensions[_RESERVED_MARKER] = None
-    return await client.send(request, auth=None, follow_redirects=False)
+    return await client.send(request, auth=None, follow_redirects=False, stream=stream)
 
 
 def _user_agent() -> str:

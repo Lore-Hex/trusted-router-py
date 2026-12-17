@@ -21,6 +21,7 @@ does when the gateway says no":
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -94,7 +95,13 @@ from trustedrouter._sealed_jobfile import (
     write_new_file,
     write_replacing_file,
 )
-from trustedrouter._sealed_trust import SEALING_KEY_PATH, CheckedSealingKey, SealingKeyChecker
+from trustedrouter._sealed_trust import (
+    SEALING_KEY_PATH,
+    CheckedSealingKey,
+    SealDecision,
+    SealingKeyChecker,
+    decide,
+)
 
 BATCHES_PATH: Final = "/api/beta/batches"
 HEADER_NAME: Final = "TR-Sealed-Header"
@@ -141,8 +148,17 @@ class Pause:
     seconds: float
 
 
-Step = HttpRequest | Pause
-Reply = HttpAnswer | NoAnswer | None
+@dataclass(frozen=True)
+class CheckKey:
+    """A sealing-key check to run, which may fetch its evidence: the sync
+    client runs it in place, the async client on a worker thread, so that
+    its event loop goes on meanwhile. The reply is the checked key."""
+
+    run: Callable[[], CheckedSealingKey] = field(repr=False)
+
+
+Step = HttpRequest | Pause | CheckKey
+Reply = HttpAnswer | NoAnswer | CheckedSealingKey | None
 Flow = Generator[Step, Reply, T]
 
 
@@ -157,8 +173,14 @@ class Context:
 
 
 def _answer(reply: Reply) -> HttpAnswer | NoAnswer:
-    if reply is None:  # pragma: no cover - a driver always answers a request
-        raise RuntimeError("a request got no reply from the driver")
+    if not isinstance(reply, HttpAnswer | NoAnswer):  # pragma: no cover - a driver always answers
+        raise TypeError("a request got no reply from the driver")
+    return reply
+
+
+def _checked(reply: Reply) -> CheckedSealingKey:
+    if not isinstance(reply, CheckedSealingKey):  # pragma: no cover - a driver always answers
+        raise TypeError("a key check got no key from the driver")
     return reply
 
 
@@ -418,6 +440,34 @@ def _check_body_size(prefix: int, plaintexts: list[bytes]) -> None:
 # --- create ------------------------------------------------------------------------
 
 
+def _check_key(ctx: Context, envelope: bytes, suites: tuple[str, ...]) -> CheckedSealingKey:
+    return ctx.checker.check(envelope, now=int(ctx.clock()), suites=suites)
+
+
+def _checked_key(ctx: Context, suites: tuple[str, ...]) -> Flow[CheckedSealingKey]:
+    """``GET /sealing-key`` and the checker's checks on the answer. A status
+    other than 200 is refused with the status alone: nothing of its body."""
+    reply = _answer((yield HttpRequest("GET", SEALING_KEY_PATH)))
+    if not isinstance(reply, HttpAnswer) or reply.status != 200:
+        got = (f"status {reply.status}" if isinstance(reply, HttpAnswer)
+               else f"no answer ({reply.detail})")
+        raise SealingKeyError(f"the sealing key could not be fetched: {got}; nothing was sealed",
+                              reason="sealing_key_unavailable", step=1)
+    return _checked((yield CheckKey(functools.partial(_check_key, ctx, reply.body, suites))))
+
+
+def _decided_key(ctx: Context, suites: tuple[str, ...]) -> Flow[SealDecision]:
+    """The key step and the one final decision to seal (``decide``). When the
+    decision fails, because the evidence expired or was superseded while it
+    was checked, the key step runs once more from the GET, and only once:
+    a second failure refuses with the rule that failed."""
+    checked = yield from _checked_key(ctx, suites)
+    with contextlib.suppress(SealingKeyError):
+        return decide(ctx.checker, checked, clock=ctx.clock)
+    checked = yield from _checked_key(ctx, suites)
+    return decide(ctx.checker, checked, clock=ctx.clock)
+
+
 def _owner(ctx: Context) -> str:
     key = ctx.api_key
     if not key:
@@ -454,12 +504,8 @@ def create(ctx: Context, *, endpoint: str, model: str,
     if external is not None:
         crypto.require_suite(external.suite)
     plaintexts, custom_ids = serialize_requests(requests)
-    reply = _answer((yield HttpRequest("GET", SEALING_KEY_PATH)))
-    if not isinstance(reply, HttpAnswer) or reply.status != 200:
-        raise SealingKeyError(
-            f"the sealing key could not be fetched: {_describe(reply)}; nothing was sealed",
-            reason="sealing_key_unavailable", step=1)
-    sealing = ctx.checker.check(reply.body, now=int(ctx.clock()), suites=suites)
+    # Nothing is sealed, written or sent before the final decision passes.
+    sealing = (yield from _decided_key(ctx, suites)).key
     evidence = sealing.evidence
     if evidence is None:  # pragma: no cover - every checker keeps its evidence
         raise SealingKeyError("the sealing key was checked without evidence",

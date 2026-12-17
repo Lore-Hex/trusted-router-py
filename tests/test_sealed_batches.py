@@ -36,7 +36,9 @@ from sealed_standin import (
     json_response,
     unknown_field_seal,
 )
+from sealed_trust_hosts import TrustHosts, forbid_network, without_sigstore
 from sealed_xwing import xwing_here
+from test_sealed_trust import envelope
 
 import trustedrouter
 import trustedrouter.batches as batches_module
@@ -874,6 +876,12 @@ def test_without_a_checkable_key_nothing_is_sealed_or_sent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     standin = StandIn()
+    # An answer in its form (check 1 reads it before anything is fetched).
+    standin.envelope = envelope()
+    attempts = forbid_network(monkeypatch)
+    # The production checker, with trust hosts that serve nothing.
+    hosts = TrustHosts()
+    monkeypatch.setattr(_sealed_trust, "_SHARED_CHECKER", hosts.checker())
     for name in ("TRUSTEDROUTER_SEALED_INSECURE", "TRUSTEDROUTER_SKIP_CHECKS", "TR_SEALED_CHECKS"):
         monkeypatch.setenv(name, "1")
     for base in (f"{ROOT}/v1", "https://gateway.example.com/v1"):
@@ -883,6 +891,17 @@ def test_without_a_checkable_key_nothing_is_sealed_or_sent(
             telemetry=False,
             client=httpx.Client(transport=httpx.MockTransport(standin.handler)),
         )
+        # Without the Sigstore verifier: refused before anything is fetched.
+        with without_sigstore(), pytest.raises(SealingKeyError) as caught:
+            client.batches.create(
+                endpoint=ENDPOINT,
+                model=MODEL,
+                requests=REQUESTS,
+                job_file=tmp_path / "a.sealed.json",
+            )
+        assert (caught.value.step, caught.value.reason) == (4, "sigstore_missing")
+        assert standin.seen == [] and hosts.seen == []
+        # With it, but without evidence to check: refused once the key alone was fetched.
         with pytest.raises(SealingKeyError) as caught:
             client.batches.create(
                 endpoint=ENDPOINT,
@@ -890,8 +909,11 @@ def test_without_a_checkable_key_nothing_is_sealed_or_sent(
                 requests=REQUESTS,
                 job_file=tmp_path / "a.sealed.json",
             )
-        assert (caught.value.step, caught.value.reason) == (4, "custody_list_unverifiable")
-    assert standin.seen == [] and list(tmp_path.iterdir()) == []
+        assert (caught.value.step, caught.value.reason) == (2, "attestation_keys_unavailable")
+        assert [(r.method, r.url.path) for r in standin.seen] == [("GET", "/sealing-key")]
+        standin.seen.clear()
+        hosts.seen.clear()
+    assert list(tmp_path.iterdir()) == [] and attempts == []
     parameters = set(inspect.signature(Batches.create).parameters)
     assert parameters == {
         "self",
@@ -905,6 +927,50 @@ def test_without_a_checkable_key_nothing_is_sealed_or_sent(
         "result_key",
         "replaces",
     }
+
+
+@pytest.mark.parametrize(
+    ("before_close", "goes_on"),
+    [
+        pytest.param(30, False, id="past-the-spare"),
+        pytest.param(60, False, id="at-the-limit"),
+        pytest.param(61, True, id="a-second-before-the-limit"),
+    ],
+)
+def test_the_seal_window_is_checked_again_once_the_checker_returns(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, before_close: int,
+    goes_on: bool,
+) -> None:
+    # A check that takes time: when it returns, the clock is ``before_close``
+    # seconds before the epoch's seal window closes, and a minute is the spare.
+    closes = world.standin.current.seal_not_after
+    checked = world.checker.check
+
+    def slow_check(envelope: bytes, *, now: int, suites: Any) -> _sealed_trust.CheckedSealingKey:
+        answer = checked(envelope, now=now, suites=suites)
+        world.clock["now"] = float(closes - before_close)
+        return answer
+
+    sealed: list[int] = []
+    seal = _sealed_engine._seal_create_with
+
+    def counted_seal(*args: Any, **kwargs: Any) -> Any:
+        sealed.append(1)
+        return seal(*args, **kwargs)
+
+    monkeypatch.setattr(world.checker, "check", slow_check)
+    monkeypatch.setattr(_sealed_engine, "_seal_create_with", counted_seal)
+    path = tmp_path / "a.sealed.json"
+    if goes_on:
+        assert create(world, path).state == "accepted"
+        assert sealed == [1] and len(world.posts()) == 1
+        return
+    with pytest.raises(SealingKeyError) as caught:
+        create(world, path)
+    assert (caught.value.step, caught.value.reason) == (6, "seal_window")
+    assert sealed == [] and list(tmp_path.iterdir()) == []
+    # The final decision failed, so the key step ran once more, and only once.
+    assert [(r.method, r.url.path) for r in world.standin.seen] == [("GET", "/sealing-key")] * 2
 
 
 def test_without_cryptography_nothing_is_sealed(
@@ -1216,19 +1282,33 @@ async def test_async_unsealed(tmp_path: Path) -> None:
     assert [r.method for r in seen] == ["POST", "GET", "DELETE"] and b"seal" not in seen[0].content
 
 
-async def test_async_without_a_checkable_key(tmp_path: Path) -> None:
+async def test_async_without_a_checkable_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     standin = StandIn()
+    standin.envelope = envelope()
+    attempts = forbid_network(monkeypatch)
+    hosts = TrustHosts()
+    monkeypatch.setattr(_sealed_trust, "_SHARED_CHECKER", hosts.checker())
     client = AsyncTrustedRouter(
         api_key=API_KEY,
         base_url=f"{ROOT}/v1",
         telemetry=False,
         client=httpx.AsyncClient(transport=httpx.MockTransport(standin.handler)),
     )
-    with pytest.raises(SealingKeyError):
+    with without_sigstore(), pytest.raises(SealingKeyError) as caught:
         await client.batches.create(
             endpoint=ENDPOINT, model=MODEL, requests=REQUESTS, job_file=tmp_path / "a.sealed.json"
         )
-    assert standin.seen == []
+    assert (caught.value.step, caught.value.reason) == (4, "sigstore_missing")
+    assert standin.seen == [] and hosts.seen == []
+    with pytest.raises(SealingKeyError) as caught:
+        await client.batches.create(
+            endpoint=ENDPOINT, model=MODEL, requests=REQUESTS, job_file=tmp_path / "a.sealed.json"
+        )
+    assert (caught.value.step, caught.value.reason) == (2, "attestation_keys_unavailable")
+    assert [r.url.path for r in standin.seen] == ["/sealing-key"]
+    assert list(tmp_path.iterdir()) == [] and attempts == []
 
 
 # --- the less common answers ------------------------------------------------------

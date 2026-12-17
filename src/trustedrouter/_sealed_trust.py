@@ -3,12 +3,15 @@
 What a client checks before it seals, numbered as step 4's table numbers
 them:
 
-1. ``GET /sealing-key`` from the API host.
+1. ``GET /sealing-key`` from the API host, and the answer's form: at most
+   1 MiB once decoded, exactly ``document``, ``att`` and ``att_kind``, of
+   the kind ``gcp-cs-jwt``.
 2. The attestation token: its signature (the SDK's existing RS256 verifier
    with Google's key set), the issuer, the audience
    ``trustedrouter-sealing-key-v1``, the time window and the production
    Confidential Space claims (``sealed-batches.md``, "Verifying").
-3. The token's single nonce is the binding of the exact document bytes.
+3. The token's single nonce is the binding of the exact document bytes, and
+   the document is in its form.
 4. A custody list whose Sigstore bundle verifies for the release pipeline's
    signer; not expired; issued not more than 5 minutes ahead of the
    client's clock or of the log's time for its signature; at least as new
@@ -17,22 +20,35 @@ them:
 5. The token's image digest is in that list.
 6. The preferred epoch is inside its seal window, with a minute to spare.
 
-The offline verifier in _sealed_custody checks both signed list pairs.
-The production checker still refuses before sending anything while trust
-transport and refresh are unavailable.
+The production checker below fetches the key set of check 2 and both trust
+hosts' signed list pairs over its own transport, and the verifier in
+_sealed_custody checks those pairs with a refreshed Sigstore root. Once a
+check has returned, ``decide`` makes the one final decision to seal: under
+the checker's list history lock, at a fresh reading of the clock, every rule
+that time can change is applied again to the evidence the check selected.
 """
 
 from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
+import os
 import re
-from collections.abc import Mapping, Sequence
+import socket
+import threading
+import time
+import weakref
+import zlib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, Protocol
+from http.cookiejar import CookieJar, DefaultCookiePolicy
+from typing import TYPE_CHECKING, Final, Protocol
+
+import httpx
 
 from trustedrouter._sealed_errors import SealedFormatError, SealingKeyError
 from trustedrouter._sealed_formats import (
@@ -41,6 +57,11 @@ from trustedrouter._sealed_formats import (
     key_id,
     suite_info,
 )
+
+if TYPE_CHECKING:
+    from sigstore.verify import Verifier
+
+    from trustedrouter._sealed_custody import OfflineVerifier
 
 SEALING_KEY_PATH: Final = "/sealing-key"
 SEALING_KEY_AUDIENCE: Final = "trustedrouter-sealing-key-v1"
@@ -62,6 +83,12 @@ MAX_TOKEN_FUTURE_SKEW_SECONDS: Final = 60
 MAX_TOKEN_AGE_SECONDS: Final = 2 * 3600
 SEAL_WINDOW_SPARE_SECONDS: Final = 60
 MAX_SAFE_INT: Final = 1 << 53
+MAX_KEY_SET_BYTES: Final = 256 * 1024
+TRUST_FETCH_SECONDS: Final = 10.0
+SIGSTORE_ROOT_MAX_AGE_SECONDS: Final = 12 * 3600
+# A first refresh that fails must not leave every list refused for half a day.
+SIGSTORE_REFRESH_RETRY_SECONDS: Final = 10 * 60
+TRUST_USER_AGENT: Final = "trustedrouter-python"
 
 _DIGEST_RE: Final = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
 _HEX64_RE: Final = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
@@ -216,48 +243,48 @@ class SealingKeyDocument:
 
 def _signing_key(value: object, what: str) -> bytes:
     if not isinstance(value, dict) or value.get("alg") != "Ed25519":
-        raise _refuse(1, "invalid_document", f"{what} must be an Ed25519 key")
-    public = _b64(value.get("public_key"), step=1, reason="invalid_document", what=what)
+        raise _refuse(3, "invalid_document", f"{what} must be an Ed25519 key")
+    public = _b64(value.get("public_key"), step=3, reason="invalid_document", what=what)
     if len(public) != 32:
-        raise _refuse(1, "invalid_document", f"{what} must be 32 bytes")
+        raise _refuse(3, "invalid_document", f"{what} must be 32 bytes")
     return public
 
 
 def _epoch(value: object) -> SealingEpoch:
     if not isinstance(value, dict):
-        raise _refuse(1, "invalid_document", "an epoch must be an object")
+        raise _refuse(3, "invalid_document", "an epoch must be an object")
     try:
         epoch_id = check_hex(value.get("epoch_id"), "epoch_id", 32)
     except SealedFormatError as exc:
-        raise _refuse(1, "invalid_document", exc.detail) from None
-    times = [_safe_int(value.get(name), step=1, reason="invalid_document", what=name)
+        raise _refuse(3, "invalid_document", exc.detail) from None
+    times = [_safe_int(value.get(name), step=3, reason="invalid_document", what=name)
              for name in ("created_at", "seal_not_after", "open_not_after")]
     if not times[0] < times[1] < times[2]:
-        raise _refuse(1, "invalid_document", "an epoch's times are out of order")
+        raise _refuse(3, "invalid_document", "an epoch's times are out of order")
     raw_keys = value.get("keys")
     if not isinstance(raw_keys, list) or not raw_keys:
-        raise _refuse(1, "invalid_document", "an epoch's keys must be a non-empty list")
+        raise _refuse(3, "invalid_document", "an epoch's keys must be a non-empty list")
     keys = []
     for raw in raw_keys:
         if not isinstance(raw, dict):
-            raise _refuse(1, "invalid_document", "an epoch key must be an object")
+            raise _refuse(3, "invalid_document", "an epoch key must be an object")
         try:
             kid = check_hex(raw.get("key_id"), "key_id", 32)
         except SealedFormatError as exc:
-            raise _refuse(1, "invalid_document", exc.detail) from None
-        keys.append(EpochKey(kid, _text(raw.get("suite"), step=1, reason="invalid_document",
+            raise _refuse(3, "invalid_document", exc.detail) from None
+        keys.append(EpochKey(kid, _text(raw.get("suite"), step=3, reason="invalid_document",
                                          what="suite"),
-                             _b64(raw.get("public_key"), step=1, reason="invalid_document",
+                             _b64(raw.get("public_key"), step=3, reason="invalid_document",
                                   what="public_key")))
     preferred = value.get("preferred", False)
     if not isinstance(preferred, bool):
-        raise _refuse(1, "invalid_document", "preferred must be true or false")
+        raise _refuse(3, "invalid_document", "preferred must be true or false")
     return SealingEpoch(
         epoch_id=epoch_id, created_at=times[0], seal_not_after=times[1], open_not_after=times[2],
-        rule=_text(value.get("rule"), step=1, reason="invalid_document", what="rule"),
-        genesis_digest=_digest(value.get("genesis_digest"), step=1, reason="invalid_document",
+        rule=_text(value.get("rule"), step=3, reason="invalid_document", what="rule"),
+        genesis_digest=_digest(value.get("genesis_digest"), step=3, reason="invalid_document",
                                what="genesis_digest"),
-        genesis_list_issued_at=_safe_int(value.get("genesis_list_issued_at"), step=1,
+        genesis_list_issued_at=_safe_int(value.get("genesis_list_issued_at"), step=3,
                                          reason="invalid_document", what="genesis_list_issued_at"),
         keys=tuple(keys),
         result_signing_key=_signing_key(value.get("result_signing_key"), "result_signing_key"),
@@ -268,28 +295,28 @@ def _epoch(value: object) -> SealingEpoch:
 def parse_sealing_key_document(document: bytes) -> SealingKeyDocument:
     """The published document. Its readers ignore fields they do not know;
     a member given twice is refused."""
-    obj = _strict_object(document, limit=MAX_ENVELOPE_BYTES, step=1, reason="invalid_document",
+    obj = _strict_object(document, limit=MAX_ENVELOPE_BYTES, step=3, reason="invalid_document",
                          what="the sealing-key document")
     if obj.get("v") != 1 or type(obj.get("v")) is not int:
-        raise _refuse(1, "invalid_document", "the document's v must be 1")
+        raise _refuse(3, "invalid_document", "the document's v must be 1")
     custody = obj.get("custody_list")
     if not isinstance(custody, dict):
-        raise _refuse(1, "invalid_document", "custody_list must be an object")
+        raise _refuse(3, "invalid_document", "custody_list must be an object")
     sha = custody.get("sha256")
     if not isinstance(sha, str) or _HEX64_RE.fullmatch(sha) is None:
-        raise _refuse(1, "invalid_document", "custody_list.sha256 must be 64 lowercase hex")
+        raise _refuse(3, "invalid_document", "custody_list.sha256 must be 64 lowercase hex")
     raw_epochs = obj.get("epochs")
     if not isinstance(raw_epochs, list):
-        raise _refuse(1, "invalid_document", "epochs must be a list")
+        raise _refuse(3, "invalid_document", "epochs must be a list")
     epochs = tuple(_epoch(item) for item in raw_epochs)
     if sum(1 for epoch in epochs if epoch.preferred) > 1:
-        raise _refuse(1, "invalid_document", "at most one epoch may be preferred")
+        raise _refuse(3, "invalid_document", "at most one epoch may be preferred")
     if len({epoch.epoch_id for epoch in epochs}) != len(epochs):
-        raise _refuse(1, "invalid_document", "an epoch is named twice")
+        raise _refuse(3, "invalid_document", "an epoch is named twice")
     return SealingKeyDocument(
         v=1,
-        as_of=_safe_int(obj.get("as_of"), step=1, reason="invalid_document", what="as_of"),
-        custody_list_issued_at=_safe_int(custody.get("issued_at"), step=1,
+        as_of=_safe_int(obj.get("as_of"), step=3, reason="invalid_document", what="as_of"),
+        custody_list_issued_at=_safe_int(custody.get("issued_at"), step=3,
                                          reason="invalid_document", what="custody_list.issued_at"),
         custody_list_sha256=bytes.fromhex(sha),
         epochs=epochs,
@@ -455,14 +482,20 @@ def parse_custody_list(raw: bytes) -> CustodyList:
     return CustodyList(issued, expires, tuple(checked), hashlib.sha256(raw).digest())
 
 
+def check_list_clock(*, issued_at: int, expires_at: int, now: int) -> None:
+    """Step 4's rules on a list's times against the client's clock: not
+    expired, and issued no more than 5 minutes ahead of the clock."""
+    if now >= expires_at:
+        raise _refuse(4, "custody_list_expired", "the custody list has expired")
+    if issued_at > now + MAX_CUSTODY_LIST_SKEW_SECONDS:
+        raise _refuse(4, "custody_list_future_clock",
+                      "the custody list was issued more than 5 minutes ahead of this clock")
+
+
 def check_custody_list(custody: CustodyList, *, integrated_time: int, now: int,
                        document: SealingKeyDocument) -> None:
     """Step 4's rules on a list whose signature verified at ``integrated_time``."""
-    if now >= custody.expires_at:
-        raise _refuse(4, "custody_list_expired", "the custody list has expired")
-    if custody.issued_at > now + MAX_CUSTODY_LIST_SKEW_SECONDS:
-        raise _refuse(4, "custody_list_future_clock",
-                      "the custody list was issued more than 5 minutes ahead of this clock")
+    check_list_clock(issued_at=custody.issued_at, expires_at=custody.expires_at, now=now)
     if custody.issued_at > integrated_time + MAX_CUSTODY_LIST_SKEW_SECONDS:
         raise _refuse(4, "custody_list_future_log_time",
                       "the custody list was issued more than 5 minutes ahead of its log time")
@@ -489,6 +522,21 @@ class KeyEvidence:
 
 
 @dataclass(frozen=True)
+class Freshness:
+    """What a check selected that time can change, for the final decision to
+    seal: the token's times, the list's times and SHA-256, and which Sigstore
+    root verified the list (its generation in the verifier)."""
+
+    token_iat: int
+    token_exp: int
+    token_nbf: int | None
+    list_issued_at: int
+    list_expires_at: int
+    list_sha256: bytes = field(repr=False)
+    root: int = 0
+
+
+@dataclass(frozen=True)
 class CheckedSealingKey:
     epoch: SealingEpoch
     suite: str
@@ -497,6 +545,49 @@ class CheckedSealingKey:
     image_digest: str = ""
     custody_list_issued_at: int = 0
     evidence: KeyEvidence | None = field(default=None, repr=False)
+    freshness: Freshness | None = field(default=None, repr=False)
+
+
+def check_seal_window(epoch: SealingEpoch, *, now: int) -> None:
+    """Step 6's window rule: ``epoch`` can still be sealed to at ``now``, with
+    a minute to spare. ``decide`` applies it again once the check returns."""
+    if not now + SEAL_WINDOW_SPARE_SECONDS < epoch.seal_not_after:
+        raise _refuse(6, "seal_window", "the preferred epoch's seal window ends within a minute")
+
+
+@dataclass(frozen=True)
+class SealDecision:
+    """The final decision to seal with ``key``, made at ``at`` by the client's
+    clock while the checker's list history lock was held."""
+
+    key: CheckedSealingKey
+    at: int
+
+
+def decide(checker: SealingKeyChecker, key: CheckedSealingKey, *,
+           clock: Callable[[], float]) -> SealDecision:
+    """The one final decision to seal with ``key``, made after its check has
+    returned and before anything is sealed, written or sent.
+
+    Under the checker's list history lock (``deciding``, with no network
+    there) the clock is read afresh, and every rule that time can change is
+    applied again to the evidence the check selected: the token's issue
+    time, expiry and future skew (check 2), the list's expiry and issue time
+    (check 4), and the epoch's seal window with its minute to spare (check
+    6). The checker refuses there too when the list is no longer the newest
+    it has accepted, or when the Sigstore root that verified the list is no
+    longer the one in use. The decision is made before the lock is released.
+    """
+    with checker.deciding(key):
+        now = int(clock())
+        fresh = key.freshness
+        if fresh is not None:
+            check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,
+                              now=now)
+            check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,
+                             now=now)
+        check_seal_window(key.epoch, now=now)
+        return SealDecision(key, now)
 
 
 def choose_key(document: SealingKeyDocument, *, now: int, suites: Sequence[str]
@@ -507,15 +598,14 @@ def choose_key(document: SealingKeyDocument, *, now: int, suites: Sequence[str]
     if not preferred:
         raise _refuse(6, "no_preferred_epoch", "the document names no preferred epoch")
     epoch = preferred[0]
-    if not now + SEAL_WINDOW_SPARE_SECONDS < epoch.seal_not_after:
-        raise _refuse(6, "seal_window", "the preferred epoch's seal window ends within a minute")
+    check_seal_window(epoch, now=now)
     for suite in suites:
         for key in epoch.keys:
             if key.suite != suite:
                 continue
             if len(key.public_key) != suite_info(suite).public_bytes \
                     or key_id(suite, key.public_key) != key.key_id:
-                raise _refuse(1, "invalid_document", "an epoch key does not match its key id")
+                raise _refuse(3, "invalid_document", "an epoch key does not match its key id")
             return epoch, key
     raise _refuse(6, "no_usable_suite", "the preferred epoch has no key of a suite this client has")
 
@@ -549,7 +639,7 @@ def check_envelope(envelope: bytes, *, jwks: Mapping[str, object], custody_list:
 
 def _checked_key(parsed: SealingKeyEnvelope, claims: TokenClaims, document: SealingKeyDocument,
                  custody: CustodyList, custody_list: bytes, custody_bundle: bytes, *,
-                 now: int, suites: Sequence[str]) -> CheckedSealingKey:
+                 now: int, suites: Sequence[str], root: int = 0) -> CheckedSealingKey:
     if claims.image_digest not in custody.image_digests:
         raise _refuse(5, "image_digest_not_in_custody_list",
                       "the token's image digest is not in the custody list")
@@ -558,6 +648,8 @@ def _checked_key(parsed: SealingKeyEnvelope, claims: TokenClaims, document: Seal
         epoch=epoch, suite=key.suite, key_id=key.key_id, public_key=key.public_key,
         image_digest=claims.image_digest, custody_list_issued_at=custody.issued_at,
         evidence=KeyEvidence(parsed.document, parsed.att, custody_list, custody_bundle),
+        freshness=Freshness(claims.iat, claims.exp, claims.nbf, custody.issued_at,
+                            custody.expires_at, custody.sha256, root),
     )
 
 
@@ -570,23 +662,376 @@ class SealingKeyChecker(Protocol):
 
     def check(self, envelope: bytes, *, now: int, suites: Sequence[str]) -> CheckedSealingKey: ...
 
+    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+        """Hold this checker's list history while ``decide`` makes the final
+        decision to seal with ``key``, and refuse first where what only this
+        checker knows (the newest list it accepted, the Sigstore root it
+        uses) no longer holds for ``key``. No network."""
+        ...
 
-class ProductionSealingKeyChecker:
-    """Refuse until trust transport and root refresh are available."""
 
-    MESSAGE: Final = (
-        "sealing key check 4 cannot be made (custody_list_unverifiable). This preview checks "
-        "Sigstore bundles offline with trustedrouter[sealed] but cannot fetch and refresh "
-        "custody evidence yet. Nothing was sealed. create_unsealed() makes an unsealed batch"
+# --- check 1's reading of the answer --------------------------------------------------------------
+
+# Bytes as sent, beside the decoded limit: a compressed answer that decodes to
+# little is still not read without end.
+MAX_ENVELOPE_SENT_BYTES: Final = 2 * MAX_ENVELOPE_BYTES
+
+
+def _within(body: bytearray, chunk: bytes, limit: int) -> bool:
+    """Append ``chunk`` to ``body`` when it fits in what is left of ``limit``.
+    A chunk that does not fit is not copied."""
+    if len(chunk) > limit - len(body):
+        return False
+    body += chunk
+    return True
+
+
+class EnvelopeReader:
+    """Check 1's reading of a 200 answer to ``GET /sealing-key``, a chunk at a
+    time as it arrives: decoded from its content coding (identity, gzip or
+    deflate), and refused at the first chunk that would take it past 1 MiB
+    decoded (or 2 MiB as sent), or that does not decode. A refusal names the
+    rule only, nothing of the answer."""
+
+    def __init__(self, content_encoding: str | None = None) -> None:
+        coding = (content_encoding or "identity").strip().lower()
+        self._decoder: zlib._Decompress | None = None
+        if coding in ("gzip", "x-gzip"):
+            self._decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif coding == "deflate":
+            self._decoder = zlib.decompressobj()
+        elif coding != "identity":
+            raise _refuse(1, "invalid_envelope",
+                          "the answer is in a content coding this client does not read")
+        self._body = bytearray()
+        self._sent = 0
+
+    def feed(self, raw: bytes) -> None:
+        """Take the next chunk as it was sent."""
+        self._sent += len(raw)
+        if self._sent > MAX_ENVELOPE_SENT_BYTES:
+            raise _refuse(1, "invalid_envelope", "the /sealing-key answer exceeds "
+                          f"{MAX_ENVELOPE_SENT_BYTES} bytes as sent")
+        decoder = self._decoder
+        if decoder is None:
+            self._take(raw)
+            return
+        data = raw
+        while data:
+            if decoder.eof:
+                raise _refuse(1, "invalid_envelope", "the answer does not decode")
+            try:
+                # At most one byte past what is left: enough to know it is too much.
+                out = decoder.decompress(data, MAX_ENVELOPE_BYTES - len(self._body) + 1)
+            except zlib.error:
+                raise _refuse(1, "invalid_envelope", "the answer does not decode") from None
+            self._take(out)
+            data = decoder.unconsumed_tail or decoder.unused_data
+
+    def body(self) -> bytes:
+        """The decoded answer, once every chunk was taken."""
+        if self._decoder is not None and not self._decoder.eof:
+            raise _refuse(1, "invalid_envelope", "the answer's compressed stream is cut short")
+        return bytes(self._body)
+
+    def _take(self, chunk: bytes) -> None:
+        if not _within(self._body, chunk, MAX_ENVELOPE_BYTES):
+            raise self._too_large()
+
+    @staticmethod
+    def _too_large() -> SealingKeyError:
+        return _refuse(1, "invalid_envelope",
+                       f"the /sealing-key answer exceeds {MAX_ENVELOPE_BYTES} bytes")
+
+
+# --- the trust fetches ------------------------------------------------------------------------
+
+# How often, at the least, a fetch's watchdog looks at the clock.
+_WATCH_SECONDS: Final = 0.05
+_CONNECTED: Final = ("connection.connect_tcp.complete", "connection.start_tls.complete")
+
+
+class _Unanswered(Exception):
+    """A trust fetch that gave nothing to use. It holds no detail of the
+    network or of the body, and is raised outside any handler, so that it
+    carries no other exception either."""
+
+
+# What a fetch can raise while the response is handled: a transport failure,
+# and a URL, header or body that cannot be read (httpx builds the next
+# request of a redirect even when it follows none).
+_FETCH_FAILURES: Final = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
+                          OSError)
+
+
+class _Deadline:
+    """One trust fetch's 10 seconds by ``clock``, from its start through the
+    end of the body: connection, headers, framing and body.
+
+    The request's own timeouts start at the time that remains. The fetch looks
+    at the clock once the headers are in, at each chunk and when the body is
+    complete; meanwhile a watchdog thread looks at it at least every 50 ms
+    and, once the time is up, shuts down each connection the request's trace
+    reported, so that no wait on it outlasts the deadline. A response that
+    completes after the time is up is not used."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._end = clock() + TRUST_FETCH_SECONDS
+        self._lock = threading.Lock()
+        self._sockets: list[socket.socket] = []
+        self._expired = False
+        self._done = threading.Event()
+        self._watchdog = threading.Thread(target=self._watch, name="trustedrouter-trust-fetch",
+                                          daemon=True)
+
+    def __enter__(self) -> _Deadline:
+        self._watchdog.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._done.set()
+        self._watchdog.join()
+
+    def timeout(self) -> httpx.Timeout:
+        return httpx.Timeout(max(self._end - self._clock(), 0.0))
+
+    def check(self) -> None:
+        """Give the fetch up once its time is up."""
+        if self._expired or self._clock() > self._end:
+            raise _Unanswered
+
+    def trace(self, event: str, info: Mapping[str, object]) -> None:
+        """httpcore's request trace: keep the socket of each connection made."""
+        if event not in _CONNECTED:
+            return
+        extra = getattr(info.get("return_value"), "get_extra_info", None)
+        sock = extra("socket") if callable(extra) else None
+        if not isinstance(sock, socket.socket):
+            return
+        with self._lock:
+            self._sockets.append(sock)
+            if self._expired:
+                _shut(sock)
+
+    def _watch(self) -> None:
+        while not self._done.wait(max(min(self._end - self._clock(), _WATCH_SECONDS), 0.001)):
+            if self._clock() > self._end:
+                with self._lock:
+                    self._expired = True
+                    for sock in self._sockets:
+                        _shut(sock)
+                return
+
+
+def _shut(sock: socket.socket) -> None:
+    """End every wait on ``sock`` in the thread that reads it. The base class's
+    shutdown, so that a TLS socket keeps its state for the reader to fail on."""
+    with contextlib.suppress(OSError):
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def trust_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
+    """The production checker's own client for the evidence of checks 2 and 4.
+
+    It takes nothing from the environment (``trust_env=False``: no CA bundle,
+    no proxy), follows no redirect, keeps no cookie and sends no credential
+    and none of the SDK's headers: a plain user agent, and ``identity`` as
+    the only encoding it takes, so that a size limit counts the bytes sent.
+    It keeps no connection open between fetches: each fetch makes its own,
+    which its deadline can shut down.
+    """
+    return httpx.Client(
+        transport=transport,
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(TRUST_FETCH_SECONDS),
+        limits=httpx.Limits(max_keepalive_connections=0),
+        cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
+        headers={
+            "user-agent": TRUST_USER_AGENT,
+            "accept": "application/json",
+            "accept-encoding": "identity",
+        },
     )
 
+
+def _fetch(client: httpx.Client, url: str, *, limit: int, clock: Callable[[], float]) -> bytes:
+    """``GET url``: status 200 and the body as sent, within one deadline of 10
+    seconds from the start of the fetch through the end of the body
+    (``_Deadline``). The body is read as a stream and given up at the chunk
+    that would take it past ``limit`` bytes, before that chunk is copied.
+    Whatever goes wrong is ``_Unanswered``, with nothing of the response."""
+    with _Deadline(clock) as deadline:
+        try:
+            with client.stream("GET", url, timeout=deadline.timeout(),
+                               extensions={"trace": deadline.trace}) as response:
+                deadline.check()
+                encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                if response.status_code != 200 or encoding != "identity":
+                    raise _Unanswered
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    deadline.check()
+                    if not _within(body, chunk, limit):
+                        raise _Unanswered
+                # Complete: a body that completed late is not used either.
+                deadline.check()
+                return bytes(body)
+        except _FETCH_FAILURES:
+            pass
+    raise _Unanswered
+
+
+def _key_set(client: httpx.Client, clock: Callable[[], float]) -> dict[str, object]:
+    """Check 2's key set, from Google's address for the Confidential Space signer."""
+    from trustedrouter.attestation import GCP_JWKS_URI
+
+    try:
+        raw = _fetch(client, GCP_JWKS_URI, limit=MAX_KEY_SET_BYTES, clock=clock)
+    except _Unanswered:
+        raise _refuse(2, "attestation_keys_unavailable",
+                      "the attestation key set could not be fetched") from None
+    keys = _strict_object(raw, limit=MAX_KEY_SET_BYTES, step=2,
+                          reason="attestation_keys_unavailable", what="the attestation key set")
+    if not isinstance(keys.get("keys"), list):
+        raise _refuse(2, "attestation_keys_unavailable", "the attestation key set has no keys list")
+    return keys
+
+
+class ProductionSealingKeyChecker:
+    """All six checks, on evidence this checker fetches for itself.
+
+    ``check`` reads the answer's form first (check 1), then fetches Google's
+    key set for the attestation token and the custody list and its bundle
+    from each trust host (primary, then mirror), through its own client
+    (``trust_client``), never the caller's or the SDK's API client. A host
+    whose list or bundle cannot be fetched supplies no pair, and neither host
+    can vouch for a list: each is checked against its own bundle. The
+    Sigstore root is refreshed through sigstore-python's TUF update when the
+    checker first needs it, and again once the last refresh is 12 hours old
+    by the wall clock (or the clock has gone back). A refresh that fails
+    keeps the root in use (until one succeeds, the root packaged with
+    sigstore) and is tried again at the first need 10 minutes or more after
+    it ended. ``deciding`` holds the list history for the final decision to
+    seal (``decide``). The async client runs ``check`` on a worker thread.
+    In a forked child the checker starts with new locks and a new client,
+    and keeps the list history.
+    """
+
+    def __init__(
+        self,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        refresh: Callable[[], Verifier] | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._transport = transport
+        self._refresh = refresh
+        self._clock = clock
+        self._monotonic = monotonic
+        self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
+        self._offline: OfflineVerifier | None = None
+        self._attempted_at: float | None = None
+        self._failed = False
+        self._root_lock = threading.Lock()
+        _reset_in_forked_children(self)
+
     def ready(self) -> None:
-        raise SealingKeyError(self.MESSAGE, reason="custody_list_unverifiable", step=4)
+        """Refuse (check 4, ``sigstore_missing``) where the Sigstore verifier
+        is not installed. No network."""
+        from trustedrouter._sealed_custody import require_sigstore
+
+        require_sigstore()
 
     def check(self, envelope: bytes, *, now: int, suites: Sequence[str]) -> CheckedSealingKey:
+        from trustedrouter._sealed_custody import HOSTS, fetch_pair
+
         self.ready()
-        raise AssertionError("unreachable")  # pragma: no cover
+        parse_envelope(envelope)  # check 1, before any evidence is fetched
+        client = self._trust_client()
+        jwks = _key_set(client, self._monotonic)
+        primary, mirror = [fetch_pair(client, host, self._monotonic) for host in HOSTS]
+        return self._verifier().check(envelope, jwks=jwks, now=now, suites=suites,
+                                      primary=primary, mirror=mirror)
+
+    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+        offline = self._offline
+        if offline is None:
+            raise _refuse(4, "no_evidence", "this checker has not checked a list")
+        return offline.deciding(key)
+
+    def _trust_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None:
+                self._client = trust_client(self._transport)
+            return self._client
+
+    def _verifier(self) -> OfflineVerifier:
+        from trustedrouter._sealed_custody import OfflineVerifier, refreshed
+
+        with self._root_lock:
+            root: Verifier | None = None
+            if self._refresh_due():
+                try:
+                    root = (self._refresh or refreshed)()
+                except Exception:  # noqa: BLE001 -- No network, a read-only home, a TUF error.
+                    root = None  # A failed refresh keeps the root in use.
+                # The attempt's end and outcome, before any root is loaded.
+                self._attempted_at, self._failed = self._clock(), root is None
+                if self._offline is not None:
+                    if root is None:
+                        self._offline.update_failed()
+                    else:
+                        self._offline.use(root)
+            if self._offline is None:
+                # Until a refresh succeeds, the packaged root (which may fail to load).
+                self._offline = OfflineVerifier(root, update_failed=self._failed)
+            return self._offline
+
+    def _refresh_due(self) -> bool:
+        """Never tried; the clock has gone back since the last attempt; 10
+        minutes or more after one that failed; 12 hours or more after one
+        that succeeded."""
+        if self._attempted_at is None:
+            return True
+        elapsed = self._clock() - self._attempted_at
+        if elapsed < 0:
+            return True
+        if self._failed:
+            return elapsed >= SIGSTORE_REFRESH_RETRY_SECONDS
+        return elapsed >= SIGSTORE_ROOT_MAX_AGE_SECONDS
+
+    def _reset_after_fork(self) -> None:
+        """In a forked child: new locks (another thread of the parent may have
+        held one at the fork) and no client (the parent's connections are not
+        the child's). The list history stays."""
+        self._client_lock = threading.Lock()
+        self._root_lock = threading.Lock()
+        self._client = None
+        if self._offline is not None:
+            self._offline.reset_after_fork()
+
+
+def _reset_in_forked_children(checker: ProductionSealingKeyChecker) -> None:
+    if not hasattr(os, "register_at_fork"):  # pragma: no cover - not on Windows
+        return
+    ref = weakref.ref(checker)
+
+    def reset() -> None:
+        alive = ref()
+        if alive is not None:
+            alive._reset_after_fork()
+
+    os.register_at_fork(after_in_child=reset)
+
+
+_SHARED_CHECKER = ProductionSealingKeyChecker()
 
 
 def production_checker() -> SealingKeyChecker:
-    return ProductionSealingKeyChecker()
+    """This process's one production checker, so that its list history (never
+    an older list after a newer one) holds across creates."""
+    return _SHARED_CHECKER

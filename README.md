@@ -532,22 +532,24 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 ```
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
-(`orders-2026-12.sealed.body`), before it sends anything. It holds the result
-key's private seed in the clear: whoever has the file can read the answers, and
-without it nobody can. Keep it where your secrets live; the SDK never prints the
-seed and never puts it in an error or a log line. On Linux and macOS both files
-are readable by you only (mode 0600). Windows does not keep that mode: there
-they take the access rules of their folder, so keep them in a folder only you
-can read.
+(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key
+and the evidence for it are fetched earlier). It holds the result key's private
+seed in the clear: whoever has the file can read the answers, and without it
+nobody can. Keep it where your secrets live; the SDK never prints the seed and
+never puts it in an error or a log line. On Linux and macOS both files are
+readable by you only (mode 0600). Windows does not keep that mode: there they
+take the access rules of their folder, so keep them in a folder only you can
+read.
 
 Nothing is shown before it verifies: the receipt, the signed final summary and
 every answer. A create whose outcome is not known (no answer, a `5xx`, an
 unknown key) is sent again, the same bytes, for up to `timeout` seconds; the
 SDK never seals the same requests a second time by itself. If the outcome stays
 unknown, `SealedCreateUncertainError` says that the batch may exist; run
-`create(job_file=...)` alone to send the stored body again, `refresh()` the
-job, or seal the requests again with `replaces=` naming the old job file,
-knowing that a second batch may then run and be charged beside the first.
+`create(job_file=...)` alone to send the stored body again (the bytes sealed
+before, with no new fetch or check of the sealing key), `refresh()` the job,
+or seal the requests again with `replaces=` naming the old job file, knowing
+that a second batch may then run and be charged beside the first.
 
 Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
 suite; otherwise it uses X25519, which loses the protection against a later
@@ -556,10 +558,46 @@ quantum computer for that batch, and nothing else. The optional
 Sigstore verifier. X-Wing also requires ML-KEM-768 support in the installed
 cryptographic backend.
 
-This preview checks signed custody evidence offline with the packaged
-Sigstore root. Trust host retrieval and root refresh are still pending.
-Even with the extra installed, `create` refuses to seal and sends nothing.
-Every check is required.
+A new `create` (one that seals) gets the sealing key from the API host and
+checks it before it seals anything:
+
+1. The answer of `GET /sealing-key`, read as it arrives: at most 1 MiB once
+   decoded (identity, gzip or deflate). A status other than 200 is refused
+   with its number alone.
+2. The attestation token, with Google's key set, fetched from Google.
+3. The token's binding of the key document. The token shows that an enclave
+   held the key when the token was minted.
+4. A custody list. Both trust hosts (`trust.trustedrouter.com` and its mirror
+   `trust.quill.lorehex.co`) are asked for their list and its Sigstore
+   bundle. At least one host's list must verify against that same host's
+   bundle, and the newest list that verifies is used.
+5. The list authorizes the image that the token attests.
+6. The epoch's seal window, with a minute to spare.
+
+Just before it seals, `create` decides once more, at a fresh reading of the
+clock. The token and the list must still be within their times. The list must
+still be the newest this process has accepted, and the Sigstore root that
+verified it must still be the one in use. The seal window must still have its
+minute to spare. If any of these no longer holds, the key step runs once more
+from the `GET`, and only once.
+
+The Sigstore root comes from sigstore-python's own TUF update, which has its
+own HTTP client and cache. The root is refreshed every 12 hours, and 10
+minutes after a refresh that failed. Until a refresh succeeds, the root
+packaged with sigstore is used. When a list does not verify under a root that
+may be outdated, the refusal says so.
+
+The key set, the lists and their bundles are fetched with an HTTP client of
+their own. It takes no proxy or CA bundle from the environment, follows no
+redirect, sends no credential or cookie, and keeps no connection open between
+fetches. Each fetch has 10 seconds from its start to the end of its body. The
+async client runs the check on a worker thread. In a forked process the
+checker opens its own connections and keeps the newest list it had accepted.
+
+Unless every check passes, `create` raises `SealingKeyError`, naming the
+check: it seals and writes nothing, and sends no batch. When the Sigstore
+verifier is unavailable (sigstore is not installed), it refuses before any
+fetch.
 
 ```python
 from trustedrouter.batches import SealingKeyError
@@ -572,7 +610,7 @@ try:
         job_file="preview.sealed.json",
     )
 except SealingKeyError as exc:
-    print(exc.step, exc.reason)  # 4 custody_list_unverifiable
+    print(exc.step, exc.reason)  # 4 sigstore_missing when the Sigstore verifier is unavailable
 ```
 
 Until the gateway accepts sealed creates, it answers one as an unknown field,

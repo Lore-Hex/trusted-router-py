@@ -1,6 +1,6 @@
 {
  "set": "answers",
- "about": "Each answer is one single-shot HPKE message to the result key (the suite's DeriveKeyPair of seed_hex) with the batch-answer info and empty additional data, signed by epochs.json's \"epoch\"; `hpke` gives the KEM's output and the key schedule of each. The `state` of a stored answer is a format 3 artifact in its form whose bytes are placeholders. read_response_json is a read of the finished job with the members Appendix C names (a gateway's answer may hold other members of a batch object); read_response_out_of_order_json is the same read with the members of every object in reverse order and white space, from which a client gets the same parts; of a member given twice the last counts, and reads_with_a_member_given_twice has the summary's created_at given twice, last right (accepted) and last wrong (refused by check 1). reads_as_received holds, for the cases it names, the read as a client may receive it, in body_b64: a member other than those shown (accepted), `sealed` false or missing (refused), bytes that are not UTF-8 or begin with a byte order mark, a member name in another case or with an escape, and integers of the summary or an answer in another form (3.0 and 0e0 are read as 3 and 0; a value that is not whole or is outside its range is refused). client_checks runs \"What the client checks\" with nothing but the case's header, enc, epoch, result key and signing key: `summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` lists, in the order returned, \"answer-<i>\" (answers[i].returned_json) or entries of extra_answers. An entry of extra_answers never carries the plaintext of the answer it stands in for: answer-1-moved-to-index-0 carries answer 1's at index 0, and each other carries a plaintext of its own or does not open. The variants \"valid\" and \"answers_in_another_order\" are accepted (the client checks the set of answers, not their order); each other breaks one rule and `check` is the rule's number (1 to 4). A summary's `kept` that does not fit the job (a Pool job's that leaves an index out, or one in a managed job's summary) breaks check 1. run_names: a Pool run's name, \"<generation>-<n>\", as a reader judges it wherever it stands (an answer's `run`, a kept entry's `run`, an answer's object name): digits only, no leading zeros, n at least 1, each part a decimal integer within int64's range (at most 9223372036854775807); a managed job's run is the empty text.",
+ "about": "Each answer is one single-shot HPKE message to the result key (the suite's DeriveKeyPair of seed_hex) with the batch-answer info and empty additional data, signed by epochs.json's \"epoch\"; `hpke` gives the KEM's output and the key schedule of each. The `state` of a stored answer is a format 3 artifact in its form whose bytes are placeholders. read_response_json is a read of the finished job with the members Appendix C names (a gateway's answer may hold other members of a batch object); read_response_out_of_order_json is the same read with the members of every object in reverse order and white space, from which a client gets the same parts; of a member given twice the last counts, and reads_with_a_member_given_twice has the summary's created_at given twice, last right (accepted) and last wrong (refused by check 1). reads_as_received holds, for the cases it names, the read as a client may receive it, in body_b64: a member other than those shown (accepted), `sealed` false or missing (refused), bytes that are not UTF-8 or begin with a byte order mark, a member name in another case or with an escape, and integers of the summary or an answer in another form (3.0 and 0e0 are read as 3 and 0; a value that is not whole or is outside its range is refused). client_checks runs \"What the client checks\" with nothing but the case's header, enc, epoch, result key and signing key: `summary` names \"summary\" (summary.json) or an entry of extra_summaries, and `answers` lists, in the order returned, \"answer-<i>\" (answers[i].returned_json) or entries of extra_answers. An entry of extra_answers never carries the plaintext of the answer it stands in for: answer-1-moved-to-index-0 carries answer 1's at index 0, and each other carries a plaintext of its own or does not open. The variants \"valid\" and \"answers_in_another_order\" are accepted (the client checks the set of answers, not their order); each other breaks one rule and `check` is the rule's number (1 to 4). A summary's `kept` that does not fit the job (a Pool job's that leaves an index out, or one in a managed job's summary) breaks check 1. run_names: a Pool run's name, \"<generation>-<n>\", as a reader judges it wherever it stands (an answer's `run`, a kept entry's `run`, an answer's object name): digits only, no leading zeros, n at least 1, each part a decimal integer within int64's range (at most 9223372036854775807); a managed job's run is the empty text. partial_read is the `200` answer of a read with `partial=1` (no summary, no `final`) of the first case's job as if it had been given up after two answers were stored, the second with a byte of its ciphertext changed: the client checks each answer on its own, opens the first and reports the second (`position` in `results`, `index`, the check and the reason), never dropping it in silence; one answer that verifies is evidence that the batch was accepted. A plain read of that job answers `410 sealing_key_lost` with `\"partial\":true`.",
  "cases": [
   {
    "name": "managed-x25519",
@@ -2943,5 +2943,28 @@
    },
    "case": "pool-xwing"
   }
- ]
+ ],
+ "partial_read": {
+  "case": "managed-x25519",
+  "status": 200,
+  "read_json": "{\"id\":\"batch_5751a9931cd1224a1cb7f972f8c4ea50\",\"sealed\":true,\"partial\":true,\"results\":[{\"index\":0,\"run\":\"\",\"enc\":\"WHQP1u9HEzbKFtBG6Hv0FkXop/Afqufn5LlgNythtAk=\",\"ciphertext\":\"e4Mgncpqeu3fRI9KC38fx3xcXK2MCemhThYF5xGbINCBp+0/w7qLX9kAxF7oWHGpUnCDUsd/rdS78IvrzPHuCW7XvLDNRK7mg8kD3np96UqtMh2+c0ehEkN+mL6nifpk6gJJx3wXFJYTIL2GWB+KqnyC48LFgiwntwPPBhsDySKQgLR9lshfON0fbaYon04dLOm7Oit+UJS2ivzDOBQTAzLVQuqaAVkTr+NHWfK1PS8VLMrdA95HmvV+MgYO8mNzEuX2zDAdwr1v+5QNkCJ/bGsGABcE+C2f1TqHJoGikfWxRlOuPT16UBEyXRPjZxdIl4RYpNDHm0ZR9x3MnSk/URVjNeohOkyfJy3UUa7U7SQhQNZdPsibMdUVxD5m4IwUisfM99/24wzlPBMBxqQbe8ZcSyWuwnohIHL7z7aNPbTUYwdYC3kx+izBgCq5LJ81rkMkX0zcTKltlniICF7Ybos=\",\"sig\":\"2GlMHU+G/FCB9KPjk31vBiSusN7DoiwSjVDeuKgNe/qhVs1I/+Jg4e0cFWa1YRuQ63PXC3KNpfshC+Z4FctDDA==\"},{\"index\":1,\"run\":\"\",\"enc\":\"5GRKOR3937JVfLusQ9oT/68kg0IM5JUPf8xX13B8sxE=\",\"ciphertext\":\"nOaY/7fG+cjBxXkRP2C87RIVAF7VBqQwuCynGUJNIVJM6SEhOUExBSwvXgSHrAyrXL6fbat5LodjofE5TdGkbx7Yunt5W51poBtq4xNrR4oiX6l+pgc3j6qC45jJ6NKI9ORYHNQ2zWJmdVmnF0EQ9E+anHcps6Aah5lggnqX7itGP85TN0Q39RmTh5iTv7vYr3qotTiFLLkphsM=\",\"sig\":\"j5B+CRokFfpC6gn2CDFGKmKUIR2uQLknCvTwIWJ6trHc6+QCu8aZwGfk/EJNZRGJKw8DP2jfaZmdCpr82o2xBA==\"}]}",
+  "expect": {
+   "opened": [
+    {
+     "index": 0,
+     "run": "",
+     "plaintext": "{\"custom_id\":\"request-0\",\"response\":{\"status_code\":200,\"body\":{\"id\":\"gen-vector-0\",\"object\":\"chat.completion\",\"model\":\"meta-llama/llama-3.3-70b-instruct\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello 0.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"total_tokens\":14}}},\"error\":null}"
+    }
+   ],
+   "reported": [
+    {
+     "position": 1,
+     "index": 1,
+     "check": 3,
+     "reason": "answer_signature"
+    }
+   ],
+   "evidence_of_acceptance": true
+  }
+ }
 }

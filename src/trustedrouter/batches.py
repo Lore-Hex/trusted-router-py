@@ -22,7 +22,7 @@ with a sealed one.
         result.custom_id, result.response, result.error
 
 **The job file is the job.** ``create`` writes it, and the sealed body beside
-it, before it sends anything. It holds the result key's private seed in the
+it, before it sends the batch. It holds the result key's private seed in the
 clear: whoever has the file can read the answers, and without it nobody can.
 Keep it where your secrets live; the SDK never prints the seed and never puts
 it into an error or a log line. On Linux and macOS both files are readable by
@@ -34,15 +34,20 @@ Where the installed ``cryptography`` has ML-KEM-768, the SDK seals with the
 X-Wing suite; otherwise with X25519, which loses the protection against a
 later quantum computer for that batch, and nothing else.
 
-Sealed batches are a preview: this build cannot yet check the sealing key's
-custody list (its fetch from the trust hosts and its Sigstore verification
-are not built), so ``create`` refuses to seal and says so. And until the
-gateway accepts sealed creates, it answers one as an unknown field, which
-``create`` reports plainly.
+Sealed batches are a preview. A new ``create`` gets the sealing key and
+checks it before it seals: among the checks, it asks both trust hosts for the
+custody list and its Sigstore bundle, needs one host's list to verify against
+that host's own bundle under a refreshed Sigstore root (the packaged one until
+a refresh succeeds), and needs that list to authorize the image the
+attestation token attests. Just before it seals, it decides once more at a
+fresh reading of the clock. Unless every check passes, it refuses to seal
+(``SealingKeyError``). And until the gateway accepts sealed creates, it
+answers one as an unknown field, which ``create`` reports plainly.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import time
@@ -219,6 +224,61 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
                              response.content)
 
 
+# What fetching and reading the /sealing-key answer can raise: a transport
+# failure, and a URL, header or body that cannot be read (httpx builds the
+# next request of a redirect even when it follows none).
+_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError)
+
+
+def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.NoAnswer:
+    """``GET /sealing-key``, anonymous like /attestation (no credential rides
+    it) and streamed: a status other than 200 keeps its status alone, nothing
+    of its body, and a 200's body is read as it arrives within check 1's
+    limit (``trust.EnvelopeReader``), which refuses it at the first chunk
+    past the limit and closes it."""
+    try:
+        response = _credential_free_request(client, "GET", url, stream=True)
+        try:
+            if response.status_code != 200:
+                return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
+                                         b"")
+            if response.is_stream_consumed:  # read whole already, as a mock transport's is
+                reader = trust.EnvelopeReader()
+                reader.feed(response.content)
+            else:
+                reader = trust.EnvelopeReader(response.headers.get("content-encoding"))
+                for chunk in response.iter_raw():
+                    reader.feed(chunk)
+            return engine.HttpAnswer(200, httpx.Headers(response.headers), reader.body())
+        finally:
+            response.close()
+    except _UNREAD as exc:
+        return engine.NoAnswer(type(exc).__name__)
+
+
+async def _asealing_key(client: httpx.AsyncClient, url: str
+                        ) -> engine.HttpAnswer | engine.NoAnswer:
+    """``_sealing_key`` for the async client."""
+    try:
+        response = await _acredential_free_request(client, "GET", url, stream=True)
+        try:
+            if response.status_code != 200:
+                return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
+                                         b"")
+            if response.is_stream_consumed:
+                reader = trust.EnvelopeReader()
+                reader.feed(response.content)
+            else:
+                reader = trust.EnvelopeReader(response.headers.get("content-encoding"))
+                async for chunk in response.aiter_raw():
+                    reader.feed(chunk)
+            return engine.HttpAnswer(200, httpx.Headers(response.headers), reader.body())
+        finally:
+            await response.aclose()
+    except _UNREAD as exc:
+        return engine.NoAnswer(type(exc).__name__)
+
+
 def _check_create_arguments(endpoint: str | None, model: str | None,
                             requests: Iterable[Mapping[str, Any]] | None) -> bool:
     """True for a new batch, False for sending a stored body again."""
@@ -247,11 +307,9 @@ class _SyncDriver:
 
     def send(self, step: engine.HttpRequest) -> engine.HttpAnswer | engine.NoAnswer:
         root = _host_root(self._client)
+        if step.path == trust.SEALING_KEY_PATH:
+            return _sealing_key(self._client._client, root + step.path)
         try:
-            if step.path == trust.SEALING_KEY_PATH:
-                # Anonymous, like /attestation: no credential rides this request.
-                return _answer(_credential_free_request(self._client._client, step.method,
-                                                        root + step.path))
             controller = RetryController(lambda: [root], max_retries=0, regional_failover=False)
             response = _transport.request_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
@@ -267,6 +325,8 @@ class _SyncDriver:
                 if isinstance(step, engine.Pause):
                     _transport.pause(step.seconds)
                     step = flow.send(None)
+                elif isinstance(step, engine.CheckKey):
+                    step = flow.send(step.run())
                 else:
                     step = flow.send(self.send(step))
         except StopIteration as stop:
@@ -280,10 +340,9 @@ class _AsyncDriver:
 
     async def send(self, step: engine.HttpRequest) -> engine.HttpAnswer | engine.NoAnswer:
         root = _host_root(self._client)
+        if step.path == trust.SEALING_KEY_PATH:
+            return await _asealing_key(self._client._client, root + step.path)
         try:
-            if step.path == trust.SEALING_KEY_PATH:
-                return _answer(await _acredential_free_request(self._client._client, step.method,
-                                                               root + step.path))
             controller = RetryController(lambda: [root], max_retries=0, regional_failover=False)
             response = await _transport.arequest_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
@@ -299,6 +358,10 @@ class _AsyncDriver:
                 if isinstance(step, engine.Pause):
                     await _transport.apause(step.seconds)
                     step = flow.send(None)
+                elif isinstance(step, engine.CheckKey):
+                    # The check fetches its evidence: on a worker thread, so
+                    # that the event loop goes on meanwhile.
+                    step = flow.send(await asyncio.to_thread(step.run))
                 else:
                     step = flow.send(await self.send(step))
         except StopIteration as stop:
@@ -455,7 +518,9 @@ class Batches:
     ) -> SealedBatchJob:
         """Seals ``requests`` and creates the batch.
 
-        Gets and checks the sealing key, makes the result key, seals, writes
+        Gets and checks the sealing key, and decides on it once more just
+        before it seals (if a check fails, ``SealingKeyError``, and nothing is
+        sealed, written or sent); then makes the result key, seals, writes
         the job file and the sealed body (``job_file``, and its ``.body``
         beside it), sends the create, checks the receipt, marks the job file
         accepted and removes the stored body. A create whose outcome is not
@@ -463,7 +528,8 @@ class Batches:
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 
-        ``job_file`` alone sends a stored body again: the job file of a create
+        ``job_file`` alone sends a stored body again, the bytes sealed before,
+        with no new fetch or check of the sealing key: the job file of a create
         whose outcome was not known (``pool``, ``keep_custom_ids`` and
         ``replaces`` go with a new batch only, and are refused there).
         ``replaces`` names the job file of a batch whose requests these are,
