@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import dataclasses
 import functools
 import gzip
@@ -21,9 +22,12 @@ import json
 import os
 import signal
 import socket
+import ssl
+import struct
 import threading
 import time
 import warnings
+import zlib
 from collections.abc import AsyncIterator, Callable, Iterator
 from itertools import count
 from pathlib import Path
@@ -50,18 +54,20 @@ from sealed_trust_hosts import (
     forbid_network,
     list_url,
     no_refresh,
+    trust_threads,
 )
 from test_sealed_trust import DIGEST, custody_list, envelope, jwks, rsa_key
 
 import trustedrouter.batches as batches_module
 from trustedrouter import AsyncTrustedRouter, TrustedRouter
+from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_custody as custody
 from trustedrouter import _sealed_engine as engine
 from trustedrouter import _sealed_trust as trust
 from trustedrouter._requests import _DEFAULT_USER_AGENT
 from trustedrouter._sealed_errors import SealingKeyError
 from trustedrouter._sealed_formats import SUITE_X25519
-from trustedrouter._sealed_jobfile import read_job_file
+from trustedrouter._sealed_jobfile import new_file, read_job_file
 
 if TYPE_CHECKING:
     from sigstore.verify import Verifier
@@ -423,29 +429,30 @@ def test_the_environment_gives_no_proxy_and_no_ca_bundle(
     serve_key_set(hosts)
     serve_pair(hosts, PRIMARY, packaged, OLDER)
     serve_pair(hosts, MIRROR, packaged, OLDER)
-    built: list[dict[str, Any]] = []
-    handled: list[httpx.HTTPTransport] = []
-    original_init = httpx.HTTPTransport.__init__
+    built: list[trust._TrustTransport] = []
+    handled: list[trust._TrustTransport] = []
+    original_init = trust._TrustTransport.__init__
 
-    # Every thread is counted: no test leaves an httpx transport of its own
-    # running (telemetry stays in process, tests/conftest.py).
-    def build(self: httpx.HTTPTransport, *args: Any, **kwargs: Any) -> None:
-        built.append(kwargs)
+    def build(self: trust._TrustTransport, *args: Any, **kwargs: Any) -> None:
         original_init(self, *args, **kwargs)
+        built.append(self)
 
-    def handle(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+    def handle(self: trust._TrustTransport, request: httpx.Request) -> httpx.Response:
         handled.append(self)
         return hosts.handler(request)
 
-    monkeypatch.setattr(httpx.HTTPTransport, "__init__", build)
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
-    # No transport given: the checker builds its production client, once.
+    monkeypatch.setattr(trust._TrustTransport, "__init__", build)
+    monkeypatch.setattr(trust._TrustTransport, "handle_request", handle)
+    # No transport given: the checker builds its production client, once, on
+    # its own transport, with httpx's CA bundle (the context above would not
+    # even be built with the one the environment names) and no proxy.
     checker = trust.ProductionSealingKeyChecker(refresh=no_refresh)
     assert listed(checker) == OLDER and listed(checker) == OLDER
-    assert len(built) == 1 and built[0]["trust_env"] is False and built[0].get("proxy") is None
-    # No connection is kept between fetches: each fetch's deadline can shut its own.
-    assert built[0]["limits"].max_keepalive_connections == 0
-    assert len(handled) == 10 and len(set(map(id, handled))) == 1
+    assert len(built) == 1 and len(handled) == 10 and set(map(id, handled)) == {id(built[0])}
+    context = built[0]._ssl_context
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    client = checker._client
+    assert client is not None and client.trust_env is False and client._mounts == {}
 
 
 # --- the Sigstore root --------------------------------------------------------------------------
@@ -714,14 +721,16 @@ def engine_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
 
 
 def counted_seals(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """One entry for each body sealed (``engine._seal_body``, which seals the
+    requests once the final decision has passed)."""
     sealed: list[int] = []
-    seal = engine._seal_create_with
+    seal = engine._seal_body
 
     def counted(*args: Any, **kwargs: Any) -> Any:
         sealed.append(1)
         return seal(*args, **kwargs)
 
-    monkeypatch.setattr(engine, "_seal_create_with", counted)
+    monkeypatch.setattr(engine, "_seal_body", counted)
     return sealed
 
 
@@ -967,6 +976,250 @@ def test_the_decision_applies_its_rules_at_a_fresh_reading_under_the_history_loc
         assert decided(changed, holds_at).at == holds_at
 
 
+# --- what can wait comes before the final decision ----------------------------------------------
+
+
+class KeptElsewhere:
+    """A result key kept elsewhere, whose public key runs ``on_read`` as it is read."""
+
+    def __init__(self, on_read: Callable[[], None]) -> None:
+        self.suite = SUITE_X25519
+        self._private, self._public = crypto.derive_key_pair(self.suite, os.urandom(32))
+        self.name = "key-store/result-key"
+        self.on_read = on_read
+        self.reads = 0
+
+    @property
+    def public_key(self) -> bytes:
+        self.reads += 1
+        self.on_read()
+        return self._public
+
+    def decapsulate(self, enc: bytes) -> bytes:
+        return crypto.decapsulate(self.suite, self._private, enc)
+
+
+# Where a change is made: in each step a create prepares before its GET (the
+# body's file, the randomness, the result key a caller passes in), in the
+# header made for the checked key, and at the latest point before the history
+# lock is taken for the final decision.
+BEFORE_THE_GET = ("body-file", "randomness", "result-key")
+AFTER_THE_CHECK = ("header", "before-the-lock")
+# What a check refuses each change with.
+CHANGES = {
+    "token-expires": (2, "token_expired"),
+    "list-expires": (4, "custody_list_expired"),
+    "newer-list-without-the-image": (5, "image_digest_not_in_custody_list"),
+    "root-replaced": (4, "custody_signature_invalid"),
+}
+
+
+@pytest.mark.parametrize("point", BEFORE_THE_GET + AFTER_THE_CHECK)
+@pytest.mark.parametrize("change", ["none", *CHANGES])
+def test_evidence_that_changes_while_a_create_prepares_is_not_sealed_to(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, jobs: Path,
+    change: str, point: str,
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    # The token, or the list, expires a second after NOW.
+    serve_pair(hosts, PRIMARY, packaged,
+               custody_list(issued_at=NOW - 60, expires_at=NOW + 1)
+               if change == "list-expires" else OLDER)
+    api = api_standin(monkeypatch, hosts)
+    if change == "token-expires":
+        api.envelope = envelope(claim_changes=lambda c: c.update(exp=NOW + 1))
+    clock = engine_clock(monkeypatch)
+    checker = trust.production_checker()
+    assert isinstance(checker, trust.ProductionSealingKeyChecker)
+    check(checker)  # the root in use, and the list in the history
+    offline = checker._offline
+    assert offline is not None
+    made: list[str] = []
+
+    def make_the_change() -> None:
+        if made:
+            return
+        made.append(change)
+        if change in ("token-expires", "list-expires"):
+            clock["now"] += 1
+        elif change == "newer-list-without-the-image":
+            # Another check accepts a newer list, which no longer names the image.
+            serve_pair(hosts, PRIMARY, packaged,
+                       custody_list(issued_at=NOW, image_digests=[ELSEWHERE_DIGEST]))
+            refused(lambda: check(checker), 5, "image_digest_not_in_custody_list")
+        elif change == "root-replaced":
+            offline.use(root_of(Authority(), tmp_path))
+
+    result_key: KeptElsewhere | None = None
+    if point == "body-file":
+        open_file = new_file
+
+        @contextlib.contextmanager
+        def changed_file(path: Path) -> Iterator[Any]:
+            make_the_change()
+            with open_file(path) as handle:
+                yield handle
+
+        monkeypatch.setattr(engine, "new_file", changed_file)
+    elif point == "randomness":
+        draw = engine._fresh_randomness
+
+        def changed_randomness() -> Any:
+            make_the_change()
+            return draw()
+
+        monkeypatch.setattr(engine, "_fresh_randomness", changed_randomness)
+    elif point == "result-key":
+        result_key = KeptElsewhere(make_the_change)
+    elif point == "header":
+        make_header = engine._header
+
+        def changed_header(*args: Any, **kwargs: Any) -> bytes:
+            make_the_change()
+            return make_header(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "_header", changed_header)
+    else:
+        deciding = checker.deciding
+
+        def changed_deciding(key: trust.CheckedSealingKey) -> Any:
+            make_the_change()
+            return deciding(key)
+
+        monkeypatch.setattr(checker, "deciding", changed_deciding)
+    sealed = counted_seals(monkeypatch)
+    path = jobs / "a.sealed.json"
+
+    def created() -> Any:
+        return sync_client(api).batches.create(endpoint=ENDPOINT, model=MODEL, requests=REQUESTS,
+                                               job_file=path, result_key=result_key)
+
+    if change == "none":
+        assert created().state == "accepted" and made == ["none"]
+        assert sealed == [1] and sent(api) == [GET_KEY, POST]
+        return
+    step, reason = CHANGES[change]
+    refused(created, step, reason)
+    assert made == [change] and sealed == [] and list(jobs.iterdir()) == []
+    # Before the GET the check meets the change. After the check the final
+    # decision does, and the key step runs once more from the GET, whose
+    # check meets it too.
+    assert sent(api) == ([GET_KEY] if point in BEFORE_THE_GET else [GET_KEY, GET_KEY])
+
+
+def test_a_result_key_kept_elsewhere_is_read_once_before_the_get(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    api = api_standin(monkeypatch, hosts)
+    gets_before: list[int] = []
+    held = KeptElsewhere(lambda: gets_before.append(len(api.seen)))
+    job = sync_client(api).batches.create(endpoint=ENDPOINT, model=MODEL, requests=REQUESTS,
+                                          job_file=jobs / "a.sealed.json", result_key=held)
+    assert job.state == "accepted" and held.reads == 1 and gets_before == [0]
+    assert read_job_file(jobs / "a.sealed.json").result_key.public_key == held._public
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_the_decision_and_the_start_of_the_seal_share_one_hold_of_the_lock(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, driver: str
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    api = api_standin(monkeypatch, hosts)
+    checker = trust.production_checker()
+    assert isinstance(checker, trust.ProductionSealingKeyChecker)
+    # Each step as it happens: whether the history lock is held, and whether
+    # it runs on the thread of the test (the event loop's, for the async client).
+    events: list[tuple[str, bool, bool]] = []
+
+    def noted(event: str) -> None:
+        offline = checker._offline
+        events.append((event, offline is not None and offline._lock.locked(),
+                       threading.current_thread() is threading.main_thread()))
+
+    ready, check_first, deciding = checker.ready, checker.check, checker.deciding
+
+    def noted_ready() -> None:
+        noted("ready")
+        ready()
+
+    def noted_check(answer: bytes, *, now: int, suites: Any) -> trust.CheckedSealingKey:
+        checked = check_first(answer, now=now, suites=suites)
+        noted("checked")
+        return checked
+
+    @contextlib.contextmanager
+    def noted_deciding(key: trust.CheckedSealingKey) -> Iterator[None]:
+        with deciding(key):
+            noted("decision")
+            yield
+        noted("released")
+
+    monkeypatch.setattr(checker, "ready", noted_ready)
+    monkeypatch.setattr(checker, "check", noted_check)
+    monkeypatch.setattr(checker, "deciding", noted_deciding)
+    draw, open_file, seal = engine._fresh_randomness, new_file, engine._seal_body
+
+    def noted_randomness() -> Any:
+        noted("randomness")
+        drawn = draw()
+
+        def encapsulate(suite: str, public: bytes) -> Any:
+            noted("encapsulation")
+            return drawn.encapsulate(suite, public)
+
+        return dataclasses.replace(drawn, encapsulate=encapsulate)
+
+    @contextlib.contextmanager
+    def noted_file(path: Path) -> Iterator[Any]:
+        noted("body file")
+        with open_file(path) as handle:
+            yield handle
+
+    def noted_seal(*args: Any, **kwargs: Any) -> Any:
+        noted("seal")
+        return seal(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_fresh_randomness", noted_randomness)
+    monkeypatch.setattr(engine, "new_file", noted_file)
+    monkeypatch.setattr(engine, "_seal_body", noted_seal)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        noted(request.method)
+        return api.handler(request)
+
+    path = jobs / "a.sealed.json"
+    if driver == "sync":
+        client = TrustedRouter(api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False,
+                               client=httpx.Client(transport=httpx.MockTransport(handler)))
+        assert create(client, path).state == "accepted"
+    else:
+        aclient = AsyncTrustedRouter(api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False,
+                                     client=httpx.AsyncClient(
+                                         transport=httpx.MockTransport(handler)))
+        job = await aclient.batches.create(endpoint=ENDPOINT, model=MODEL, requests=REQUESTS,
+                                           job_file=path)
+        assert job.state == "accepted"
+    # What can wait before the GET; the decision and the encapsulation under
+    # one hold of the lock; the requests sealed once it is released. (The
+    # check makes sure of its readiness too.)
+    assert [(event, locked) for event, locked, _ in events] == [
+        ("ready", False), ("randomness", False), ("body file", False), ("GET", False),
+        ("ready", False), ("checked", False), ("decision", True), ("encapsulation", True),
+        ("released", False), ("seal", False), ("POST", False),
+    ]
+    # The async client runs what can wait on the lock, the network or an
+    # import off its event loop.
+    off_the_loop = {"ready", "checked", "decision", "encapsulation", "released"}
+    assert {event for event, _, on_loop in events if not on_loop} == (
+        off_the_loop if driver == "async" else set())
+
+
 async def test_an_async_check_runs_off_the_event_loop_and_a_cancelled_create_leaves_nothing(
     packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path
 ) -> None:
@@ -1019,6 +1272,143 @@ async def test_an_async_check_runs_off_the_event_loop_and_a_cancelled_create_lea
     release.set()
     assert await asyncio.to_thread(checked.wait, 10)
     assert sealed == [] and list(jobs.iterdir()) == [] and sent(api) == [GET_KEY]
+
+
+async def test_an_async_readiness_check_runs_off_the_event_loop_before_the_get(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    api = api_standin(monkeypatch, hosts)
+    checker = trust.production_checker()
+    held, release = threading.Event(), threading.Event()
+    threads: list[threading.Thread] = []
+    ready = checker.ready
+
+    def held_ready() -> None:
+        threads.append(threading.current_thread())
+        held.set()
+        release.wait(2)
+        ready()
+
+    monkeypatch.setattr(checker, "ready", held_ready)
+    client = AsyncTrustedRouter(
+        api_key=API_KEY,
+        base_url=f"{ROOT}/v1",
+        telemetry=False,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(api.handler)),
+    )
+    task = asyncio.create_task(client.batches.create(
+        endpoint=ENDPOINT, model=MODEL, requests=REQUESTS, job_file=jobs / "a.sealed.json"))
+    for _ in range(500):
+        if held.is_set():
+            break
+        await asyncio.sleep(0.01)
+    ticks = 0
+    for _ in range(20):
+        await asyncio.sleep(0.001)
+        ticks += 1
+    # While the readiness check is held, the event loop goes on and nothing is sent.
+    assert held.is_set() and ticks == 20 and not task.done() and sent(api) == []
+    assert threads[0] is not threading.main_thread()
+    release.set()
+    assert (await task).state == "accepted" and sent(api) == [GET_KEY, POST]
+
+
+# Where the check is held when its call is cancelled: the first fetch, a
+# fetch with others after it, and the last fetch before the root's refresh.
+HELD_AT = {
+    "key-set": KEY_SET,
+    "primary-list": list_url(PRIMARY),
+    "last-bundle": bundle_url(MIRROR),
+}
+
+
+@pytest.mark.parametrize("held", list(HELD_AT))
+async def test_a_cancelled_async_create_stops_its_check_and_waits_for_it(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, held: str
+) -> None:
+    # The held host never answers, and nothing releases it: the cancellation
+    # itself ends the fetch.
+    clock = SkippingClock()
+    network = ScriptedNetwork(clock)
+    network.serve(KEY_SET, GOOD_KEYS)
+    for host in (PRIMARY, MIRROR):
+        pair = custody.Pair(NEWER, wire(packaged.bundle(NEWER)))
+        network.serve(list_url(host), pair.raw)
+        network.serve(bundle_url(host), pair.bundle)
+    network.scripts[HELD_AT[held]] = [STALL]
+    fetched = [KEY_SET, list_url(PRIMARY), bundle_url(PRIMARY), list_url(MIRROR),
+               bundle_url(MIRROR)]
+    refreshes: list[int] = []
+
+    def refresh() -> Verifier:
+        refreshes.append(1)
+        raise OSError("no network in these tests")
+
+    checker = trust.ProductionSealingKeyChecker(transport=network.transport(), refresh=refresh,
+                                                monotonic=clock)
+    monkeypatch.setattr(trust, "_SHARED_CHECKER", checker)
+    monkeypatch.setattr(batches_module, "_clock", lambda: float(NOW))
+    api = StandIn()
+    api.envelope = envelope()
+    ended = threading.Event()
+    check_first = checker.check
+
+    def check_and_say_so(answer: bytes, *, now: int, suites: Any) -> trust.CheckedSealingKey:
+        try:
+            return check_first(answer, now=now, suites=suites)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(checker, "check", check_and_say_so)
+    sealed = counted_seals(monkeypatch)
+    client = AsyncTrustedRouter(
+        api_key=API_KEY,
+        base_url=f"{ROOT}/v1",
+        telemetry=False,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(api.handler)),
+    )
+    task = asyncio.create_task(client.batches.create(
+        endpoint=ENDPOINT, model=MODEL, requests=REQUESTS, job_file=jobs / "a.sealed.json"))
+    for _ in range(500):
+        if network.stalling.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert network.stalling.is_set() and not task.done()
+    started = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The check ended before the cancellation went on, within a wait or two
+    # of it, and no helper of it is left.
+    assert ended.is_set() and time.monotonic() - started < 2.0
+    assert trust_threads() == []
+    network.join()
+    # The client ended the stalled connection, and no later fetch or refresh began.
+    assert network.stalls == ["shutdown"] and refreshes == []
+    assert network.urls == fetched[:fetched.index(HELD_AT[held]) + 1]
+    assert sealed == [] and list(jobs.iterdir()) == [] and sent(api) == [GET_KEY]
+
+
+class Interrupt(BaseException):
+    """What an interrupt raises in the middle of a call (as KeyboardInterrupt does)."""
+
+
+def test_an_interrupt_at_the_get_leaves_no_file_behind(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path
+) -> None:
+    def interrupted(request: httpx.Request) -> httpx.Response:
+        raise Interrupt
+
+    key = KeyAnswer(packaged, monkeypatch, interrupted)
+    with pytest.raises(Interrupt) as caught:
+        create(key.client(), jobs / "a.sealed.json")
+    # The body's file is opened before the GET: the call ends the create's
+    # flow, and with it the file, even while the interrupt is still held.
+    assert caught.value is not None and list(jobs.iterdir()) == []
+    assert key.sealed == [] and sent(key.api) == [GET_KEY]
 
 
 # --- the /sealing-key answer --------------------------------------------------------------------
@@ -1083,6 +1473,7 @@ class KeyAnswer:
         monkeypatch.setattr(trust, "_SHARED_CHECKER", self.hosts.checker(refresh=refresh))
         self.sealed = counted_seals(monkeypatch)
         self.route = route
+        self.client_headers: dict[str, str] = {}  # the clients' own default headers
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/sealing-key":
@@ -1092,7 +1483,14 @@ class KeyAnswer:
 
     def client(self) -> TrustedRouter:
         return TrustedRouter(api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False,
-                             client=httpx.Client(transport=httpx.MockTransport(self.handler)))
+                             client=httpx.Client(transport=httpx.MockTransport(self.handler),
+                                                 headers=self.client_headers))
+
+    def async_client(self) -> AsyncTrustedRouter:
+        return AsyncTrustedRouter(api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False,
+                                  client=httpx.AsyncClient(
+                                      transport=httpx.MockTransport(self.handler),
+                                      headers=self.client_headers))
 
     def nothing_after(self, jobs: Path) -> None:
         """No trust request, refresh, sealing, file or POST after the answer."""
@@ -1232,6 +1630,190 @@ def chain(error: BaseException) -> list[BaseException]:
     return seen
 
 
+def carried(error: BaseException) -> str:
+    """What ``error``, and each exception it carries, hold, as text."""
+    return "".join(repr(e) + repr(e.args) + repr(getattr(e, "__dict__", {}))
+                   for e in chain(error))
+
+
+REPLIES = {
+    "duplicate-member": f'{{"document":"{MARKER}","document":"{MARKER}"}}'.encode(),
+    "incomplete": f'{{"document":"{MARKER}'.encode(),
+}
+
+
+@pytest.mark.parametrize("reply", list(REPLIES))
+def test_a_reply_that_does_not_parse_carries_nothing_of_itself(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, reply: str
+) -> None:
+    raw = REPLIES[reply]
+    key = KeyAnswer(packaged, monkeypatch, lambda request: httpx.Response(
+        200, stream=Chunks([raw])))
+    error = refused(lambda: create(key.client(), jobs / "a.sealed.json"), 1, "invalid_envelope")
+    assert chain(error) == [error] and MARKER not in carried(error)
+    key.nothing_after(jobs)
+    # The key set of check 2, likewise.
+    hosts = TrustHosts()
+    hosts.serve(KEY_SET, raw)
+    error = refused(lambda: check(hosts.checker()), 2, "attestation_keys_unavailable")
+    assert chain(error) == [error] and MARKER not in carried(error)
+
+
+class Failing(httpx.SyncByteStream):
+    """A body whose reading fails after its first chunk."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield b'{"docu'
+        raise self.error
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class AsyncFailing(httpx.AsyncByteStream):
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"docu'
+        raise self.error
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+FAILURES: dict[str, Callable[[], Exception]] = {
+    "os-error": lambda: OSError(MARKER),
+    "read-error": lambda: httpx.ReadError(MARKER),
+}
+
+
+async def created_by(driver: str, key: KeyAnswer, path: Path) -> Any:
+    """``create`` through the sync or the async client."""
+    if driver == "sync":
+        return create(key.client(), path)
+    return await key.async_client().batches.create(endpoint=ENDPOINT, model=MODEL,
+                                                   requests=REQUESTS, job_file=path)
+
+
+async def refused_by(driver: str, key: KeyAnswer, path: Path, step: int, reason: str
+                     ) -> SealingKeyError:
+    with pytest.raises(SealingKeyError) as caught:
+        await created_by(driver, key, path)
+    assert (caught.value.step, caught.value.reason) == (step, reason), str(caught.value)
+    return caught.value
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+@pytest.mark.parametrize("where", ["transport", "stream"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_get_that_fails_on_its_way_is_refused_at_check_1_with_nothing_of_it(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, driver: str, where: str,
+    failure: str,
+) -> None:
+    streams: list[Failing | AsyncFailing] = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if where == "transport":
+            raise FAILURES[failure]()
+        stream = (Failing if driver == "sync" else AsyncFailing)(FAILURES[failure]())
+        streams.append(stream)
+        return httpx.Response(200, stream=stream)
+
+    key = KeyAnswer(packaged, monkeypatch, route)
+    error = await refused_by(driver, key, jobs / "a.sealed.json", 1, "sealing_key_unavailable")
+    assert "no answer" in str(error) and MARKER not in carried(error)
+    assert all(stream.closed for stream in streams) and len(streams) == (where == "stream")
+    key.nothing_after(jobs)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_the_key_get_asks_only_for_the_codings_check_1_reads(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, driver: str
+) -> None:
+    key = KeyAnswer(packaged, monkeypatch, lambda request: httpx.Response(
+        200, content=envelope()))
+    # A client whose own default asks for brotli and zstd too, as httpx's
+    # does where their decoders are installed.
+    key.client_headers = {"accept-encoding": "br, zstd, gzip, deflate"}
+    assert (await created_by(driver, key, jobs / "a.sealed.json")).state == "accepted"
+    gets = [request for request in key.api.seen if request.url.path == "/sealing-key"]
+    assert [request.headers["accept-encoding"] for request in gets] == [
+        "identity, gzip, deflate"]
+
+
+def gzip_of_size(data: bytes, size: int) -> bytes:
+    """``data`` in gzip, exactly ``size`` bytes as sent: in stored blocks,
+    then empty ones, and a name in the gzip header of the length that makes
+    up the rest."""
+
+    def stored(chunk: bytes, final: int) -> bytes:
+        return bytes([final]) + struct.pack("<HH", len(chunk), len(chunk) ^ 0xFFFF) + chunk
+
+    blocks = b"".join(stored(data[i:i + 0xFFFF], 0) for i in range(0, len(data), 0xFFFF))
+    trailer = struct.pack("<II", zlib.crc32(data), len(data) & 0xFFFFFFFF)
+    spare = size - (10 + len(blocks) + 5 + 8)
+    name = (spare - 1) % 5 + 1  # with its closing zero byte
+    header = b"\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff" + b"n" * (name - 1) + b"\x00"
+    out = header + blocks + stored(b"", 0) * ((spare - name) // 5) + stored(b"", 1) + trailer
+    assert len(out) == size and gzip.decompress(out) == data
+    return out
+
+
+def padded(size: int) -> bytes:
+    """The stand-in's answer, with spaces after it to ``size`` bytes."""
+    raw = envelope()
+    return raw + b" " * (size - len(raw))
+
+
+SENT_LIMIT = 2 * ENVELOPE_LIMIT
+
+
+@pytest.mark.parametrize("coding", ["identity", "gzip"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_an_answer_at_exactly_its_limits_is_taken(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, driver: str, coding: str
+) -> None:
+    # 1 MiB decoded; and in gzip, 2 MiB as sent as well.
+    whole = padded(ENVELOPE_LIMIT)
+    sent_bytes = whole if coding == "identity" else gzip_of_size(whole, SENT_LIMIT)
+    headers = {} if coding == "identity" else {"content-encoding": "gzip"}
+    chunks = pieces(sent_bytes, 64 * 1024)
+    body: Chunks | AsyncChunks = Chunks(chunks) if driver == "sync" else AsyncChunks(chunks)
+    key = KeyAnswer(packaged, monkeypatch, lambda request: httpx.Response(
+        200, headers=headers, stream=body))
+    assert (await created_by(driver, key, jobs / "a.sealed.json")).state == "accepted"
+    assert key.sealed == [1] and body.read == len(sent_bytes) and body.closed
+
+
+ENDINGS = {
+    "cut-short": (200, lambda c: [c[: len(c) // 2]], "invalid_envelope", "cut short"),
+    "trailing-data": (200, lambda c: [c, b"more"], "invalid_envelope", "does not decode"),
+    "not-200": (503, lambda c: [c], "sealing_key_unavailable", "status 503"),
+}
+
+
+@pytest.mark.parametrize("ending", list(ENDINGS))
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_both_clients_refuse_an_answer_cut_short_followed_by_more_or_not_200(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, driver: str, ending: str
+) -> None:
+    status, chunks_of, reason, said = ENDINGS[ending]
+    chunks = chunks_of(gzip.compress(envelope()))
+    body: Chunks | AsyncChunks = Chunks(chunks) if driver == "sync" else AsyncChunks(chunks)
+    key = KeyAnswer(packaged, monkeypatch, lambda request: httpx.Response(
+        status, headers={"content-encoding": "gzip"}, stream=body))
+    error = await refused_by(driver, key, jobs / "a.sealed.json", 1, reason)
+    assert said in str(error) and body.closed
+    assert body.read == (0 if status != 200 else sum(map(len, chunks)))
+    key.nothing_after(jobs)
+
+
 # --- each trust fetch's deadline ----------------------------------------------------------------
 
 
@@ -1277,7 +1859,7 @@ def scripted_checker(network: ScriptedNetwork, clock: SkippingClock
 
 def test_headers_that_are_slow_to_come_are_given_up_at_the_deadline() -> None:
     # Three header reads of 9 seconds each: the second is still waiting when
-    # the 10 seconds are up, and the watchdog ends it there.
+    # the 10 seconds are up, and the fetch gives it up there, at its next wait.
     clock = SkippingClock()
     network = ScriptedNetwork(clock)
     network.scripts[KEY_SET] = [9, b"HTTP/1.1 200 OK\r\n", 9, STALL,
@@ -1326,6 +1908,173 @@ def test_a_fetch_starts_its_timeouts_at_the_time_that_remains() -> None:
     readings = iter([100.0, 103.0])
     deadline = trust._Deadline(lambda: next(readings))
     assert deadline.timeout() == httpx.Timeout(7.0)
+
+
+def serve_scripted(network: ScriptedNetwork, packaged: Authority) -> None:
+    """The key set, the newer list from the primary and the older from the mirror."""
+    network.serve(KEY_SET, GOOD_KEYS)
+    for host, raw in ((PRIMARY, NEWER), (MIRROR, OLDER)):
+        network.serve(list_url(host), raw)
+        network.serve(bundle_url(host), wire(packaged.bundle(raw)))
+
+
+PRIMARY_HOST, MIRROR_HOST, KEY_SET_HOST = (
+    httpx.URL(url).host for url in (PRIMARY, MIRROR, KEY_SET))
+
+
+def lookups_all_free() -> bool:
+    """Whether every name lookup the fetches may run at once is free again."""
+    taken = [trust._lookups.acquire(blocking=False) for _ in range(trust._MAX_LOOKUPS + 1)]
+    for got in taken:
+        if got:
+            trust._lookups.release()
+    return taken == [True] * trust._MAX_LOOKUPS + [False]
+
+
+def test_a_name_lookup_that_does_not_return_is_given_up_and_the_mirror_used(
+    packaged: Authority,
+) -> None:
+    clock = SkippingClock()
+    network = ScriptedNetwork(clock)
+    serve_scripted(network, packaged)
+    # The primary's lookup lets the fetch's 10 seconds pass, and does not return.
+    network.lookups[PRIMARY_HOST] = [FETCH_SECONDS + 1, STALL]
+    started = time.monotonic()
+    try:
+        assert listed(scripted_checker(network, clock)) == OLDER
+        elapsed = time.monotonic() - started
+        # The one helper left is the lookup, which cannot be interrupted.
+        assert trust_threads() == ["trustedrouter-trust-lookup"]
+    finally:
+        network.release()
+    for _ in range(500):
+        if not trust_threads():
+            break
+        time.sleep(0.01)
+    assert trust_threads() == [] and elapsed < network.stall_seconds
+    network.join()
+    # Its late answer was dropped: nothing connected to the primary.
+    assert network.looked_up == [KEY_SET_HOST, PRIMARY_HOST, MIRROR_HOST, MIRROR_HOST]
+    assert network.connected == [KEY_SET_HOST, MIRROR_HOST, MIRROR_HOST]
+    assert network.urls == [KEY_SET, list_url(MIRROR), bundle_url(MIRROR)]
+    assert lookups_all_free()
+
+
+def test_a_handshake_that_stalls_is_given_up_at_the_deadline_and_the_mirror_used(
+    packaged: Authority,
+) -> None:
+    clock = SkippingClock()
+    network = ScriptedNetwork(clock)
+    serve_scripted(network, packaged)
+    # The primary takes the client's hello, lets 11 seconds pass, and answers nothing.
+    network.stalled_handshakes[PRIMARY_HOST] = FETCH_SECONDS + 1
+    started = time.monotonic()
+    assert listed(scripted_checker(network, clock)) == OLDER
+    elapsed = time.monotonic() - started
+    network.join()
+    assert network.stalls == ["shutdown"] and elapsed < network.stall_seconds
+    assert trust_threads() == [] and lookups_all_free()
+    assert network.urls == [KEY_SET, list_url(MIRROR), bundle_url(MIRROR)]
+
+
+def test_each_address_is_tried_with_the_time_that_remains() -> None:
+    clock = {"now": 100.0}
+    tried: list[float | None] = []
+
+    class ThreeAddresses(trust._TrustTransport):
+        def _lookup(self, host: str, port: int) -> list[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (f"192.0.2.{n}", port))
+                    for n in (1, 2, 3)]
+
+        def _connect(self, sock: socket.socket, address: Any) -> None:
+            tried.append(sock.gettimeout())
+            clock["now"] += 6  # each attempt takes 6 seconds, then fails
+            raise TimeoutError
+
+    with trust._Deadline(lambda: clock["now"]) as deadline, pytest.raises(trust._Unanswered):
+        ThreeAddresses()._connected("trust.test", 443, deadline)
+    # The third address would start after the 10 seconds: it is not tried.
+    assert tried == [10.0, 4.0] and trust_threads() == []
+
+
+def test_past_the_lookups_that_may_run_at_once_a_fetch_gets_no_answer() -> None:
+    taken = [trust._lookups.acquire(blocking=False) for _ in range(trust._MAX_LOOKUPS)]
+    try:
+        assert all(taken)
+        started: list[int] = []
+
+        def lookup() -> list[Any]:
+            started.append(1)
+            return []
+
+        with trust._Deadline(time.monotonic) as deadline, pytest.raises(trust._Unanswered):
+            trust._looked_up(lookup, deadline)
+        assert started == [] and trust_threads() == []
+    finally:
+        for _ in taken:
+            trust._lookups.release()
+
+
+def test_each_fetch_closes_its_connection_with_its_response(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = SkippingClock()
+    network = ScriptedNetwork(clock)
+    serve_scripted(network, packaged)
+    opened: list[trust._Connection] = []
+    closed: list[trust._Connection] = []
+    open_first, close_first = trust._Connection.__init__, trust._Connection.close
+
+    def opening(self: trust._Connection, sock: socket.socket, deadline: Any) -> None:
+        opened.append(self)
+        open_first(self, sock, deadline)
+
+    def closing(self: trust._Connection) -> None:
+        closed.append(self)
+        close_first(self)
+
+    monkeypatch.setattr(trust._Connection, "__init__", opening)
+    monkeypatch.setattr(trust._Connection, "close", closing)
+    assert listed(scripted_checker(network, clock)) == NEWER
+    network.join()
+    # One connection for each of the five fetches, each closed by the client
+    # once its response was read: none is kept for the next fetch.
+    assert len(opened) == len(network.urls) == 5
+    assert all(connection in closed for connection in opened)
+    assert all(connection._sock.fileno() == -1 for connection in opened)
+
+
+# What a host that is not an HTTP server sends: a reply in no form HTTP has,
+# or nothing at all before it ends the connection.
+NOT_HTTP: dict[str, list[object]] = {"garbled": [b"not an answer\r\n\r\n"], "nothing": []}
+
+
+@pytest.mark.parametrize("reply", list(NOT_HTTP))
+def test_a_host_that_does_not_answer_in_http_gives_no_answer_and_the_mirror_is_used(
+    packaged: Authority, reply: str
+) -> None:
+    clock = SkippingClock()
+    network = ScriptedNetwork(clock)
+    serve_scripted(network, packaged)
+    network.scripts[list_url(PRIMARY)] = NOT_HTTP[reply]
+    assert listed(scripted_checker(network, clock)) == OLDER
+    network.join()
+    assert trust_threads() == [] and lookups_all_free()
+    assert network.urls == [KEY_SET, list_url(PRIMARY), list_url(MIRROR), bundle_url(MIRROR)]
+
+
+def test_a_fetch_whose_call_was_stopped_sends_nothing() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"{}")
+
+    stop = threading.Event()
+    stop.set()
+    with trust.trust_client(httpx.MockTransport(handler)) as client, trust.stopping_on(stop):
+        assert trust._fetched(client, KEY_SET, limit=KEY_SET_LIMIT, clock=time.time) is None
+    assert seen == []
 
 
 # --- what a fetch can raise ---------------------------------------------------------------------
@@ -1501,6 +2250,43 @@ def test_a_failure_that_is_not_a_signature_says_nothing_of_the_root(packaged: Au
     assert "Sigstore root" not in str(error)
 
 
+@pytest.mark.parametrize("meanwhile", ["update-fails", "root-replaced"])
+def test_the_note_on_the_root_is_read_as_the_refusal_is_made(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, meanwhile: str
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, Authority(), NEWER)  # signed under a root no checker here holds
+    refreshed = Authority()
+    if meanwhile == "update-fails":
+        # The refresh succeeded: the root in use is up to date as the check begins.
+        checker = hosts.checker(refresh=lambda: root_of(refreshed, tmp_path))
+    else:
+        # The refresh failed: the packaged root is in use, as possibly outdated.
+        checker = hosts.checker()
+    verify = custody._verify
+
+    def meanwhile_verified(root: Any, pair: custody.Pair) -> int:
+        offline = checker._offline
+        assert offline is not None
+        if meanwhile == "update-fails":
+            offline.update_failed()  # another check's update of this root fails
+        else:
+            offline.use(root_of(refreshed, tmp_path))  # another check puts a new root in use
+        return verify(root, pair)
+
+    monkeypatch.setattr(custody, "_verify", meanwhile_verified)
+    error = refused(lambda: check(checker), 4, "custody_signature_invalid")
+    if meanwhile == "update-fails":
+        # The same root, whose update has failed since: the refusal says so.
+        assert str(error).endswith(
+            ". The Sigstore root could not be updated: the root in use may be outdated")
+    else:
+        # Another root since: the refusal speaks of the one that verified the list.
+        assert str(error).endswith(
+            ". The Sigstore root could not be updated: the packaged Sigstore root may be outdated")
+
+
 # --- concurrency, fork, and the pairs -----------------------------------------------------------
 
 
@@ -1602,6 +2388,70 @@ def test_a_forked_child_has_new_locks_and_no_client_and_keeps_the_history(
     assert key.evidence is not None and checker._client is not None
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork is POSIX only")
+def test_a_child_forked_between_a_refresh_and_its_root_put_in_use_refreshes_again(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = {"now": 1000.0}
+    roots = [lambda: root_of(packaged, tmp_path), lambda: root_of(Authority(), tmp_path)]
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    checker = hosts.checker(refresh=lambda: roots.pop(0)(), clock=lambda: clock["now"])
+    assert listed(checker) == OLDER
+    offline = checker._offline
+    assert offline is not None and checker._schedule == (1000.0, False)
+    # 12 hours on, a refresh returns a new root while another thread holds the
+    # history: putting the new root in use waits for it.
+    clock["now"] += ROOT_MAX_AGE
+    use, using = offline.use, threading.Event()
+
+    def noted_use(verifier: Verifier) -> None:
+        using.set()
+        use(verifier)
+
+    monkeypatch.setattr(offline, "use", noted_use)
+    holding, done = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with offline._lock:
+            holding.set()
+            done.wait(30)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    refresher = threading.Thread(target=checker._verifier)
+    try:
+        assert holding.wait(10)
+        refresher.start()
+        assert using.wait(10)
+        with warnings.catch_warnings():
+            # Python warns of a fork with other threads running: here, that is the point.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:  # the child: it reports by its exit status alone
+            signal.alarm(10)  # and, however it goes, it ends within 10 seconds
+            code = 1
+            try:
+                kept = checker._offline
+                newest = kept._newest if kept is not None else None
+                # The old root, the refresh due again, and the list history kept.
+                if kept is not None and kept._root.generation == 0 \
+                        and checker._refresh_due() and newest is not None \
+                        and newest.sha256 == hashlib.sha256(OLDER).digest():
+                    code = 0
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert status == 0
+    finally:
+        done.set()
+        holder.join()
+        refresher.join(10)
+    # The parent put the new root in use, and then its schedule.
+    assert offline._root.generation == 1 and checker._schedule == (clock["now"], False)
+
+
 def test_bundles_swapped_between_the_hosts_are_refused(packaged: Authority) -> None:
     hosts = TrustHosts()
     serve_key_set(hosts)
@@ -1669,7 +2519,7 @@ def test_without_the_packaged_tuf_root_the_update_is_not_tried(
     checker = trust.ProductionSealingKeyChecker(
         transport=httpx.MockTransport(hosts.handler), clock=lambda: clock["now"])
     assert listed(checker) == OLDER
-    assert calls == [] and checker._failed and checker._attempted_at == 1000.0
+    assert calls == [] and checker._schedule == (1000.0, True)
 
 
 # --- what each layer of a rule holds on its own ---------------------------------------------------

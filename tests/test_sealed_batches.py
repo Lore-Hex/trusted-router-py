@@ -955,14 +955,14 @@ def test_the_seal_window_is_checked_again_once_the_checker_returns(
         return answer
 
     sealed: list[int] = []
-    seal = _sealed_engine._seal_create_with
+    seal = _sealed_engine._seal_body
 
     def counted_seal(*args: Any, **kwargs: Any) -> Any:
         sealed.append(1)
         return seal(*args, **kwargs)
 
     monkeypatch.setattr(world.checker, "check", slow_check)
-    monkeypatch.setattr(_sealed_engine, "_seal_create_with", counted_seal)
+    monkeypatch.setattr(_sealed_engine, "_seal_body", counted_seal)
     path = tmp_path / "a.sealed.json"
     if goes_on:
         assert create(world, path).state == "accepted"

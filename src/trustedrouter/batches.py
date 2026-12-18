@@ -1,11 +1,15 @@
 """Batches, sealed by default (a preview).
 
-A **sealed** batch is encrypted on this machine, request by request, to a key
-that exists only inside attested gateway enclaves; each answer comes back
-sealed to a result key that this client made and never sends, and signed by
-the key's epoch. The SDK checks the receipt, the final summary and every
-answer before it shows anything. An **unsealed** batch (``create_unsealed``)
-is the existing API, unchanged. A sealed batch says ``sealed: true``.
+A **sealed** batch is encrypted on this machine, request by request, to the
+gateway's sealing key. The checks establish that when the key's attestation
+token was minted, an enclave running an image on the signed custody list held
+the key's private half. Each answer comes back signed by the key's epoch and
+sealed to a result key, which this client makes or the caller passes in
+(``result_key``, kept elsewhere): its public half goes in the batch's header,
+and its private half is never sent. The SDK checks the receipt, the final
+summary and every answer before it shows anything. An **unsealed** batch
+(``create_unsealed``) is the existing API, unchanged. A sealed batch says
+``sealed: true``.
 
     job = client.batches.create(
         endpoint="/v1/chat/completions",
@@ -18,13 +22,14 @@ is the existing API, unchanged. A sealed batch says ``sealed: true``.
         result.custom_id, result.response, result.error
 
 **The job file is the job.** ``create`` writes it, and the sealed body beside
-it, before it sends the batch. It holds the result key's private seed in the
-clear: whoever has the file can read the answers, and without it nobody can.
-Keep it where your secrets live; the SDK never prints the seed and never puts
-it into an error or a log line. On Linux and macOS both files are readable by
-their owner only (mode 0600); Windows does not keep that mode, so there they
-take the access rules of their folder: keep them in a folder only you can
-read.
+it, before it sends the batch. For a result key this client made, it holds the
+key's private seed in the clear: whoever has the file can read the answers,
+and without it nobody can. Keep it where your secrets live; the SDK never
+prints the seed and never puts it into an error or a log line. For a key
+passed in as ``result_key``, it keeps that key's name and public half only. On
+Linux and macOS both files are readable by their owner only (mode 0600);
+Windows does not keep that mode, so there they take the access rules of their
+folder: keep them in a folder only you can read.
 
 Where the installed ``cryptography`` has ML-KEM-768, the SDK seals with the
 X-Wing suite; otherwise with X25519, which loses the protection against a
@@ -35,8 +40,10 @@ checks it before it seals: among the checks, it asks both trust hosts for the
 custody list and its Sigstore bundle, needs one host's list to verify against
 that host's own bundle under a refreshed Sigstore root (the packaged one until
 a refresh succeeds), and needs that list to authorize the image the
-attestation token attests. Just before it seals, it decides once more at a
-fresh reading of the clock. Unless every check passes, it refuses to seal
+attestation token attests. Everything that can wait is prepared before the
+key is fetched; then, with nothing that can wait in between, it decides once
+more at a fresh reading of the clock and encapsulates to the epoch's key in
+one hold of a lock. Unless every check passes, it refuses to seal
 (``SealingKeyError``). And until the gateway accepts sealed creates, it
 answers one as an unknown field, which ``create`` reports plainly.
 """
@@ -46,9 +53,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import threading
 import time
 import warnings
-from collections.abc import AsyncIterator, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -221,19 +237,27 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
 
 
 # What fetching and reading the /sealing-key answer can raise: a transport
-# failure, and a URL, header or body that cannot be read (httpx builds the
-# next request of a redirect even when it follows none).
-_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError)
+# failure (an ``OSError`` from a transport passed in among them), and a URL,
+# header or body that cannot be read (httpx builds the next request of a
+# redirect even when it follows none).
+_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
+           OSError)
+# The GET's own Accept-Encoding: only the codings check 1 reads, whatever the
+# client sends by default (httpx adds brotli or zstd where they are installed).
+_KEY_HEADERS = {"accept-encoding": trust.ENVELOPE_ACCEPT_ENCODING}
 
 
 def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.NoAnswer:
     """``GET /sealing-key``, anonymous like /attestation (no credential rides
-    it) and streamed: a status other than 200 keeps its status alone, nothing
-    of its body, and a 200's body is read as it arrives within check 1's
-    limit (``trust.EnvelopeReader``), which refuses it at the first chunk
-    past the limit and closes it."""
+    it), accepting only the content codings check 1 reads, and streamed: a
+    status other than 200 keeps its status alone, nothing of its body, and a
+    200's body is read as it arrives within check 1's limits
+    (``trust.EnvelopeReader``), which refuses it at the first chunk past a
+    limit and closes it. What cannot be read, a transport failure among it,
+    is no answer, which check 1 refuses."""
     try:
-        response = _credential_free_request(client, "GET", url, stream=True)
+        response = _credential_free_request(client, "GET", url, stream=True,
+                                            headers=_KEY_HEADERS)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -256,7 +280,8 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
                         ) -> engine.HttpAnswer | engine.NoAnswer:
     """``_sealing_key`` for the async client."""
     try:
-        response = await _acredential_free_request(client, "GET", url, stream=True)
+        response = await _acredential_free_request(client, "GET", url, stream=True,
+                                                   headers=_KEY_HEADERS)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -297,6 +322,49 @@ def _check_resend_arguments(pool: object, keep_custom_ids: object, replaces: obj
                          "again, pass job_file alone")
 
 
+def _ran(run: Callable[[], engine.Reply]) -> tuple[engine.Reply, Exception | None]:
+    """What ``run()`` returned, or what it raised, for the flow to raise at its step."""
+    try:
+        return run(), None
+    except Exception as exc:  # noqa: BLE001 -- Raised in the flow, at the step that ran.
+        return None, exc
+
+
+def _next_step(flow: engine.Flow[T], reply: engine.Reply, failure: Exception | None
+               ) -> engine.Step:
+    """The flow's step after a blocking one: its reply sent in, or what it
+    raised raised in the flow (outside any handler of the driver's)."""
+    if failure is not None:
+        return flow.throw(failure)
+    return flow.send(reply)
+
+
+def _stoppable(run: Callable[[], engine.Reply], stop: threading.Event
+               ) -> tuple[engine.Reply, Exception | None]:
+    with trust.stopping_on(stop):
+        return _ran(run)
+
+
+async def _off_loop(run: Callable[[], engine.Reply]) -> tuple[engine.Reply, Exception | None]:
+    """``run()`` on a worker thread, so that the event loop goes on meanwhile.
+    When the call is cancelled, the work is told to stop (``trust.stopping_on``:
+    no later fetch or refresh starts, and a fetch under way ends at its next
+    wait, within its deadline) and waited for before the cancellation goes
+    on: nothing of it outlives the call, and what it ends with is dropped."""
+    stop = threading.Event()
+    worker = asyncio.ensure_future(asyncio.to_thread(_stoppable, run, stop))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        stop.set()
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({worker})
+        if not worker.cancelled():
+            worker.exception()  # taken, so that it is not reported as never retrieved
+        raise
+
+
 class _SyncDriver:
     def __init__(self, client: TrustedRouter) -> None:
         self._client = client
@@ -321,13 +389,17 @@ class _SyncDriver:
                 if isinstance(step, engine.Pause):
                     _transport.pause(step.seconds)
                     step = flow.send(None)
-                elif isinstance(step, engine.CheckKey):
-                    step = flow.send(step.run())
+                elif isinstance(step, engine.Blocking):
+                    step = _next_step(flow, *_ran(step.run))
                 else:
                     step = flow.send(self.send(step))
         except StopIteration as stop:
             value: T = stop.value
             return value
+        finally:
+            # A flow left at a step (an interrupt, say) ends here: what it
+            # holds open, such as a body file not yet named, goes with it.
+            flow.close()
 
 
 class _AsyncDriver:
@@ -354,15 +426,19 @@ class _AsyncDriver:
                 if isinstance(step, engine.Pause):
                     await _transport.apause(step.seconds)
                     step = flow.send(None)
-                elif isinstance(step, engine.CheckKey):
-                    # The check fetches its evidence: on a worker thread, so
-                    # that the event loop goes on meanwhile.
-                    step = flow.send(await asyncio.to_thread(step.run))
+                elif isinstance(step, engine.Blocking):
+                    # The readiness check, the key check and the final
+                    # decision: off the event loop.
+                    step = _next_step(flow, *(await _off_loop(step.run)))
                 else:
                     step = flow.send(await self.send(step))
         except StopIteration as stop:
             value: T = stop.value
             return value
+        finally:
+            # A cancelled call ends its flow here: what it holds open, such
+            # as a body file not yet named, goes with it.
+            flow.close()
 
 
 def _context(client: TrustedRouter | AsyncTrustedRouter) -> engine.Context:
@@ -518,13 +594,16 @@ class Batches:
     ) -> SealedBatchJob:
         """Seals ``requests`` and creates the batch.
 
-        Gets and checks the sealing key, and decides on it once more just
-        before it seals (if a check fails, ``SealingKeyError``, and nothing is
-        sealed, written or sent); then makes the result key, seals, writes
-        the job file and the sealed body (``job_file``, and its ``.body``
-        beside it), sends the create, checks the receipt, marks the job file
-        accepted and removes the stored body. A create whose outcome is not
-        known is sent again, the same bytes, for up to ``timeout`` seconds.
+        Prepares what can wait (the body file, the randomness, the result key
+        and the serialized requests), gets and checks the sealing key, then
+        decides on it once more at a fresh reading of the clock and
+        encapsulates to the epoch's key in one hold of a lock (if a check
+        fails, ``SealingKeyError``: nothing is sealed or sent, and no file is
+        left). It then seals, writes the job file and the sealed body
+        (``job_file``, and its ``.body`` beside it), sends the create, checks
+        the receipt, marks the job file accepted and removes the stored body.
+        A create whose outcome is not known is sent again, the same bytes, for
+        up to ``timeout`` seconds.
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 

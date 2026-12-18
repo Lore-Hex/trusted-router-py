@@ -21,16 +21,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+import trustedrouter.batches as batches
+from trustedrouter import TrustedRouter
 from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_custody as custody
 from trustedrouter import _sealed_engine as engine
 from trustedrouter import _sealed_formats as formats
+from trustedrouter import _sealed_jobfile as jobfile
 from trustedrouter import _sealed_trust as trust
 from trustedrouter._sealed_errors import (
     SealedCheckError,
+    SealedCreateError,
     SealedCryptoUnavailableError,
     SealedFormatError,
     SealingKeyError,
@@ -39,6 +44,7 @@ from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence
 
 pytest.importorskip("cryptography")
 
+from sealed_standin import API_KEY, ROOT
 from sealed_xwing import XWING_REQUIRED, xwing_here
 
 VECTORS = Path(__file__).parent / "fixtures" / "sealed-batches"
@@ -55,8 +61,13 @@ RUN = {
         "cases",
         "detail_plaintexts",
         "answers_as_received",
+        "replies_as_received",
     },
-    "answers.json": {"set", "about", "cases", "run_names", "reads_as_received"},
+    # Run as the files the job file and command-line tests run, which they
+    # must equal (test_the_job_file_and_verify_vectors_are_the_ones_run).
+    "job-file.json": {"set", "about", "cases"},
+    "tool.json": {"set", "about", "verify"},
+    "answers.json": {"set", "about", "cases", "run_names", "reads_as_received", "partial_read"},
     "spelling.json": {"set", "about", "objects"},
     "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
     "primitives/hpke-pq.json": {"source", "randomness", "vectors"},
@@ -73,10 +84,6 @@ RUN = {
 }
 NOT_RUN = {
     "README.md": "the vectors' documentation",
-    "job-file.json": "the job file's cases and the bytes every writer makes of them; the SDK's "
-    "job file tests do not run this vector yet",
-    "tool.json": "the command-line tool's create --dry-run, results and verify; the SDK's "
-    "tests do not run this vector yet",
     "deletion-marker.json": "a stored object only the gateway reads; a client is answered "
     '{"id":..,"deleted":true}',
     "primitives/mlkem768-accumulated.json": "checks an ML-KEM-768 implementation with given "
@@ -85,13 +92,11 @@ NOT_RUN = {
 }
 # Sets of a file that is run, which the SDK's tests do not run yet.
 NOT_RUN_SETS = {
-    "answers.json": {
-        "partial_read": "a read with partial=1 whose answer with a changed byte is reported; "
-        "the SDK's tests do not run this set yet",
-    },
-    "receipt-refusal-detail.json": {
-        "replies_as_received": "a create's reply and another 400's body at their size limits; "
-        "the SDK's tests do not run this set yet",
+    "tool.json": {
+        "create_dry_run": "the command-line tool's create --dry-run, which the SDK's tool does "
+        "not have yet (work on the tool, not on the checks it runs): not run",
+        "results": "the command-line tool's results, which the SDK's tool does not have yet "
+        "(work on the tool, not on the checks it runs): not run",
     },
 }
 # Objects of spelling.json that only the gateway reads or writes.
@@ -150,6 +155,16 @@ def test_every_vector_set_is_run_or_named_with_its_reason() -> None:
     assert NOT_RUN_SETS.keys() <= RUN.keys()
     objects = {o["object"] for o in vectors("spelling.json")["objects"]}
     assert objects == SCHEMAS.keys() | STORAGE_ONLY_OBJECTS
+
+
+def test_the_job_file_and_verify_vectors_are_the_ones_run() -> None:
+    # tests/test_batch_jobs.py runs batch-jobs.json, and tests/test_batch_cli.py
+    # batch-verify.json: a sync that changes the vectors fails here until they
+    # are the same again.
+    fixtures = Path(__file__).parent / "fixtures"
+    assert vectors("job-file.json") == json.loads((fixtures / "batch-jobs.json").read_bytes())
+    assert vectors("tool.json")["verify"] == json.loads(
+        (fixtures / "batch-verify.json").read_bytes())
 
 
 def test_the_copy_is_the_recorded_one() -> None:
@@ -782,6 +797,67 @@ def test_every_answer_kind_has_a_case_at_its_size_limit_and_one_byte_over() -> N
     assert ANSWER_LIMITS == {"409": 4096, "handed_on": 4096, "400": 16438}
 
 
+# --- a create's reply and another 400's body, as received ---------------------
+
+JOB_FILES = {c["variant"]: c for c in vectors("job-file.json")["cases"]}
+
+
+def vector_job(tmp_path: Path) -> tuple[Path, jobfile.JobFile]:
+    """The first case's job as its create left it (job-file.json's
+    x25519_sealed), in a job file of its own."""
+    raw = JOB_FILES["x25519_sealed"]["job_file_json"].encode()
+    path = tmp_path / "orders.sealed.json"
+    path.write_bytes(raw)
+    return path, jobfile.decode_job_file(raw)
+
+
+def client_answering(answer: Callable[[httpx.Request], httpx.Response]) -> TrustedRouter:
+    return TrustedRouter(api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False,
+                         client=httpx.Client(transport=httpx.MockTransport(answer)))
+
+
+@pytest.mark.parametrize(
+    "entry", DETAILS["replies_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+)
+def test_replies_as_received(entry: dict[str, Any], tmp_path: Path) -> None:
+    case = {c["name"]: c for c in DETAILS["cases"]}[entry["case"]]
+    this = _view(case["this_batch"])
+    raw, status, expect = b64(entry["body_b64"]), entry["status"], entry["expect"]
+    # The reply on its own, and where step 4's table puts it.
+    outcome = engine.classify_create(engine.HttpAnswer(status, httpx.Headers(), raw), this)
+    if entry["answer"] == "create_reply":
+        assert _outcome(checks.check_create_reply, raw, this) == expect
+        assert outcome.kind == ("accepted" if expect["accepted"] else "uncertain")
+    else:
+        # Another 400: its code is reported, and nothing is done on it.
+        assert outcome.kind == "stopped"
+        assert outcome.reason == (expect["code"] if expect["accepted"] else expect["reason"])
+    # Sent through the client's driver: an accepted reply is kept in the job
+    # file, and any other leaves the job file as it was.
+    path, job = vector_job(tmp_path)
+    assert (job.batch_id, job.state) == (this.batch_id, "sealed")
+    sent: list[tuple[str, str]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path))
+        return httpx.Response(status, content=raw, headers={"content-type": "application/json"})
+
+    client = client_answering(answer)
+    flow = engine.send(batches._context(client), path, job, b"{}", 0.0, external=None,
+                       fresh=False)
+    if outcome.kind == "accepted":
+        kept = batches._SyncDriver(client).run(flow)
+        stored = jobfile.read_job_file(path)
+        assert kept.state == stored.state == "accepted"
+        assert stored.receipt == checks.check_create_reply(raw, this)
+    else:
+        with pytest.raises(SealedCreateError) as caught:
+            batches._SyncDriver(client).run(flow)
+        assert caught.value.reason == outcome.reason and caught.value.status_code == status
+        assert jobfile.read_job_file(path) == job
+    assert sent == [("POST", "/api/beta/batches")]
+
+
 def _check_hpke_doc(
     suite: str, doc: dict[str, Any], info: bytes, ciphertext: bytes, plaintext: bytes
 ) -> None:
@@ -965,6 +1041,51 @@ def test_reads_as_received(entry: dict[str, Any]) -> None:
     assert got == entry["expect"]
 
 
+def test_a_partial_read_opens_what_verifies_and_reports_the_rest(tmp_path: Path) -> None:
+    entry = ANSWERS["partial_read"]
+    case = ANSWER_CASES[entry["case"]]
+    view = checks.batch_view(
+        header=b64(case["header_b64"]),
+        enc=b64(case["enc_b64"]),
+        epoch=case["epoch"],
+        signing_key=SIGNING[case["signing_key"]],
+    )
+    expect = entry["expect"]
+    # Each answer on its own: what is reported, at its position, by its
+    # index, check and reason.
+    results = json.loads(entry["read_json"])["results"]
+    for reported in expect["reported"]:
+        raw = formats.rebuild(results[reported["position"]], formats.RETURNED_ANSWER)
+        with pytest.raises(SealedCheckError) as caught:
+            checks.check_partial_answer(raw, view, position=reported["position"])
+        assert (caught.value.check, caught.value.reason) == (reported["check"],
+                                                             reported["reason"])
+        assert json.loads(raw)["index"] == reported["index"]
+    # Through the client: the job file of that job, as its create left it.
+    path, job = vector_job(tmp_path)
+    assert (job.batch_id, job.state) == (view.batch_id, "sealed")
+    sent: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.method} {request.url.path}?{request.url.query.decode()}")
+        return httpx.Response(entry["status"], content=entry["read_json"].encode(),
+                              headers={"content-type": "application/json"})
+
+    with pytest.warns(UserWarning) as warned:
+        opened = list(client_answering(answer).batches.open(path).partial_results())
+    assert [(r.index, r.run, r.plaintext.decode(), r.partial) for r in opened] == [
+        (o["index"], o["run"], o["plaintext"], True) for o in expect["opened"]]
+    # The answer that does not verify is reported, never dropped in silence.
+    reported = ", ".join(f"{r['position']}:{r['reason']}" for r in expect["reported"])
+    assert [str(w.message) for w in warned] == [
+        f"partial_results rejected 1 answer (position:reason): {reported}"]
+    # One answer that verifies is evidence that the batch was accepted: the
+    # job file keeps it.
+    assert expect["evidence_of_acceptance"] is True
+    assert jobfile.read_job_file(path).state == "accepted"
+    assert sent == [f"GET /api/beta/batches/{view.batch_id}?partial=1"]
+
+
 @pytest.mark.parametrize("entry", ANSWERS["run_names"], ids=lambda e: e["variant"])
 def test_run_names(entry: dict[str, Any]) -> None:
     try:
@@ -1140,36 +1261,6 @@ def key_case(case: dict[str, Any]) -> tuple[bytes, bytes, bytes]:
     )
 
 
-def key_checked(case: dict[str, Any]) -> tuple[CheckedSealingKey, int]:
-    """Every check but the bundle's Sigstore verification, at the vector's clock,
-    with the list's log time read from its bundle."""
-    answer, listed, bundle = key_case(case)
-    integrated, _ = custody._read_bundle(bundle)
-    key = trust.check_envelope(
-        answer, jwks=json.loads(KEY_DOCUMENT["jwks_json"]), custody_list=listed,
-        custody_bundle=bundle, integrated_time=integrated, now=KEY_DOCUMENT["now"],
-        suites=(formats.SUITE_X25519,),
-    )
-    return key, integrated
-
-
-@pytest.mark.parametrize("case", CHECK_CASES, ids=lambda c: c["variant"])
-def test_the_key_document_checks(case: dict[str, Any]) -> None:
-    expect = case["expect"]
-    if expect["accepted"]:
-        key, integrated = key_checked(case)
-        assert (key.epoch.epoch_id, key.image_digest, key.custody_list_issued_at, integrated) == (
-            expect["epoch_id"], expect["image_digest"], expect["list_issued_at"],
-            expect["integrated_time"],
-        )
-        return
-    with pytest.raises(SealingKeyError) as caught:
-        key_checked(case)
-    # The check is numbered as step 4 numbers it; reason words are each
-    # implementation's own.
-    assert caught.value.step == expect["check"], str(caught.value)
-
-
 def vector_root(tmp_path: Path) -> Any:
     """The vector's test Sigstore root, as the checker holds a refreshed one."""
     from sigstore.models import TrustedRoot
@@ -1180,25 +1271,101 @@ def vector_root(tmp_path: Path) -> Any:
     return custody._Root(Verifier(trusted_root=TrustedRoot.from_file(str(path))), False)
 
 
+def key_checked(case: dict[str, Any], integrated: int) -> CheckedSealingKey:
+    """The six checks at the vector's clock, with the list's log time from
+    its verified bundle."""
+    answer, listed, bundle = key_case(case)
+    return trust.check_envelope(
+        answer, jwks=json.loads(KEY_DOCUMENT["jwks_json"]), custody_list=listed,
+        custody_bundle=bundle, integrated_time=integrated, now=KEY_DOCUMENT["now"],
+        suites=(formats.SUITE_X25519,),
+    )
+
+
+@pytest.mark.parametrize("case", CHECK_CASES, ids=lambda c: c["variant"])
+def test_the_key_document_checks(case: dict[str, Any], tmp_path: Path) -> None:
+    expect = case["expect"]
+    # Each case here breaks a rule other than the bundle's own, so its bundle
+    # verifies under the vector's test root, by the SDK's own Sigstore
+    # verification, which gives the log time; a refusal below is the case's.
+    _, listed, bundle = key_case(case)
+    integrated = custody._verify(vector_root(tmp_path), custody.Pair(listed, bundle))
+    if expect["accepted"]:
+        key = key_checked(case, integrated)
+        assert (key.epoch.epoch_id, key.image_digest, key.custody_list_issued_at, integrated) == (
+            expect["epoch_id"], expect["image_digest"], expect["list_issued_at"],
+            expect["integrated_time"],
+        )
+        return
+    with pytest.raises(SealingKeyError) as caught:
+        key_checked(case, integrated)
+    # The check is numbered as step 4 numbers it; reason words are each
+    # implementation's own.
+    assert caught.value.step == expect["check"], str(caught.value)
+
+
+# The SDK's refusal of each bundle rule: its own reading of the bundle's
+# form, and one reason for whatever the library refuses (no library text
+# crosses the SDK's boundary).
+SDK_REFUSES = {"bundle_form": "invalid_custody_bundle"}
+# What sigstore-python 4.5.1 says as it refuses a bundle for each rule that
+# reaches it. The SDK says none of it, so the test below asks the library.
+LIBRARY_REFUSES = {
+    "bundle_identity": "Certificate's SANs do not match",
+    "bundle_issuer": "Certificate's OIDCIssuer does not match",
+    "bundle_chain": "failed to build timestamp certificate chain: validation failed: "
+    "candidates exhausted",
+    "bundle_sct": "failed to verify SCT on signing certificate: SCT verify failed",
+    "bundle_signature": "Bundle message digest mismatch",
+    "bundle_log_entry": "invalid log entry: checkpoint: invalid signature",
+}
+
+
+def library_refusal(root: Any, listed: bytes, bundle: bytes) -> str | None:
+    """Why sigstore-python refuses ``bundle`` for ``listed``, in its own
+    words; None when it verifies."""
+    from sigstore.models import Bundle
+    from sigstore.verify.policy import Identity
+
+    _, encoded = custody._read_bundle(bundle)
+    try:
+        root.verifier.verify_artifact(input_=listed, bundle=Bundle.from_json(encoded),
+                                      policy=Identity(identity=custody.SIGNER,
+                                                      issuer=custody.ISSUER))
+    except Exception as exc:  # noqa: BLE001 -- The library's own words are what is checked.
+        return str(exc)
+    return None
+
+
 @pytest.mark.parametrize("case", SIGNATURE_CASES, ids=lambda c: c["variant"])
 def test_the_key_document_bundles_that_must_not_verify(
     case: dict[str, Any], tmp_path: Path
 ) -> None:
-    # Until the valid bundle verifies here (the next test), these refusals do
-    # not yet show each rule on its own: see that test's reason.
     _, listed, bundle = key_case(case)
+    root = vector_root(tmp_path)
+    rule = case["expect"]["rule"]
     with pytest.raises(SealingKeyError) as caught:
-        custody._verify(vector_root(tmp_path), custody.Pair(listed, bundle))
+        custody._verify(root, custody.Pair(listed, bundle))
     assert caught.value.step == case["expect"]["check"] == 4
+    assert caught.value.reason == SDK_REFUSES.get(rule, "custody_signature_invalid")
+    if rule in SDK_REFUSES:
+        # Refused as the SDK reads the bundle's form, before the library.
+        assert "expected a v0.3 certificate bundle" in str(caught.value)
+        return
+    # Refused by the library for this case's own rule: the valid bundle
+    # verifies (the test below), and each case breaks that rule alone.
+    said = library_refusal(root, listed, bundle)
+    assert said is not None and LIBRARY_REFUSES[rule] in said, said
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=SealingKeyError,
-    reason="the vector's leaf certificate has no Authority Key Identifier, which "
-    "sigstore-python 4.5.1's certificate path validation requires",
-)
+def test_every_bundle_rule_is_refused_by_the_sdk_or_asked_of_the_library() -> None:
+    assert {c["expect"]["rule"] for c in SIGNATURE_CASES} == (
+        SDK_REFUSES.keys() | LIBRARY_REFUSES.keys())
+
+
 def test_the_key_documents_valid_bundle_verifies(tmp_path: Path) -> None:
     _, listed, bundle = key_case(KEY_DOCUMENT["valid"])
     integrated, _ = custody._read_bundle(bundle)
-    assert custody._verify(vector_root(tmp_path), custody.Pair(listed, bundle)) == integrated
+    root = vector_root(tmp_path)
+    assert library_refusal(root, listed, bundle) is None
+    assert custody._verify(root, custody.Pair(listed, bundle)) == integrated

@@ -131,8 +131,11 @@ issuer, the leaf certificate, the SCT, the signature and the log entry each
 for its own rule; the old cosign format as a usage error (cosign takes a
 trusted root only with the new bundle format); and a public key in place
 of a certificate as a certificate mismatch (the log entry holds a
-certificate, the bundle a bare key). A real verifier needs exactly that
-trusted root: the CA's certificate, the CT log's key (the certificate
+certificate, the bundle a bare key). sigstore-python 4.5.1 verified the
+valid one too, and refused each bundle case for its own rule; its
+certificate path check needs the leaf's authority key identifier. The test
+CA and leaves also carry subject key identifiers. A real verifier needs
+exactly that trusted root: the CA's certificate, the CT log's key (the certificate
 carries an SCT) and the log's key (the entry carries a signed entry
 timestamp and an inclusion proof whose checkpoint the log signed). The
 reference check (`tools/sealing_key_check.py`) agrees with every case it

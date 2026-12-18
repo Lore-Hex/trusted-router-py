@@ -100,7 +100,7 @@ from trustedrouter._sealed_trust import (
     CheckedSealingKey,
     SealDecision,
     SealingKeyChecker,
-    decide,
+    decide_then,
 )
 
 BATCHES_PATH: Final = "/api/beta/batches"
@@ -149,16 +149,34 @@ class Pause:
 
 
 @dataclass(frozen=True)
-class CheckKey:
-    """A sealing-key check to run, which may fetch its evidence: the sync
-    client runs it in place, the async client on a worker thread, so that
-    its event loop goes on meanwhile. The reply is the checked key."""
+class Sealing:
+    """The final decision to seal with a key and the start of the seal to it:
+    the header for that key and the KEM's output to its public key, made
+    under the one hold of the checker's list history lock in which the
+    decision passed (``_decided_seal``)."""
 
-    run: Callable[[], CheckedSealingKey] = field(repr=False)
+    decision: SealDecision
+    header: bytes = field(repr=False)
+    kem: crypto.KemOutput = field(repr=False)
 
 
-Step = HttpRequest | Pause | CheckKey
-Reply = HttpAnswer | NoAnswer | CheckedSealingKey | None
+Reply = HttpAnswer | NoAnswer | CheckedSealingKey | Sealing | None
+
+
+@dataclass(frozen=True)
+class Blocking:
+    """Work that can wait (an import, the network, a lock): the readiness
+    check, the sealing-key check and the final decision. The sync client
+    runs it in place; the async client runs it on a worker thread, so that
+    its event loop goes on meanwhile, and when its call is cancelled tells
+    the work to stop (``trust.stopping_on``) and waits for it to end. The
+    reply is what ``run`` returns; what it raises is raised in the flow, at
+    the step."""
+
+    run: Callable[[], Reply] = field(repr=False)
+
+
+Step = HttpRequest | Pause | Blocking
 Flow = Generator[Step, Reply, T]
 
 
@@ -181,6 +199,12 @@ def _answer(reply: Reply) -> HttpAnswer | NoAnswer:
 def _checked(reply: Reply) -> CheckedSealingKey:
     if not isinstance(reply, CheckedSealingKey):  # pragma: no cover - a driver always answers
         raise TypeError("a key check got no key from the driver")
+    return reply
+
+
+def _sealing(reply: Reply) -> Sealing:
+    if not isinstance(reply, Sealing):  # pragma: no cover - a driver always answers
+        raise TypeError("a final decision got no seal from the driver")
     return reply
 
 
@@ -376,42 +400,65 @@ class ExternalKey(Protocol):
 
 @dataclass(frozen=True)
 class ResultKeyPlan:
-    """The result key a create seals to: made from a fresh seed, or the
-    caller's own key, whose private half is kept elsewhere."""
+    """The result key a create seals to: made from a fresh seed of ``suite``,
+    or the caller's own key (of its own suite), whose private half is kept
+    elsewhere."""
 
     suite: str
     external: ExternalKey | None = None
 
 
-def _seal_create_with(randomness: _SealingRandomness, *, endpoint: str, model: str,
-                      plaintexts: list[bytes], sealing: CheckedSealingKey, owner: str,
-                      result: ResultKeyPlan, pool: Mapping[str, object] | None,
-                      write: Callable[[bytes], object]
-                      ) -> tuple[SealedCreate, ResultKeyRecord]:
-    """The create sealed with the given randomness: one HPKE sender context
-    to the sealing key with the header as ``info``, request i its i-th
-    message with canonical(batch-item, i) as additional data. The body goes
-    out through ``write`` as it is sealed, request by request, so it is never
-    whole in memory beside the requests. Fixing the randomness is for the
-    shared test vectors only; the public path passes
-    ``_fresh_randomness()``."""
-    if result.external is not None:
-        crypto.check_public_key(result.external.suite, result.external.public_key)
-        record = ResultKeyRecord(result.external.suite, result.external.public_key, None,
-                                 result.external.name)
-    else:
-        _, public = crypto.derive_key_pair(result.suite, randomness.result_seed)
-        record = ResultKeyRecord(result.suite, public, randomness.result_seed, None)
-    terms = PoolTerms.from_create(pool) if pool is not None else None
-    header = Header(suite=sealing.suite, key_id=sealing.key_id, endpoint=endpoint, model=model,
-                    count=len(plaintexts), owner=owner, seal_id=randomness.seal_id,
-                    result_suite=record.suite, result_public_key=record.public_key,
-                    pool=terms).encode()
-    kem = randomness.encapsulate(sealing.suite, sealing.public_key)
+def _result_key(randomness: _SealingRandomness, result: ResultKeyPlan) -> ResultKeyRecord:
+    """The result key's record: its public half derived from the
+    randomness's seed (the private seed is kept in the job file), or a key of
+    the caller's, whose suite, public key and name are read here, once."""
+    external = result.external
+    if external is not None:
+        record = ResultKeyRecord(external.suite, external.public_key, None, external.name)
+        crypto.require_suite(record.suite)
+        crypto.check_public_key(record.suite, record.public_key)
+        return record
+    _, public = crypto.derive_key_pair(result.suite, randomness.result_seed)
+    return ResultKeyRecord(result.suite, public, randomness.result_seed, None)
+
+
+@dataclass(frozen=True)
+class _Pool:
+    """The create's pool, read from the caller's mapping once: its fields as
+    sent in the body, and the terms the header binds."""
+
+    sent: tuple[tuple[str, str], ...]
+    terms: PoolTerms
+
+
+def _pool(pool: Mapping[str, object] | None) -> _Pool | None:
+    sent = pool_as_sent(pool)
+    return None if sent is None else _Pool(sent, PoolTerms.from_create(dict(sent)))
+
+
+def _header(sealing: CheckedSealingKey, *, endpoint: str, model: str, count: int, owner: str,
+            seal_id: bytes, record: ResultKeyRecord, pool: _Pool | None) -> bytes:
+    """The create's header for the sealing key ``sealing``: all of it is
+    known before the final decision."""
+    return Header(suite=sealing.suite, key_id=sealing.key_id, endpoint=endpoint, model=model,
+                  count=count, owner=owner, seal_id=seal_id, result_suite=record.suite,
+                  result_public_key=record.public_key,
+                  pool=None if pool is None else pool.terms).encode()
+
+
+def _seal_body(sealing: CheckedSealingKey, header: bytes, kem: crypto.KemOutput, *,
+               endpoint: str, model: str, plaintexts: list[bytes], seal_id: bytes,
+               record: ResultKeyRecord, pool: _Pool | None,
+               write: Callable[[bytes], object]) -> SealedCreate:
+    """The requests sealed with the encapsulation ``kem``: one HPKE sender
+    context to the sealing key with the header as ``info``, request i its
+    i-th message with canonical(batch-item, i) as additional data. The body
+    goes out through ``write`` as it is sealed, request by request, so it is
+    never whole in memory beside the requests."""
     prefix = create_body_prefix(
-        endpoint=endpoint, model=model, pool=pool_as_sent(pool),
+        endpoint=endpoint, model=model, pool=None if pool is None else pool.sent,
         seal_block=encode_seal_block(SealBlock(
-            sealing.suite, sealing.key_id, kem.enc, randomness.seal_id, record.suite,
+            sealing.suite, sealing.key_id, kem.enc, seal_id, record.suite,
             record.public_key, len(plaintexts))))
     _check_body_size(len(prefix), plaintexts)
     context = crypto._sender_from_kem_output(sealing.suite, kem, header)
@@ -421,7 +468,29 @@ def _seal_create_with(randomness: _SealingRandomness, *, endpoint: str, model: s
             write(b",")
         write(sealed_request_bytes(context.seal(item_aad(index), plaintext)))
     write(CREATE_BODY_SUFFIX)
-    return SealedCreate(header, kem.enc, compute_batch_id(header, kem.enc)), record
+    return SealedCreate(header, kem.enc, compute_batch_id(header, kem.enc))
+
+
+def _seal_create_with(randomness: _SealingRandomness, *, endpoint: str, model: str,
+                      plaintexts: list[bytes], sealing: CheckedSealingKey, owner: str,
+                      result: ResultKeyPlan, pool: Mapping[str, object] | None,
+                      write: Callable[[bytes], object]
+                      ) -> tuple[SealedCreate, ResultKeyRecord]:
+    """The create sealed with the given randomness, in one go: the result key,
+    the header, the encapsulation and the body. Fixing the randomness is for
+    the shared test vectors only. A create takes the same parts in turn
+    (``create``): the randomness (``_fresh_randomness()``), the result key
+    and the request bytes before the key's GET, the header once the key is
+    checked, and the final decision and the encapsulation in one hold of the
+    checker's lock (``decide_then``)."""
+    record = _result_key(randomness, result)
+    terms = _pool(pool)
+    header = _header(sealing, endpoint=endpoint, model=model, count=len(plaintexts), owner=owner,
+                     seal_id=randomness.seal_id, record=record, pool=terms)
+    kem = randomness.encapsulate(sealing.suite, sealing.public_key)
+    return _seal_body(sealing, header, kem, endpoint=endpoint, model=model,
+                      plaintexts=plaintexts, seal_id=randomness.seal_id, record=record,
+                      pool=terms, write=write), record
 
 
 def _check_body_size(prefix: int, plaintexts: list[bytes]) -> None:
@@ -453,19 +522,38 @@ def _checked_key(ctx: Context, suites: tuple[str, ...]) -> Flow[CheckedSealingKe
                else f"no answer ({reply.detail})")
         raise SealingKeyError(f"the sealing key could not be fetched: {got}; nothing was sealed",
                               reason="sealing_key_unavailable", step=1)
-    return _checked((yield CheckKey(functools.partial(_check_key, ctx, reply.body, suites))))
+    return _checked((yield Blocking(functools.partial(_check_key, ctx, reply.body, suites))))
 
 
-def _decided_key(ctx: Context, suites: tuple[str, ...]) -> Flow[SealDecision]:
-    """The key step and the one final decision to seal (``decide``). When the
-    decision fails, because the evidence expired or was superseded while it
-    was checked, the key step runs once more from the GET, and only once:
-    a second failure refuses with the rule that failed."""
+def _decided_seal(ctx: Context, key: CheckedSealingKey, header: bytes,
+                  encapsulate: Callable[[str, bytes], crypto.KemOutput]) -> Sealing:
+    """The final decision to seal with ``key`` and the encapsulation to its
+    public key, the start of the seal, under one hold of the checker's list
+    history lock (``decide_then``): nothing that can wait comes between the
+    last look at the evidence and the seal."""
+    return decide_then(ctx.checker, key, clock=ctx.clock, then=lambda decision: Sealing(
+        decision, header, encapsulate(key.suite, key.public_key)))
+
+
+def _sealed_to_a_decided_key(ctx: Context, suites: tuple[str, ...],
+                             header_for: Callable[[CheckedSealingKey], bytes],
+                             encapsulate: Callable[[str, bytes], crypto.KemOutput]
+                             ) -> Flow[Sealing]:
+    """The key step, then the final decision to seal with its key and the
+    start of the seal (``_decided_seal``), for the header ``header_for``
+    makes for that key. When the decision fails, because the evidence
+    expired or was superseded since it was checked, the key step runs once
+    more from the GET, and only once: a second failure refuses with the rule
+    that failed. Only a decision that failed is taken up again, before
+    anything is sealed or written."""
     checked = yield from _checked_key(ctx, suites)
+    decision = Blocking(functools.partial(_decided_seal, ctx, checked, header_for(checked),
+                                          encapsulate))
     with contextlib.suppress(SealingKeyError):
-        return decide(ctx.checker, checked, clock=ctx.clock)
+        return _sealing((yield decision))
     checked = yield from _checked_key(ctx, suites)
-    return decide(ctx.checker, checked, clock=ctx.clock)
+    return _sealing((yield Blocking(functools.partial(_decided_seal, ctx, checked,
+                                                      header_for(checked), encapsulate))))
 
 
 def _owner(ctx: Context) -> str:
@@ -484,12 +572,20 @@ def create(ctx: Context, *, endpoint: str, model: str,
            pool: Mapping[str, object] | None, keep_custom_ids: bool, seconds: float,
            external: ExternalKey | None, replaces: Path | None) -> Flow[JobFile]:
     """Gets and checks the sealing key, makes the result key, seals, writes the
-    body file and the job file, sends the create and settles its outcome."""
+    body file and the job file, sends the create and settles its outcome.
+
+    What can wait comes first: the readiness check, the randomness, the
+    result key and the pool (each read from the caller once), the requests
+    in their form and the body's file, opened under a temporary name. Then
+    the key step and the header for its key, and the final decision with the
+    encapsulation to that key under one hold of the checker's list history
+    lock (``_sealed_to_a_decided_key``). Only once that lock is released are
+    the requests sealed into the body's file and the job file written; then
+    the create is sent."""
     owner = _owner(ctx)
     check_text(endpoint, "endpoint", MAX_ENDPOINT_BYTES)
     check_text(model, "model", MAX_MODEL_BYTES)
-    if pool is not None:
-        PoolTerms.from_create(pool)
+    terms = _pool(pool)
     body_path = job_file.parent / body_file_name(job_file)
     for path in (job_file, body_path):
         if path.exists():
@@ -497,39 +593,44 @@ def create(ctx: Context, *, endpoint: str, model: str,
                 f"{path.name} exists already; a new batch needs new files (to send a stored "
                 "body again, pass the job file alone)", reason="job_file_exists", path=path)
     replaced = _replaces_record(replaces) if replaces is not None else None
-    ctx.checker.ready()
+    # Whether this build can check a key at all (an import), before the first GET.
+    yield Blocking(ctx.checker.ready)
     suites = crypto.preferred_suites()
     for suite in suites:
         crypto.require_suite(suite)
-    if external is not None:
-        crypto.require_suite(external.suite)
+    randomness = _fresh_randomness()
+    record = _result_key(randomness, ResultKeyPlan(suites[0], external))
     plaintexts, custom_ids = serialize_requests(requests)
-    # Nothing is sealed, written or sent before the final decision passes.
-    sealing = (yield from _decided_key(ctx, suites)).key
-    evidence = sealing.evidence
-    if evidence is None:  # pragma: no cover - every checker keeps its evidence
-        raise SealingKeyError("the sealing key was checked without evidence",
-                              reason="no_evidence", step=4)
+    header_for = functools.partial(_header, endpoint=endpoint, model=model,
+                                   count=len(plaintexts), owner=owner,
+                                   seal_id=randomness.seal_id, record=record, pool=terms)
     # The body goes to its file as it is sealed, and the job file's bytes are
     # read back before either file has its name: a job that would not reopen
     # as itself leaves nothing behind and sends nothing.
     digest = hashlib.sha256()
     with new_file(body_path) as body_out:
+        # Nothing is sealed, written or sent before the final decision passes.
+        sealing = yield from _sealed_to_a_decided_key(ctx, suites, header_for,
+                                                      randomness.encapsulate)
+        key = sealing.decision.key
+        evidence = key.evidence
+        if evidence is None:  # pragma: no cover - every checker keeps its evidence
+            raise SealingKeyError("the sealing key was checked without evidence",
+                                  reason="no_evidence", step=4)
+
         def write_chunk(chunk: bytes) -> None:
             digest.update(chunk)
             body_out.write(chunk)
 
-        sealed, record = _seal_create_with(
-            _fresh_randomness(), endpoint=endpoint, model=model, plaintexts=plaintexts,
-            sealing=sealing, owner=owner, pool=pool,
-            result=ResultKeyPlan(suites[0] if external is None else external.suite, external),
-            write=write_chunk)
+        sealed = _seal_body(key, sealing.header, sealing.kem, endpoint=endpoint, model=model,
+                            plaintexts=plaintexts, seal_id=randomness.seal_id, record=record,
+                            pool=terms, write=write_chunk)
         original = os.fstat(body_out.fileno())
         job = JobFile(
             batch_id=sealed.batch_id, endpoint=endpoint, model=model, count=len(custom_ids),
             header=sealed.header, enc=sealed.enc, result_key=record,
-            epoch=EpochRef(sealing.epoch.epoch_id, sealing.epoch.result_signing_key,
-                           sealing.epoch.seal_not_after, sealing.epoch.open_not_after),
+            epoch=EpochRef(key.epoch.epoch_id, key.epoch.result_signing_key,
+                           key.epoch.seal_not_after, key.epoch.open_not_after),
             key_evidence=evidence, state="sealed", body=body_path.name,
             replaces=replaced, custom_ids=tuple(custom_ids) if keep_custom_ids else None)
         encoded = job_file_bytes(job)

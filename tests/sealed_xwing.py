@@ -5,8 +5,8 @@ Backend support varies. Where it is missing, the sealed tests check
 each X-Wing step as the SDK's refusal of X-Wing by name, and run every other
 step. CI's ``xwing`` job pins cryptography to 50.0.2 (the version the
 gateway's CI uses) and sets ``TRUSTEDROUTER_TEST_XWING=required``: there a
-missing ML-KEM-768 fails the test instead, so that every X-Wing vector is
-checked in CI.
+missing ML-KEM-768 fails the test instead, so that the X-Wing cases of every
+vector file the tests run are checked in CI.
 """
 
 from __future__ import annotations

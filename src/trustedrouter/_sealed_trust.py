@@ -23,9 +23,11 @@ them:
 The production checker below fetches the key set of check 2 and both trust
 hosts' signed list pairs over its own transport, and the verifier in
 _sealed_custody checks those pairs with a refreshed Sigstore root. Once a
-check has returned, ``decide`` makes the one final decision to seal: under
-the checker's list history lock, at a fresh reading of the clock, every rule
-that time can change is applied again to the evidence the check selected.
+check has returned, ``decide_then`` makes the one final decision to seal and
+starts the seal: under the checker's list history lock, at a fresh reading
+of the clock, every rule that time can change is applied again to the
+evidence the check selected, and the encapsulation to the epoch key follows
+under the same lock, with nothing that can wait in between.
 """
 
 from __future__ import annotations
@@ -33,27 +35,30 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import contextvars
+import functools
 import hashlib
 import hmac
 import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import weakref
 import zlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
+import httpcore
 import httpx
 
-from trustedrouter._sealed_errors import SealedFormatError, SealingKeyError
+from trustedrouter._sealed_errors import SealingKeyError
 from trustedrouter._sealed_formats import (
     canonical,
-    check_hex,
     key_id,
     suite_info,
 )
@@ -90,7 +95,9 @@ SIGSTORE_ROOT_MAX_AGE_SECONDS: Final = 12 * 3600
 SIGSTORE_REFRESH_RETRY_SECONDS: Final = 10 * 60
 TRUST_USER_AGENT: Final = "trustedrouter-python"
 
+_T = TypeVar("_T")
 _DIGEST_RE: Final = re.compile(r"\Asha256:[0-9a-f]{64}\Z", re.ASCII)
+_HEX32_RE: Final = re.compile(r"\A[0-9a-f]{32}\Z", re.ASCII)
 _HEX64_RE: Final = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 _B64URL_RE: Final = re.compile(r"\A[A-Za-z0-9_-]+\Z", re.ASCII)
 
@@ -131,15 +138,28 @@ def _refuse_constant(value: str) -> object:
     raise ValueError(f"the constant {value}")
 
 
-def _strict_object(raw: bytes, *, limit: int, step: int, reason: str, what: str
-                   ) -> dict[str, object]:
-    if len(raw) > limit:
-        raise _refuse(step, reason, f"{what} exceeds {limit} bytes")
+# What a parser gives back in place of a value it could not read. Each refusal
+# below is raised once the parser's handler has ended, so that it carries
+# neither the parser's exception nor the text that exception holds.
+_UNREADABLE: Final = object()
+
+
+def _json_value(raw: bytes) -> object:
     try:
         value: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_duplicates_refused,
                                    parse_constant=_refuse_constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
-        raise _refuse(step, reason, f"{what} is not one JSON object") from None
+        return _UNREADABLE
+    return value
+
+
+def _strict_object(raw: bytes, *, limit: int, step: int, reason: str, what: str
+                   ) -> dict[str, object]:
+    if len(raw) > limit:
+        raise _refuse(step, reason, f"{what} exceeds {limit} bytes")
+    value = _json_value(raw)
+    if value is _UNREADABLE:
+        raise _refuse(step, reason, f"{what} is not one JSON object")
     if not isinstance(value, dict):
         raise _refuse(step, reason, f"{what} is not a JSON object")
     return value
@@ -157,13 +177,21 @@ def _text(value: object, *, step: int, reason: str, what: str) -> str:
     return value
 
 
+def _b64_value(value: str) -> bytes | None:
+    if not value.isascii():
+        return None
+    try:
+        return base64.b64decode(value.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
 def _b64(value: object, *, step: int, reason: str, what: str) -> bytes:
     if not isinstance(value, str) or not value:
         raise _refuse(step, reason, f"{what} must be non-empty base64")
-    try:
-        decoded = base64.b64decode(value.encode("ascii"), validate=True)
-    except (UnicodeEncodeError, binascii.Error, ValueError):
-        raise _refuse(step, reason, f"{what} is not standard base64") from None
+    decoded = _b64_value(value)
+    if decoded is None:
+        raise _refuse(step, reason, f"{what} is not standard base64")
     if base64.b64encode(decoded).decode("ascii") != value:
         raise _refuse(step, reason, f"{what} is not canonical base64")
     return decoded
@@ -250,13 +278,17 @@ def _signing_key(value: object, what: str) -> bytes:
     return public
 
 
+def _hex_id(value: object, what: str) -> str:
+    """A 32-digit lowercase hex id of the document (check 3)."""
+    if not isinstance(value, str) or _HEX32_RE.fullmatch(value) is None:
+        raise _refuse(3, "invalid_document", f"{what} must be 32 lowercase hex digits")
+    return value
+
+
 def _epoch(value: object) -> SealingEpoch:
     if not isinstance(value, dict):
         raise _refuse(3, "invalid_document", "an epoch must be an object")
-    try:
-        epoch_id = check_hex(value.get("epoch_id"), "epoch_id", 32)
-    except SealedFormatError as exc:
-        raise _refuse(3, "invalid_document", exc.detail) from None
+    epoch_id = _hex_id(value.get("epoch_id"), "epoch_id")
     times = [_safe_int(value.get(name), step=3, reason="invalid_document", what=name)
              for name in ("created_at", "seal_not_after", "open_not_after")]
     if not times[0] < times[1] < times[2]:
@@ -268,10 +300,7 @@ def _epoch(value: object) -> SealingEpoch:
     for raw in raw_keys:
         if not isinstance(raw, dict):
             raise _refuse(3, "invalid_document", "an epoch key must be an object")
-        try:
-            kid = check_hex(raw.get("key_id"), "key_id", 32)
-        except SealedFormatError as exc:
-            raise _refuse(3, "invalid_document", exc.detail) from None
+        kid = _hex_id(raw.get("key_id"), "key_id")
         keys.append(EpochKey(kid, _text(raw.get("suite"), step=3, reason="invalid_document",
                                          what="suite"),
                              _b64(raw.get("public_key"), step=3, reason="invalid_document",
@@ -367,12 +396,9 @@ def verify_token(token: str, *, jwks: Mapping[str, object], now: int,
                  rules: TokenRules = PRODUCTION_TOKEN_RULES) -> TokenClaims:
     """Step 2: the signature first (by the key the header names, from the key
     set, never from the token), then every claim at its documented place."""
-    from trustedrouter.attestation import AttestationVerificationError, _verify_rs256
-
-    try:
-        raw = token.encode("ascii")
-    except UnicodeEncodeError:
-        raise _refuse(2, "invalid_token", "the token is not ASCII") from None
+    if not token.isascii():
+        raise _refuse(2, "invalid_token", "the token is not ASCII")
+    raw = token.encode("ascii")
     if len(raw) > MAX_TOKEN_BYTES:
         raise _refuse(2, "token_too_large", f"the token exceeds {MAX_TOKEN_BYTES} bytes")
     parts = token.split(".")
@@ -389,15 +415,23 @@ def verify_token(token: str, *, jwks: Mapping[str, object], now: int,
         raise _refuse(2, "missing_kid", "the token header must name a kid")
     _jwk_size_checked(jwks, kid)
     signature = _b64url(parts[2], reason="invalid_signature")
-    try:
-        _verify_rs256(jwks, header, f"{parts[0]}.{parts[1]}".encode("ascii"), signature)
-    except AttestationVerificationError:
-        raise _refuse(2, "invalid_signature",
-                      "the token's RS256 signature does not verify") from None
+    if not _rs256_verifies(jwks, header, f"{parts[0]}.{parts[1]}".encode("ascii"), signature):
+        raise _refuse(2, "invalid_signature", "the token's RS256 signature does not verify")
     payload = _strict_object(_b64url(parts[1], reason="invalid_token_payload"),
                              limit=MAX_TOKEN_BYTES, step=2, reason="invalid_token_payload",
                              what="the token's claims")
     return _claims(payload, now=now, rules=rules)
+
+
+def _rs256_verifies(jwks: Mapping[str, object], header: Mapping[str, object],
+                    signing_input: bytes, signature: bytes) -> bool:
+    from trustedrouter.attestation import AttestationVerificationError, _verify_rs256
+
+    try:
+        _verify_rs256(jwks, header, signing_input, signature)
+    except AttestationVerificationError:
+        return False
+    return True
 
 
 def _claims(payload: dict[str, object], *, now: int, rules: TokenRules) -> TokenClaims:
@@ -566,17 +600,29 @@ class SealDecision:
 
 def decide(checker: SealingKeyChecker, key: CheckedSealingKey, *,
            clock: Callable[[], float]) -> SealDecision:
-    """The one final decision to seal with ``key``, made after its check has
-    returned and before anything is sealed, written or sent.
+    """The one final decision to seal with ``key`` (``decide_then``, with
+    nothing after it)."""
+    return decide_then(checker, key, clock=clock, then=lambda decision: decision)
 
-    Under the checker's list history lock (``deciding``, with no network
-    there) the clock is read afresh, and every rule that time can change is
-    applied again to the evidence the check selected: the token's issue
-    time, expiry and future skew (check 2), the list's expiry and issue time
-    (check 4), and the epoch's seal window with its minute to spare (check
-    6). The checker refuses there too when the list is no longer the newest
-    it has accepted, or when the Sigstore root that verified the list is no
-    longer the one in use. The decision is made before the lock is released.
+
+def decide_then(checker: SealingKeyChecker, key: CheckedSealingKey, *,
+                clock: Callable[[], float], then: Callable[[SealDecision], _T]) -> _T:
+    """The one final decision to seal with ``key``, made after its check has
+    returned, and then ``then`` with it (a create passes the start of its
+    seal: the encapsulation to the epoch key), under one hold of the
+    checker's list history lock.
+
+    Under that lock (``deciding``, with no network there) the clock is read
+    afresh, and every rule that time can change is applied again to the
+    evidence the check selected: the token's issue time, expiry and future
+    skew (check 2), the list's expiry and issue time (check 4), and the
+    epoch's seal window with its minute to spare (check 6). The checker
+    refuses there too when the list is no longer the newest it has accepted,
+    or when the Sigstore root that verified the list is no longer the one in
+    use. ``then`` runs only once the decision has passed, before the lock is
+    released; it must not wait (no file, no network, no caller's code), so
+    that nothing that can wait comes between the last look at the evidence
+    and the seal.
     """
     with checker.deciding(key):
         now = int(clock())
@@ -587,7 +633,7 @@ def decide(checker: SealingKeyChecker, key: CheckedSealingKey, *,
             check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,
                              now=now)
         check_seal_window(key.epoch, now=now)
-        return SealDecision(key, now)
+        return then(SealDecision(key, now))
 
 
 def choose_key(document: SealingKeyDocument, *, now: int, suites: Sequence[str]
@@ -663,10 +709,10 @@ class SealingKeyChecker(Protocol):
     def check(self, envelope: bytes, *, now: int, suites: Sequence[str]) -> CheckedSealingKey: ...
 
     def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
-        """Hold this checker's list history while ``decide`` makes the final
-        decision to seal with ``key``, and refuse first where what only this
-        checker knows (the newest list it accepted, the Sigstore root it
-        uses) no longer holds for ``key``. No network."""
+        """Hold this checker's list history while ``decide_then`` makes the
+        final decision to seal with ``key`` and starts the seal, and refuse
+        first where what only this checker knows (the newest list it accepted,
+        the Sigstore root it uses) no longer holds for ``key``. No network."""
         ...
 
 
@@ -675,6 +721,9 @@ class SealingKeyChecker(Protocol):
 # Bytes as sent, beside the decoded limit: a compressed answer that decodes to
 # little is still not read without end.
 MAX_ENVELOPE_SENT_BYTES: Final = 2 * MAX_ENVELOPE_BYTES
+# What ``GET /sealing-key`` says it accepts: the content codings that
+# ``EnvelopeReader`` reads, and no other.
+ENVELOPE_ACCEPT_ENCODING: Final = "identity, gzip, deflate"
 
 
 def _within(body: bytearray, chunk: bytes, limit: int) -> bool:
@@ -686,12 +735,25 @@ def _within(body: bytearray, chunk: bytes, limit: int) -> bool:
     return True
 
 
+def _decompressed(decoder: zlib._Decompress, data: bytes, limit: int) -> bytes | None:
+    """At most ``limit`` bytes decoded from ``data``, or None where it does not decode."""
+    try:
+        return decoder.decompress(data, limit)
+    except zlib.error:
+        return None
+
+
 class EnvelopeReader:
     """Check 1's reading of a 200 answer to ``GET /sealing-key``, a chunk at a
     time as it arrives: decoded from its content coding (identity, gzip or
     deflate), and refused at the first chunk that would take it past 1 MiB
     decoded (or 2 MiB as sent), or that does not decode. A refusal names the
-    rule only, nothing of the answer."""
+    rule only, nothing of the answer.
+
+    A response that was read whole before the SDK reads it (a mock
+    transport's, or one whose body a response hook of a client passed in read
+    first) comes decoded: then only the decoded limit can be checked, and the
+    limit as sent cannot."""
 
     def __init__(self, content_encoding: str | None = None) -> None:
         coding = (content_encoding or "identity").strip().lower()
@@ -720,11 +782,10 @@ class EnvelopeReader:
         while data:
             if decoder.eof:
                 raise _refuse(1, "invalid_envelope", "the answer does not decode")
-            try:
-                # At most one byte past what is left: enough to know it is too much.
-                out = decoder.decompress(data, MAX_ENVELOPE_BYTES - len(self._body) + 1)
-            except zlib.error:
-                raise _refuse(1, "invalid_envelope", "the answer does not decode") from None
+            # At most one byte past what is left: enough to know it is too much.
+            out = _decompressed(decoder, data, MAX_ENVELOPE_BYTES - len(self._body) + 1)
+            if out is None:
+                raise _refuse(1, "invalid_envelope", "the answer does not decode")
             self._take(out)
             data = decoder.unconsumed_tail or decoder.unused_data
 
@@ -746,9 +807,19 @@ class EnvelopeReader:
 
 # --- the trust fetches ------------------------------------------------------------------------
 
-# How often, at the least, a fetch's watchdog looks at the clock.
-_WATCH_SECONDS: Final = 0.05
-_CONNECTED: Final = ("connection.connect_tcp.complete", "connection.start_tls.complete")
+# The longest a fetch waits on its connection at once: between two waits it
+# looks at its deadline, and at whether its call was stopped.
+_WAIT_SECONDS: Final = 0.05
+_LEAST_WAIT_SECONDS: Final = 0.001
+# Name lookups that may run at once. A lookup cannot be interrupted: one that
+# a fetch stopped waiting for runs on by itself until the resolver ends it.
+_MAX_LOOKUPS: Final = 8
+_lookups = threading.BoundedSemaphore(_MAX_LOOKUPS)
+_STOP: Final[contextvars.ContextVar[threading.Event | None]] = contextvars.ContextVar(
+    "trustedrouter_trust_stop", default=None)
+_FETCHING: Final[contextvars.ContextVar[_Deadline | None]] = contextvars.ContextVar(
+    "trustedrouter_trust_fetch", default=None)
+_AddressInfo = tuple[socket.AddressFamily, socket.SocketKind, int, str, Any]
 
 
 class _Unanswered(Exception):
@@ -757,96 +828,252 @@ class _Unanswered(Exception):
     carries no other exception either."""
 
 
+class CheckStopped(Exception):
+    """A check that stopped because its call was cancelled (``stopping_on``)."""
+
+
+@contextlib.contextmanager
+def stopping_on(stop: threading.Event) -> Iterator[None]:
+    """Make the checks run in this context stop once ``stop`` is set: a fetch
+    under way ends at its next wait (one on its connection lasts at most
+    50 ms; a connect or a write under way first ends, within the fetch's
+    deadline), and no later fetch or Sigstore refresh starts. The async
+    client sets it when its call is cancelled, and waits for the check to
+    end."""
+    token = _STOP.set(stop)
+    try:
+        yield
+    finally:
+        _STOP.reset(token)
+
+
+def _go_on() -> None:
+    """Raise ``CheckStopped`` once this context's stop is set."""
+    stop = _STOP.get()
+    if stop is not None and stop.is_set():
+        raise CheckStopped
+
+
 # What a fetch can raise while the response is handled: a transport failure,
 # and a URL, header or body that cannot be read (httpx builds the next
 # request of a redirect even when it follows none).
 _FETCH_FAILURES: Final = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
-                          OSError)
+                          OSError, httpcore.TimeoutException, httpcore.NetworkError,
+                          httpcore.ProtocolError)
 
 
 class _Deadline:
     """One trust fetch's 10 seconds by ``clock``, from its start through the
-    end of the body: connection, headers, framing and body.
+    end of the body, in every stage: the name lookup, each address tried, the
+    TLS handshake, the request and every read.
 
-    The request's own timeouts start at the time that remains. The fetch looks
-    at the clock once the headers are in, at each chunk and when the body is
-    complete; meanwhile a watchdog thread looks at it at least every 50 ms
-    and, once the time is up, shuts down each connection the request's trace
-    reported, so that no wait on it outlasts the deadline. A response that
-    completes after the time is up is not used."""
+    The checker's transport (``_TrustTransport``) never waits on its
+    connection for more than 50 ms at once, and looks at the deadline between
+    two waits; a connect or a write waits at most the time that remains. The
+    name lookup, which cannot be interrupted, runs on a helper thread that the
+    fetch stops waiting for at the deadline, and its result is dropped. The
+    request's own timeouts start at the time that remains, and the fetch
+    looks at the clock once the headers are in, at each chunk and when the
+    body is complete: a response that completes after the time is up is not
+    used. A fetch also ends at its call's stop (``stopping_on``)."""
 
-    def __init__(self, clock: Callable[[], float]) -> None:
+    def __init__(self, clock: Callable[[], float], stop: threading.Event | None = None) -> None:
         self._clock = clock
         self._end = clock() + TRUST_FETCH_SECONDS
-        self._lock = threading.Lock()
-        self._sockets: list[socket.socket] = []
-        self._expired = False
-        self._done = threading.Event()
-        self._watchdog = threading.Thread(target=self._watch, name="trustedrouter-trust-fetch",
-                                          daemon=True)
+        self._stop = stop
+        self._token: contextvars.Token[_Deadline | None] | None = None
 
     def __enter__(self) -> _Deadline:
-        self._watchdog.start()
+        self._token = _FETCHING.set(self)
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self._done.set()
-        self._watchdog.join()
+        if self._token is not None:
+            _FETCHING.reset(self._token)
 
     def timeout(self) -> httpx.Timeout:
         return httpx.Timeout(max(self._end - self._clock(), 0.0))
 
     def check(self) -> None:
-        """Give the fetch up once its time is up."""
-        if self._expired or self._clock() > self._end:
+        """Give the fetch up once its time is up, or its call was stopped."""
+        if (self._stop is not None and self._stop.is_set()) or self._clock() > self._end:
             raise _Unanswered
 
-    def trace(self, event: str, info: Mapping[str, object]) -> None:
-        """httpcore's request trace: keep the socket of each connection made."""
-        if event not in _CONNECTED:
-            return
-        extra = getattr(info.get("return_value"), "get_extra_info", None)
-        sock = extra("socket") if callable(extra) else None
-        if not isinstance(sock, socket.socket):
-            return
-        with self._lock:
-            self._sockets.append(sock)
-            if self._expired:
-                _shut(sock)
+    def left(self) -> float:
+        """The time that remains, for a wait that is not cut short."""
+        self.check()
+        return max(self._end - self._clock(), _LEAST_WAIT_SECONDS)
 
-    def _watch(self) -> None:
-        while not self._done.wait(max(min(self._end - self._clock(), _WATCH_SECONDS), 0.001)):
-            if self._clock() > self._end:
-                with self._lock:
-                    self._expired = True
-                    for sock in self._sockets:
-                        _shut(sock)
-                return
+    def wait(self) -> float:
+        """How long the next wait on the connection may last."""
+        return min(self.left(), _WAIT_SECONDS)
 
 
-def _shut(sock: socket.socket) -> None:
-    """End every wait on ``sock`` in the thread that reads it. The base class's
-    shutdown, so that a TLS socket keeps its state for the reader to fail on."""
-    with contextlib.suppress(OSError):
-        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+def _looked_up(lookup: Callable[[], list[_AddressInfo]], deadline: _Deadline
+               ) -> list[_AddressInfo]:
+    """``lookup()``, a name lookup, on a helper thread that the fetch waits
+    for until its deadline. A lookup cannot be interrupted: one still running
+    then runs on by itself, and its result is dropped with it. At most
+    ``_MAX_LOOKUPS`` run at once; past that a fetch gets no answer."""
+    deadline.check()
+    lookups = _lookups  # the one a forked child replaces is not the one taken here
+    if not lookups.acquire(blocking=False):
+        raise _Unanswered
+    found: list[list[_AddressInfo]] = []
+    done = threading.Event()
+
+    def run() -> None:
+        addresses: list[_AddressInfo] = []
+        try:
+            addresses = lookup()
+        except Exception:  # noqa: BLE001 -- A failed lookup gives no address, and no detail.
+            addresses = []
+        finally:
+            found.append(addresses)
+            done.set()
+            lookups.release()
+
+    thread = threading.Thread(target=run, name="trustedrouter-trust-lookup", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        lookups.release()
+        raise
+    while not done.is_set():
+        done.wait(deadline.wait())
+    thread.join()
+    return found[0]
+
+
+class _Connection(httpcore.NetworkStream):
+    """One trust fetch's connection, under httpcore's HTTP/1.1: every wait on
+    it as its ``_Deadline`` says."""
+
+    def __init__(self, sock: socket.socket, deadline: _Deadline) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def start_tls(self, ssl_context: ssl.SSLContext, server_hostname: str | None = None,
+                  timeout: float | None = None) -> httpcore.NetworkStream:
+        tls = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname,
+                                      do_handshake_on_connect=False)
+        self._sock = tls
+        self._sliced(tls.do_handshake)
+        return self
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._sliced(functools.partial(self._sock.recv, max_bytes))
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if buffer:
+            self._sock.settimeout(self._deadline.left())
+            self._sock.sendall(buffer)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def _sliced(self, wait: Callable[[], _T]) -> _T:
+        """``wait()``, in waits of at most 50 ms with the deadline looked at
+        before each: one that times out is taken up again where it was."""
+        while True:
+            self._sock.settimeout(self._deadline.wait())
+            try:
+                return wait()
+            except TimeoutError:
+                continue
+
+
+class _TrustBody(httpx.SyncByteStream):
+    def __init__(self, response: httpcore.Response, connection: _Connection) -> None:
+        self._response = response
+        self._connection = connection
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._response.iter_stream()
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        finally:
+            self._connection.close()
+
+
+class _TrustTransport(httpx.BaseTransport):
+    """The production checker's transport for the evidence of checks 2 and 4:
+    HTTP/1.1 over TLS, verified with httpx's own CA bundle (never one the
+    environment names), on a new connection for each request, closed with
+    its response; every stage of it within its fetch's deadline
+    (``_Deadline``). It makes a request only inside ``_fetch``."""
+
+    def __init__(self, ssl_context: ssl.SSLContext | None = None) -> None:
+        self._ssl_context = (httpx.create_ssl_context(trust_env=False) if ssl_context is None
+                             else ssl_context)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        deadline = _FETCHING.get()
+        url = request.url
+        if deadline is None or url.scheme != "https":
+            raise httpx.UnsupportedProtocol("a trust fetch is made over HTTPS, in its deadline",
+                                            request=request)
+        host, port = url.raw_host.decode("ascii"), url.port or 443
+        connection = _Connection(self._connected(host, port, deadline), deadline)
+        try:
+            connection.start_tls(self._ssl_context, host)
+            http = httpcore.HTTP11Connection(httpcore.Origin(b"https", url.raw_host, port),
+                                             connection)
+            response = http.handle_request(httpcore.Request(
+                request.method,
+                httpcore.URL(scheme=b"https", host=url.raw_host, port=port, target=url.raw_path),
+                headers=request.headers.raw, content=request.content,
+                extensions=request.extensions))
+        except BaseException:
+            connection.close()
+            raise
+        return httpx.Response(response.status, headers=response.headers,
+                              stream=_TrustBody(response, connection))
+
+    def _connected(self, host: str, port: int, deadline: _Deadline) -> socket.socket:
+        """A socket connected to one of ``host``'s addresses, each tried in
+        turn with the time that remains."""
+        for family, kind, proto, _, address in _looked_up(
+                functools.partial(self._lookup, host, port), deadline):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(deadline.left())
+                self._connect(sock, address)
+            except OSError:
+                sock.close()
+                continue
+            except BaseException:
+                sock.close()
+                raise
+            return sock
+        raise _Unanswered
+
+    def _lookup(self, host: str, port: int) -> list[_AddressInfo]:
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+    def _connect(self, sock: socket.socket, address: Any) -> None:
+        sock.connect(address)
 
 
 def trust_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
-    """The production checker's own client for the evidence of checks 2 and 4.
+    """The production checker's own client for the evidence of checks 2 and 4
+    (Google's key set and the two trust hosts), on its own transport
+    (``_TrustTransport``).
 
     It takes nothing from the environment (``trust_env=False``: no CA bundle,
     no proxy), follows no redirect, keeps no cookie and sends no credential
     and none of the SDK's headers: a plain user agent, and ``identity`` as
     the only encoding it takes, so that a size limit counts the bytes sent.
     It keeps no connection open between fetches: each fetch makes its own,
-    which its deadline can shut down.
+    within its own deadline.
     """
     return httpx.Client(
-        transport=transport,
+        transport=_TrustTransport() if transport is None else transport,
         trust_env=False,
         follow_redirects=False,
         timeout=httpx.Timeout(TRUST_FETCH_SECONDS),
-        limits=httpx.Limits(max_keepalive_connections=0),
         cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
         headers={
             "user-agent": TRUST_USER_AGENT,
@@ -861,11 +1088,12 @@ def _fetch(client: httpx.Client, url: str, *, limit: int, clock: Callable[[], fl
     seconds from the start of the fetch through the end of the body
     (``_Deadline``). The body is read as a stream and given up at the chunk
     that would take it past ``limit`` bytes, before that chunk is copied.
-    Whatever goes wrong is ``_Unanswered``, with nothing of the response."""
-    with _Deadline(clock) as deadline:
+    Whatever goes wrong is ``_Unanswered``, with nothing of the response. A
+    fetch whose call was stopped sends nothing."""
+    with _Deadline(clock, _STOP.get()) as deadline:
+        deadline.check()
         try:
-            with client.stream("GET", url, timeout=deadline.timeout(),
-                               extensions={"trace": deadline.trace}) as response:
+            with client.stream("GET", url, timeout=deadline.timeout()) as response:
                 deadline.check()
                 encoding = response.headers.get("content-encoding", "identity").strip().lower()
                 if response.status_code != 200 or encoding != "identity":
@@ -883,15 +1111,23 @@ def _fetch(client: httpx.Client, url: str, *, limit: int, clock: Callable[[], fl
     raise _Unanswered
 
 
+def _fetched(client: httpx.Client, url: str, *, limit: int, clock: Callable[[], float]
+             ) -> bytes | None:
+    """``_fetch``, or None where the fetch was not answered."""
+    try:
+        return _fetch(client, url, limit=limit, clock=clock)
+    except _Unanswered:
+        return None
+
+
 def _key_set(client: httpx.Client, clock: Callable[[], float]) -> dict[str, object]:
     """Check 2's key set, from Google's address for the Confidential Space signer."""
     from trustedrouter.attestation import GCP_JWKS_URI
 
-    try:
-        raw = _fetch(client, GCP_JWKS_URI, limit=MAX_KEY_SET_BYTES, clock=clock)
-    except _Unanswered:
+    raw = _fetched(client, GCP_JWKS_URI, limit=MAX_KEY_SET_BYTES, clock=clock)
+    if raw is None:
         raise _refuse(2, "attestation_keys_unavailable",
-                      "the attestation key set could not be fetched") from None
+                      "the attestation key set could not be fetched")
     keys = _strict_object(raw, limit=MAX_KEY_SET_BYTES, step=2,
                           reason="attestation_keys_unavailable", what="the attestation key set")
     if not isinstance(keys.get("keys"), list):
@@ -905,18 +1141,22 @@ class ProductionSealingKeyChecker:
     ``check`` reads the answer's form first (check 1), then fetches Google's
     key set for the attestation token and the custody list and its bundle
     from each trust host (primary, then mirror), through its own client
-    (``trust_client``), never the caller's or the SDK's API client. A host
-    whose list or bundle cannot be fetched supplies no pair, and neither host
-    can vouch for a list: each is checked against its own bundle. The
-    Sigstore root is refreshed through sigstore-python's TUF update when the
-    checker first needs it, and again once the last refresh is 12 hours old
-    by the wall clock (or the clock has gone back). A refresh that fails
-    keeps the root in use (until one succeeds, the root packaged with
-    sigstore) and is tried again at the first need 10 minutes or more after
-    it ended. ``deciding`` holds the list history for the final decision to
-    seal (``decide``). The async client runs ``check`` on a worker thread.
-    In a forked child the checker starts with new locks and a new client,
-    and keeps the list history.
+    (``trust_client``), never the caller's or the SDK's API client; each of
+    those fetches has 10 seconds in all, from its name lookup to the end of
+    its body (``_Deadline``). A host whose list or bundle cannot be fetched
+    supplies no pair, and neither host can vouch for a list: each is checked
+    against its own bundle. The Sigstore root is refreshed through
+    sigstore-python's own TUF update, on its own transport and timeouts: at
+    the first check, and again at the first check once the last refresh is
+    12 hours old by the wall clock (or the clock has gone back). A refresh
+    that fails keeps the root in use (until one succeeds, the root packaged
+    with sigstore) and is due again at the first check 10 minutes or more
+    after it ended. ``deciding`` holds the list history for the final
+    decision to seal and the encapsulation that follows it
+    (``decide_then``). The async client runs ``check`` on a worker thread
+    and stops it when its call is cancelled (``stopping_on``). In a forked
+    child the checker starts with new locks and a new client, and keeps the
+    list history.
     """
 
     def __init__(
@@ -934,8 +1174,9 @@ class ProductionSealingKeyChecker:
         self._client: httpx.Client | None = None
         self._client_lock = threading.Lock()
         self._offline: OfflineVerifier | None = None
-        self._attempted_at: float | None = None
-        self._failed = False
+        # When the last refresh ended, and whether it failed: one value, put
+        # in place after the root it gave (``_verifier``).
+        self._schedule: tuple[float, bool] | None = None
         self._root_lock = threading.Lock()
         _reset_in_forked_children(self)
 
@@ -973,34 +1214,44 @@ class ProductionSealingKeyChecker:
         from trustedrouter._sealed_custody import OfflineVerifier, refreshed
 
         with self._root_lock:
-            root: Verifier | None = None
-            if self._refresh_due():
-                try:
-                    root = (self._refresh or refreshed)()
-                except Exception:  # noqa: BLE001 -- No network, a read-only home, a TUF error.
-                    root = None  # A failed refresh keeps the root in use.
-                # The attempt's end and outcome, before any root is loaded.
-                self._attempted_at, self._failed = self._clock(), root is None
-                if self._offline is not None:
-                    if root is None:
-                        self._offline.update_failed()
-                    else:
-                        self._offline.use(root)
-            if self._offline is None:
-                # Until a refresh succeeds, the packaged root (which may fail to load).
-                self._offline = OfflineVerifier(root, update_failed=self._failed)
+            if not self._refresh_due():
+                if self._offline is None:
+                    # Until a refresh succeeds, the packaged root (which may fail to load).
+                    failed = self._schedule is not None and self._schedule[1]
+                    self._offline = OfflineVerifier(None, update_failed=failed)
+                return self._offline
+            _go_on()  # a stopped check starts no refresh
+            root: Verifier | None
+            try:
+                root = (self._refresh or refreshed)()
+            except Exception:  # noqa: BLE001 -- No network, a read-only home, a TUF error.
+                root = None  # A failed refresh keeps the root in use.
+            ended = (self._clock(), root is None)
+            try:
+                # The root in place first, then the schedule, in one value: a
+                # child forked in between keeps its root and the refresh due.
+                if self._offline is None:
+                    self._offline = OfflineVerifier(root, update_failed=root is None)
+                elif root is None:
+                    self._offline.update_failed()
+                else:
+                    self._offline.use(root)
+            finally:
+                # The attempt counts even when no root could be loaded.
+                self._schedule = ended
             return self._offline
 
     def _refresh_due(self) -> bool:
         """Never tried; the clock has gone back since the last attempt; 10
         minutes or more after one that failed; 12 hours or more after one
         that succeeded."""
-        if self._attempted_at is None:
+        if self._schedule is None:
             return True
-        elapsed = self._clock() - self._attempted_at
+        attempted_at, failed = self._schedule
+        elapsed = self._clock() - attempted_at
         if elapsed < 0:
             return True
-        if self._failed:
+        if failed:
             return elapsed >= SIGSTORE_REFRESH_RETRY_SECONDS
         return elapsed >= SIGSTORE_ROOT_MAX_AGE_SECONDS
 
@@ -1026,6 +1277,17 @@ def _reset_in_forked_children(checker: ProductionSealingKeyChecker) -> None:
             alive._reset_after_fork()
 
     os.register_at_fork(after_in_child=reset)
+
+
+def _new_lookups() -> None:
+    """In a forked child: a new count of lookups (the parent's helper threads
+    are not the child's)."""
+    global _lookups
+    _lookups = threading.BoundedSemaphore(_MAX_LOOKUPS)
+
+
+if hasattr(os, "register_at_fork"):  # pragma: no branch - not on Windows
+    os.register_at_fork(after_in_child=_new_lookups)
 
 
 _SHARED_CHECKER = ProductionSealingKeyChecker()

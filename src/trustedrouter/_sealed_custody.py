@@ -49,13 +49,22 @@ class Pair:
     bundle: bytes
 
 
-def _sigstore() -> tuple[type[TrustedRoot], type[Verifier]]:
+def _sigstore_classes() -> tuple[type[TrustedRoot], type[Verifier]] | None:
     try:
         from sigstore.models import TrustedRoot
         from sigstore.verify import Verifier
     except ImportError:
-        raise trust._refuse(4, "sigstore_missing", "install trustedrouter[sealed]") from None
+        return None
     return TrustedRoot, Verifier
+
+
+def _sigstore() -> tuple[type[TrustedRoot], type[Verifier]]:
+    # Each refusal of this module is raised once the handler of what failed
+    # has ended, so that it carries no library exception (nor its text).
+    classes = _sigstore_classes()
+    if classes is None:
+        raise trust._refuse(4, "sigstore_missing", "install trustedrouter[sealed]")
+    return classes
 
 
 def require_sigstore() -> None:
@@ -83,18 +92,24 @@ def refreshed() -> Verifier:
     return verifier_class.production(offline=False)
 
 
-def _embedded() -> Verifier:
-    # The pinned library's offline TUF mode accepts an unverified local cache.
-    # For detached checks use only the root shipped in that distribution.
-    root_class, verifier_class = _sigstore()
+def _packaged_verifier(root_class: type[TrustedRoot], verifier_class: type[Verifier]
+                       ) -> Verifier | None:
     try:
         root = _packaged("trusted_root.json")
         with resources.as_file(root) as path:
             return verifier_class(trusted_root=root_class.from_file(str(path)))
     except Exception:  # noqa: BLE001 -- No root or parser details cross the SDK boundary.
+        return None
+
+
+def _embedded() -> Verifier:
+    # The pinned library's offline TUF mode accepts an unverified local cache.
+    # For detached checks use only the root shipped in that distribution.
+    verifier = _packaged_verifier(*_sigstore())
+    if verifier is None:
         raise trust._refuse(
-            4, "sigstore_root_unavailable", "the packaged Sigstore root could not be loaded"
-        ) from None
+            4, "sigstore_root_unavailable", "the packaged Sigstore root could not be loaded")
+    return verifier
 
 
 def fetch_pair(client: httpx.Client, host: str, clock: Callable[[], float]) -> Pair | None:
@@ -181,27 +196,32 @@ class _Root:
         return ""
 
 
-def _verify(root: _Root, pair: Pair) -> int:
-    if type(pair.raw) is not bytes or not 0 < len(pair.raw) <= trust.MAX_CUSTODY_LIST_BYTES:
-        raise trust._refuse(4, "invalid_custody_list", "the list must fit in 16 KiB")
-    if type(pair.bundle) is not bytes:
-        raise trust._refuse(4, "invalid_custody_bundle", "expected immutable bytes")
-    at, encoded = _read_bundle(pair.bundle)
+def _verified_bundle(root: _Root, raw: bytes, encoded: bytes) -> bytes | None:
+    """The bundle as Sigstore verified it for ``raw``, or None."""
     try:
         from sigstore.models import Bundle
         from sigstore.verify.policy import Identity
 
         proof = Bundle.from_json(encoded)
         root.verifier.verify_artifact(
-            input_=pair.raw, bundle=proof, policy=Identity(identity=SIGNER, issuer=ISSUER)
+            input_=raw, bundle=proof, policy=Identity(identity=SIGNER, issuer=ISSUER)
         )
         # Bind the parser's time to the exact model verified by Sigstore.
         # Its v1 Rekor check verifies the signed time only with an inclusion promise.
-        serialized = proof.to_json().encode()
+        return proof.to_json().encode()
     except Exception:  # noqa: BLE001 -- Refuse every library failure without echoing input.
-        raise trust._refuse(
-            4, "custody_signature_invalid", "the signed list could not be verified"
-        ) from None
+        return None
+
+
+def _verify(root: _Root, pair: Pair) -> int:
+    if type(pair.raw) is not bytes or not 0 < len(pair.raw) <= trust.MAX_CUSTODY_LIST_BYTES:
+        raise trust._refuse(4, "invalid_custody_list", "the list must fit in 16 KiB")
+    if type(pair.bundle) is not bytes:
+        raise trust._refuse(4, "invalid_custody_bundle", "expected immutable bytes")
+    at, encoded = _read_bundle(pair.bundle)
+    serialized = _verified_bundle(root, pair.raw, encoded)
+    if serialized is None:
+        raise trust._refuse(4, "custody_signature_invalid", "the signed list could not be verified")
     verified, _ = _read_bundle(serialized)
     if verified != at:
         raise trust._refuse(4, "invalid_custody_bundle", "inconsistent signed log time")
@@ -281,12 +301,20 @@ class OfflineVerifier:
             elif candidate.issued_at == best[0].issued_at and pair.raw != best[1].raw:
                 raise trust._refuse(4, "custody_list_conflict", "the mirrors disagree at one time")
         if best is None:
-            note = root.note() if unverified else ""
+            note = self._note(root) if unverified else ""
             if note:
                 raise SealingKeyError(str(failure) + note, reason=failure.reason,
                                       step=failure.step)
             raise failure
         return best
+
+    def _note(self, root: _Root) -> str:
+        """What a refusal adds about ``root``: from its latest record while it
+        is still the root in use, so that an update that failed meanwhile is
+        named."""
+        with self._lock:
+            current = self._root
+        return (current if current.generation == root.generation else root).note()
 
     def check(
         self,

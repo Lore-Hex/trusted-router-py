@@ -3,46 +3,54 @@
 ## Unreleased
 
 - `client.batches` (sync and async): batches, sealed by default, as a preview.
-  `create` checks the sealing key, seals every request on this machine to a key
-  held only in attested enclaves, writes a sealed job file and the sealed body
-  before it sends the batch, and accepts the batch only on a receipt signed by
-  the key's epoch. `refresh`, `wait` and `results` check the receipt, the
-  signed summary and every signed answer before showing anything. A finished
+  `create` checks the sealing key, seals every request on this machine to it
+  (when its attestation token was minted, an enclave running an image on the
+  signed custody list held its private half), writes a sealed job file and the
+  sealed body before it sends the batch, and accepts the batch only on a receipt
+  signed by the key's epoch. `refresh`, `wait` and `results` check the receipt,
+  the signed summary and every signed answer before showing anything. A finished
   sealed batch is served for 28 days after it ends. `partial_results` and
   `delete` are for gateway releases that offer them; today the gateway offers
   neither, and both raise `SealedBatchReadError`. A create whose outcome is not
-  known is sent again byte for byte; the SDK never seals the same requests
-  twice by itself. `create_unsealed`,
-  `retrieve_unsealed` and `delete_unsealed` keep today's unsealed batches.
+  known is sent again byte for byte; the SDK never seals the same requests twice
+  by itself. `create_unsealed`, `retrieve_unsealed` and `delete_unsealed` keep
+  today's unsealed batches.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
   and Sigstore verification of signed custody lists. X-Wing also requires
-  backend support for ML-KEM-768. A new `create` reads the `/sealing-key`
-  answer as it arrives (at most 1 MiB once decoded), gets the attestation key
-  set from Google, and asks both trust hosts for their custody list and its
-  Sigstore bundle. These fetches use an HTTP client of its own (no proxy, CA
-  bundle or credential from the environment; 10 seconds per fetch, through the
-  end of its body). It needs one host's list to verify against that host's own
-  bundle, under a Sigstore root refreshed through sigstore-python's TUF update
-  every 12 hours, or 10 minutes after a failed refresh (the packaged root until
-  a refresh succeeds). Just before it seals, it checks the token's and the
-  list's times, the newest list, the Sigstore root and the seal window again
-  at a fresh reading of the clock, and runs the key step once more if they no
-  longer hold. It refuses to seal (`SealingKeyError`) unless every check
-  passes. Sending a stored body again does not fetch or check the key again.
-  Until the gateway accepts sealed creates, it answers one as an unknown field
+  backend support for ML-KEM-768. A new `create` reads the `/sealing-key` answer
+  as it arrives (at most 2 MiB as sent and 1 MiB once decoded, asking only for
+  identity, gzip or deflate), gets the attestation key set from Google, and asks
+  both trust hosts for their custody list and its Sigstore bundle. The fetches
+  from Google and the trust hosts use an HTTP client of their own (no proxy, CA
+  bundle or credential from the environment; 10 seconds per fetch in all, from
+  the name lookup to the end of its body). It needs one host's list to verify
+  against that host's own bundle, under a Sigstore root from sigstore-python's
+  TUF update, which is due 12 hours after a refresh that succeeded or 10 minutes
+  after one that failed and runs at the next check (the packaged root until a
+  refresh succeeds). It prepares the body file, the randomness and the result
+  key before the key's `GET`; once the checks pass, it checks the token's and
+  the list's times, the newest list, the Sigstore root and the seal window again
+  at a fresh reading of the clock and encapsulates to the epoch's key in one
+  hold of a lock, and runs the key step once more if they no longer hold. It
+  refuses to seal (`SealingKeyError`) unless every check passes. Sending a
+  stored body again does not fetch or check the key again. Until the gateway
+  accepts sealed creates, it answers one as an unknown field
   (`SealedBatchesNotTakenError` on a body's first sending; after an attempt
   whose answer was lost, `SealedCreateUncertainError`, since another instance
   may have taken it).
 - The job file and the sealed body are written readable by their owner only
   (mode 0600) on Linux and macOS. Windows does not keep that mode: keep them in
   a folder only you can read.
-- The shared sealed batch test vectors of the gateway repository are copied
-  into `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py`
-  from a commit of the gateway repository (never its working tree), and the
-  check fails when the copy is stale. A CI job runs the sealed tests with
-  cryptography 50.0.2 and checks every X-Wing vector.
+- The shared sealed batch test vectors of the gateway repository are copied into
+  `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py` from a
+  commit of the gateway repository (never its working tree), and the check fails
+  when the copy is stale. A CI job runs the sealed tests with cryptography
+  50.0.2, which checks the X-Wing cases of every vector file the tests run; the
+  command-line tool's `create --dry-run` cases (two of them X-Wing) and the
+  accumulated ML-KEM-768 vector are not run. Another runs the sealing-key
+  checker's tests on Linux, macOS and Windows.
 
 ## 0.12.0
 

@@ -503,10 +503,14 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 ## Batches: sealed by default (preview)
 
 A batch created sealed says `sealed: true`: its answers are sealed to the
-customer. Each request is encrypted on your machine to a key that exists only
-inside attested gateway enclaves, and each answer comes back encrypted to a
-result key that the SDK made on your machine and never sent, and signed by the
-key's epoch. Unsealed batches (below) are unchanged.
+customer. Each request is encrypted on your machine to the gateway's sealing
+key. The checks below establish that when the key's attestation token was
+minted, an enclave running an image on the signed custody list held the key's
+private half. Each answer comes back signed by the key's epoch and encrypted
+to a result key: one the SDK makes on your machine, or one you pass in as
+`result_key=` and keep elsewhere. Its public half goes to the gateway in the
+batch's header; its private half is never sent. Unsealed batches (below) are
+unchanged.
 
 ```python
 def run_a_sealed_batch(client: TrustedRouter) -> None:
@@ -525,13 +529,15 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
 (`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key
-and the evidence for it are fetched earlier). It holds the result key's private
-seed in the clear: whoever has the file can read the answers, and without it
-nobody can. Keep it where your secrets live; the SDK never prints the seed and
-never puts it in an error or a log line. On Linux and macOS both files are
-readable by you only (mode 0600). Windows does not keep that mode: there they
-take the access rules of their folder, so keep them in a folder only you can
-read.
+and the evidence for it are fetched earlier). For a result key the SDK made, it
+holds the key's private seed in the clear: whoever has the file can read the
+answers, and without it nobody can. Keep it where your secrets live; the SDK
+never prints the seed and never puts it in an error or a log line. For a key
+you pass in as `result_key=`, the job file keeps only its name and public
+half, and whoever holds its private half can read the answers. On Linux and
+macOS both files are readable by you only (mode 0600). Windows does not keep
+that mode: there they take the access rules of their folder, so keep them in a
+folder only you can read.
 
 Nothing is shown before it verifies: the receipt, the signed final summary and
 every answer. A create whose outcome is not known (no answer, a `5xx`, an
@@ -563,12 +569,15 @@ cryptographic backend.
 A new `create` (one that seals) gets the sealing key from the API host and
 checks it before it seals anything:
 
-1. The answer of `GET /sealing-key`, read as it arrives: at most 1 MiB once
-   decoded (identity, gzip or deflate). A status other than 200 is refused
-   with its number alone.
+1. The answer of `GET /sealing-key`, read as it arrives: at most 2 MiB as
+   sent and 1 MiB once decoded. The `GET` asks only for the codings this
+   check reads (identity, gzip or deflate). A status other than 200 is
+   refused with its number alone. If a client you pass in reads the body
+   before the SDK does (a response hook, say), the size as sent can no
+   longer be checked; the decoded limit still applies.
 2. The attestation token, with Google's key set, fetched from Google.
-3. The token's binding of the key document. The token shows that an enclave
-   held the key when the token was minted.
+3. The token's binding of the key document. The token shows that the enclave
+   it attests held the key's private half when the token was minted.
 4. A custody list. Both trust hosts (`trust.trustedrouter.com` and its mirror
    `trust.quill.lorehex.co`) are asked for their list and its Sigstore
    bundle. At least one host's list must verify against that same host's
@@ -576,30 +585,49 @@ checks it before it seals anything:
 5. The list authorizes the image that the token attests.
 6. The epoch's seal window, with a minute to spare.
 
-Just before it seals, `create` decides once more, at a fresh reading of the
-clock. The token and the list must still be within their times. The list must
-still be the newest this process has accepted, and the Sigstore root that
-verified it must still be the one in use. The seal window must still have its
-minute to spare. If any of these no longer holds, the key step runs once more
-from the `GET`, and only once.
+Together, checks 3 and 5 establish that when the token was minted, an enclave
+running an image on the list held the key's private half.
+
+`create` prepares everything that can wait before the `GET`: it opens the body
+file, draws the randomness, makes or reads the result key and serializes the
+requests. Once the checks pass, it decides once more, at a fresh reading of
+the clock, and encapsulates to the epoch's key in the same hold of a lock,
+with nothing that can wait in between. The token and the list must still be
+within their times. The list must still be the newest this process has
+accepted, and the Sigstore root that verified it must still be the one in use.
+The seal window must still have its minute to spare. If any of these no longer
+holds, nothing has been sealed, and the key step runs once more from the
+`GET`, and only once. The body is sealed and written once the decision has
+passed and the lock is released.
 
 The Sigstore root comes from sigstore-python's own TUF update, which has its
-own HTTP client and cache. The root is refreshed every 12 hours, and 10
-minutes after a refresh that failed. Until a refresh succeeds, the root
-packaged with sigstore is used. When a list does not verify under a root that
-may be outdated, the refusal says so.
+own HTTP client and cache. A refresh is due 12 hours after one that
+succeeded, or 10 minutes after one that failed, and runs at the next check
+once it is due. Until a refresh succeeds, the root packaged with sigstore is
+used. When a list does not verify under a root that may be outdated, the
+refusal says so.
 
-The key set, the lists and their bundles are fetched with an HTTP client of
-their own. It takes no proxy or CA bundle from the environment, follows no
-redirect, sends no credential or cookie, and keeps no connection open between
-fetches. Each fetch has 10 seconds from its start to the end of its body. The
-async client runs the check on a worker thread. In a forked process the
-checker opens its own connections and keeps the newest list it had accepted.
+Google's key set and the trust hosts' lists and bundles are fetched with an
+HTTP client of their own (the `GET /sealing-key` goes through your client, and
+the TUF update through sigstore-python's). That client takes no proxy or CA
+bundle from the environment, follows no redirect, sends no credential or
+cookie, and keeps no connection open between fetches. Each of its fetches has
+10 seconds in all, from the name lookup, through each address tried and the TLS
+handshake, to the end of the body. A name lookup cannot be interrupted, so it
+runs on a helper thread that the fetch stops waiting for at its deadline, and a
+late answer is dropped; at most eight run at once, and past that a fetch gets
+no answer. The async client runs the readiness check, the key checks and the
+final decision on worker threads. When the call is cancelled, the check stops
+at its next wait (a connect under way first ends, within the fetch's 10
+seconds), before any later fetch or refresh (a TUF update already under way
+runs to its end), and the call returns once the worker has stopped. In a
+forked process the checker opens its own connections and keeps the newest list
+it had accepted.
 
 Unless every check passes, `create` raises `SealingKeyError`, naming the
-check: it seals and writes nothing, and sends no batch. When the Sigstore
-verifier is unavailable (sigstore is not installed), it refuses before any
-fetch.
+check: it seals nothing, leaves no file behind, and sends no batch. When the
+Sigstore verifier is unavailable (sigstore is not installed), it refuses
+before any fetch.
 
 ```python
 from trustedrouter.batches import SealingKeyError

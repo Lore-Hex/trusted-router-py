@@ -20,6 +20,27 @@ jobs:
       - run: uv sync --group dev --python ${{ matrix.python }}
       - run: uv run pytest -o addopts= tests/test_import_alias.py
 
+  sealed-checker:
+    # The sealing-key checker's tests on Linux, macOS and Windows, at the
+    # oldest Python the SDK supports and a current one. They reach nothing
+    # beyond the loopback address: every fetch goes to a stand-in in the same
+    # process (tests/sealed_trust_hosts.py), and a guard fails any other
+    # connection or name lookup.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: uv sync --group dev --python ${{ matrix.python }}
+      - run: >-
+          uv run pytest -o addopts= --no-cov
+          tests/test_sealed_checker.py tests/test_sealed_custody.py
+          tests/test_sealed_trust.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -44,12 +65,14 @@ jobs:
 
   xwing:
     # The sealed batch tests with cryptography 50.0.2, the version the
-    # gateway's CI uses. Its ML-KEM-768 lets them check every X-Wing vector,
-    # which the locked cryptography (without ML-KEM-768) checks only as the
-    # SDK's refusal of X-Wing by name. uv.lock and the SDK's dependencies stay
-    # as they are: this job swaps cryptography in its own environment, by
-    # hash, and TRUSTEDROUTER_TEST_XWING=required fails any X-Wing step that
-    # would fall back to the refusal (tests/sealed_xwing.py).
+    # gateway's CI uses. Its ML-KEM-768 lets them check the X-Wing cases of
+    # every vector file they run (not the command-line tool's create --dry-run
+    # cases, which no test runs yet), which the locked cryptography (without
+    # ML-KEM-768) checks only as the SDK's refusal of X-Wing by name. uv.lock
+    # and the SDK's dependencies stay as they are: this job swaps cryptography
+    # in its own environment, by hash, and TRUSTEDROUTER_TEST_XWING=required
+    # fails any X-Wing step that would fall back to the refusal
+    # (tests/sealed_xwing.py).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
