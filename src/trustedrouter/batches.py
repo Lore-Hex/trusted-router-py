@@ -5,11 +5,7 @@ that exists only inside attested gateway enclaves; each answer comes back
 sealed to a result key that this client made and never sends, and signed by
 the key's epoch. The SDK checks the receipt, the final summary and every
 answer before it shows anything. An **unsealed** batch (``create_unsealed``)
-is today's API: protected at rest under the held key and readable inside an
-enclave that holds the epoch. A batch says which it is in its ``sealed``
-field; ``provider_native`` marks an unsealed batch that was uploaded to a
-model provider as a file for the provider's batch price, which is never done
-with a sealed one.
+is the existing API, unchanged. A sealed batch says ``sealed: true``.
 
     job = client.batches.create(
         endpoint="/v1/chat/completions",
@@ -427,7 +423,9 @@ class SealedBatchJob:
     def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                         ) -> Iterator[SealedBatchResult]:
         """For a job given up before it ended (its key was lost): the answers
-        that exist, each verified, in index order. Not the whole job."""
+        that exist, each verified, in index order. Not the whole job. The
+        gateway does not serve them yet: it answers such a job as lost, and
+        this raises :class:`SealedBatchReadError` with ``outcome == "key_lost"``."""
         checked = self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -435,8 +433,10 @@ class SealedBatchJob:
         yield from _open_partial_results(checked, key)
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
-        """Deletes the finished job's answers on the gateway's side. The job
-        file stays."""
+        """Asks the gateway to delete the finished job's answers; the job file
+        stays. The gateway does not delete sealed batches yet, so this raises
+        :class:`SealedBatchReadError`. A finished sealed job is served for 28
+        days after it ends and removed by the storage's 30-day age rule."""
         self._driver.run(engine.delete(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 

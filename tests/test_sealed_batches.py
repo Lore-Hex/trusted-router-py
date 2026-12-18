@@ -471,7 +471,8 @@ def test_answers_after_which_sending_again_would_not_help(
     assert caught.value.outcome == outcome and len(world.posts()) == 1
     assert "does not seal again" in str(caught.value)
     if "sealing_key_lost" in str(caught.value):
-        assert "partial_results()" in str(caught.value)
+        assert "replaces=" in str(caught.value)
+        assert "partial_results()" not in str(caught.value)
     assert read_job_file(path).state == "sealed"
 
 
@@ -695,6 +696,8 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
         with pytest.raises(SealedBatchReadError) as caught:
             job.refresh()
         assert caught.value.outcome == outcome
+        assert "7 days" not in str(caught.value)
+        assert "partial_results()" not in str(caught.value)
     world.standin.read_answers.append(lambda r: error(404, "not_found"))
     with pytest.raises(SealedBatchReadError) as caught:
         job.refresh()

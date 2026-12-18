@@ -502,18 +502,11 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 
 ## Batches: sealed by default (preview)
 
-Every batch says how it is protected, in its `sealed` field:
-
-- `sealed: true`: created sealed; its answers are sealed to the customer. Each
-  request is encrypted on your machine to a key that exists only inside
-  attested gateway enclaves, and each answer comes back encrypted to a result
-  key that the SDK made on your machine and never sent, and signed by the key's
-  epoch.
-- `sealed: false`: an unsealed batch, protected at rest under the held key and
-  readable inside an enclave that holds the epoch.
-- `provider_native: true`: an unsealed batch that was uploaded to a model
-  provider as a file to get the provider's batch price. Never set on a sealed
-  batch.
+A batch created sealed says `sealed: true`: its answers are sealed to the
+customer. Each request is encrypted on your machine to a key that exists only
+inside attested gateway enclaves, and each answer comes back encrypted to a
+result key that the SDK made on your machine and never sent, and signed by the
+key's epoch. Unsealed batches (below) are unchanged.
 
 ```python
 def run_a_sealed_batch(client: TrustedRouter) -> None:
@@ -526,7 +519,6 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
     job.wait(timeout=86_400)
     for result in job.results():  # verified and opened, in request order
         print(result.custom_id, result.response, result.error)
-    job.delete()  # removes the answers from the gateway's storage
 
     job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
 ```
@@ -550,6 +542,16 @@ unknown, `SealedCreateUncertainError` says that the batch may exist; run
 before, with no new fetch or check of the sealing key), `refresh()` the job,
 or seal the requests again with `replaces=` naming the old job file, knowing
 that a second batch may then run and be charged beside the first.
+
+The gateway serves a finished sealed batch for 28 days after it ends. After
+that a read raises `SealedBatchReadError` with `outcome == "expired"`, and the
+storage's 30-day age rule removes what is left of the batch. There is no call
+yet that deletes a sealed batch sooner: the gateway does not offer one, so
+`job.delete()` raises `SealedBatchReadError`. If the key that a running batch
+was sealed to is lost, the batch is given up: a read raises
+`SealedBatchReadError` with `outcome == "key_lost"`, and the gateway serves
+none of its answers, so `job.partial_results()` raises it too. Seal the
+requests again with `replaces=` naming the old job file.
 
 Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
 suite; otherwise it uses X25519, which loses the protection against a later

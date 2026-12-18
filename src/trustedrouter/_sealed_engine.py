@@ -770,7 +770,8 @@ _SEND_LATER: Final = (401, 403, 404, 413)
 
 def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> SealedCreateError:
     status = reply.status if isinstance(reply, HttpAnswer) else None
-    hint = (" For a lost key, partial_results() fetches the answers that exist."
+    hint = (" The key it was sealed to was lost: seal the requests again with replaces= "
+            "naming this job file."
             if outcome.reason == "sealing_key_lost" else "")
     if status in _SEND_LATER:
         again = ("sending the same body again now would not help, and the SDK does not seal "
@@ -909,12 +910,14 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
         return SealedBatchReadError("the batch was deleted; its answers are gone",
                                     reason=code, outcome="deleted", status_code=410)
     if code == "batch_expired":
-        return SealedBatchReadError("the answers' 7 days are over; the gateway no longer "
-                                    "serves them", reason=code, outcome="expired", status_code=410)
+        return SealedBatchReadError("the time the gateway keeps the answers is over; it no "
+                                    "longer serves them", reason=code, outcome="expired",
+                                    status_code=410)
     if code == "sealing_key_lost":
         return SealedBatchReadError(
-            "the batch's key was lost before it ended, so it was given up; partial_results() "
-            "fetches the answers it had sealed, which are not the whole job",
+            "the batch's key was lost before it ended, so it was given up and the gateway "
+            "serves none of its answers; seal the requests again with replaces= naming this "
+            "job file",
             reason=code, outcome="key_lost", status_code=410)
     if reply.status == 404:
         if job.state == "accepted":

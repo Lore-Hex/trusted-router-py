@@ -6,10 +6,13 @@
   `create` checks the sealing key, seals every request on this machine to a key
   held only in attested enclaves, writes a sealed job file and the sealed body
   before it sends the batch, and accepts the batch only on a receipt signed by
-  the key's epoch. `refresh`, `wait`, `results`, `partial_results` and `delete`
-  check the receipt, the signed summary and every signed answer before showing
-  anything. A create whose outcome is not known is sent again byte for byte;
-  the SDK never seals the same requests twice by itself. `create_unsealed`,
+  the key's epoch. `refresh`, `wait` and `results` check the receipt, the
+  signed summary and every signed answer before showing anything. A finished
+  sealed batch is served for 28 days after it ends. `partial_results` and
+  `delete` are for gateway releases that offer them; today the gateway offers
+  neither, and both raise `SealedBatchReadError`. A create whose outcome is not
+  known is sent again byte for byte; the SDK never seals the same requests
+  twice by itself. `create_unsealed`,
   `retrieve_unsealed` and `delete_unsealed` keep today's unsealed batches.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
