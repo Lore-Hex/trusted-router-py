@@ -121,12 +121,17 @@ T = TypeVar("T")
 
 @dataclass(frozen=True)
 class HttpRequest:
+    """A request of a flow. ``api_key``, when set, is the key it is sent
+    with (a create's: the key its owner was hashed from); otherwise the
+    client's key at the time it is sent."""
+
     method: str
     path: str
     headers: tuple[tuple[str, str], ...] = ()
     content: bytes | None = field(default=None, repr=False)
     params: tuple[tuple[str, str], ...] = ()
     sealed_model: str | None = field(default=None, repr=False)
+    api_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -182,12 +187,16 @@ Flow = Generator[Step, Reply, T]
 
 @dataclass
 class Context:
-    """What every flow needs beside its arguments. ``repr`` leaves the API
-    key out."""
+    """What every flow needs beside its arguments. ``api_key`` is the
+    client's API key as the call found it when it began, taken once: a
+    create hashes it into the owner and sends with it, every attempt.
+    ``api_key_now`` reads the client's key as it is now, for a create to see
+    that it is still the same before each send. ``repr`` leaves both out."""
 
     api_key: str | None = field(repr=False)
     checker: SealingKeyChecker
     clock: Callable[[], float]
+    api_key_now: Callable[[], str | None] | None = field(default=None, repr=False)
 
 
 def _answer(reply: Reply) -> HttpAnswer | NoAnswer:
@@ -208,22 +217,56 @@ def _sealing(reply: Reply) -> Sealing:
     return reply
 
 
+# The codes of the gateway's answers that the SDK names: those of the batch
+# routes in step 3's and step 4's tables, those that the gateway's rollout of
+# sealed batches answers a create with (creates closed for a while, a sealed
+# create with a pool where none is taken), and those of any route the SDK's
+# sealed calls can meet (a 400, a 401, a 404). What an answer says goes into an
+# error, its reason or its message, only as one of these, or as UNKNOWN_CODE
+# for any other code: never as the answer's own text, which nothing signs.
+NAMED_CODES: Final = frozenset({
+    "bad_request", "batch_creates_closed", "batch_deleted", "batch_expired",
+    "batch_format_newer", "batch_format_old", "batch_id_conflict", "batch_not_finished",
+    "batch_state_invalid", "invalid_api_key", "not_found", "pool_rule_refused",
+    "pool_unavailable", "result_key_unusable", "sealed_header_required",
+    "sealed_pool_unavailable", "sealed_request_invalid", "sealed_request_rejected",
+    "sealing_key_expired", "sealing_key_lost", "sealing_key_unavailable", "sealing_key_unknown",
+})
+UNKNOWN_CODE: Final = "unknown_code"
+# The statuses of a batch that the SDK names, as the gateway's batch object
+# says them; any other is reported as "unknown".
+NAMED_STATUSES: Final = frozenset({
+    "validating", "in_progress", "finalizing", "completed", "failed", "expired", "cancelling",
+    "cancelled",
+})
+
+
+def named_status(value: object) -> str:
+    """A batch status from an answer as the SDK reports it in an error: one
+    of ``NAMED_STATUSES``, or "unknown"."""
+    return value if isinstance(value, str) and value in NAMED_STATUSES else "unknown"
+
+
 def _describe(reply: HttpAnswer | NoAnswer) -> str:
     if isinstance(reply, NoAnswer):
         return f"no answer ({reply.detail})"
-    code = None
-    try:
-        code = error_code(read_api_answer(reply.body, limit=64 * 1024, what="answer"))
-    except SealedFormatError:
-        pass
+    code = _code(reply)
+    if code == UNKNOWN_CODE:
+        return f"{reply.status} with a code that the SDK does not name"
     return f"{reply.status} {code}" if code else str(reply.status)
 
 
 def _code(reply: HttpAnswer, limit: int | None = 64 * 1024) -> str | None:
+    """The answer's ``error.code`` as the SDK reports it: one of
+    ``NAMED_CODES``, ``UNKNOWN_CODE`` for any other, or None when the answer
+    has none (or is not JSON)."""
     try:
-        return error_code(read_api_answer(reply.body, limit=limit, what="answer"))
+        code = error_code(read_api_answer(reply.body, limit=limit, what="answer"))
     except SealedFormatError:
         return None
+    if code is None:
+        return None
+    return code if code in NAMED_CODES else UNKNOWN_CODE
 
 
 def _retry_after(reply: HttpAnswer | NoAnswer) -> float | None:
@@ -351,6 +394,14 @@ def _fresh_randomness() -> _SealingRandomness:
     return _SealingRandomness(os.urandom(16), os.urandom(32), crypto.encapsulate)
 
 
+def _request_json(item: Mapping[str, object]) -> bytes | None:
+    try:
+        return json.dumps(dict(item), separators=(",", ":"), ensure_ascii=False,
+                          allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None
+
+
 def serialize_requests(requests: Iterable[Mapping[str, object]]
                        ) -> tuple[list[bytes], list[str]]:
     """Each request as the item of today's create, ``{"custom_id":..,
@@ -366,12 +417,12 @@ def serialize_requests(requests: Iterable[Mapping[str, object]]
             raise SealedFormatError("invalid_request",
                                     "a request needs a string custom_id and a body object",
                                     index=position)
-        try:
-            plaintext = json.dumps(dict(item), separators=(",", ":"), ensure_ascii=False,
-                                   allow_nan=False).encode("utf-8")
-        except (TypeError, ValueError, UnicodeEncodeError):
+        plaintext = _request_json(item)
+        if plaintext is None:
+            # Raised once the encoder's handler has ended: the refusal carries
+            # neither its exception nor the request's text that it holds.
             raise SealedFormatError("invalid_request", "a request that is not JSON",
-                                    index=position) from None
+                                    index=position)
         plaintexts.append(plaintext)
         custom_ids.append(custom_id)
         if len(plaintexts) > MAX_REQUESTS:
@@ -634,6 +685,8 @@ def create(ctx: Context, *, endpoint: str, model: str,
             key_evidence=evidence, state="sealed", body=body_path.name,
             replaces=replaced, custom_ids=tuple(custom_ids) if keep_custom_ids else None)
         encoded = job_file_bytes(job)
+        if replaces is not None:
+            _still_replaceable(replaces, replaced)
     del plaintexts  # sealed: the requests are not held beside the body read back below
     try:
         write_new_file(job_file, encoded)
@@ -671,12 +724,28 @@ def _replaces_record(path: Path) -> Replaces:
     old = read_job_file(path)
     if old.state == "accepted":
         raise SealedJobFileError(
-            "the job to replace was accepted already",
+            "the job to replace was accepted already, so that batch exists: replaces= names "
+            "only a job whose acceptance is not known. To run its requests again all the "
+            "same, create a new job without replaces= (both batches may then be charged)",
             reason="already_accepted",
             path=path,
         )
     return Replaces(old.batch_id, old.header, old.enc, old.epoch.id,
                     old.epoch.result_signing_key, str(path))
+
+
+def _still_replaceable(path: Path, replaced: Replaces | None) -> None:
+    """The job that ``replaces`` names, read once more once everything is
+    prepared and before anything is written or sent: the same job, and still
+    not accepted. The caller's code (the requests, as they are read) runs
+    between the first reading and this one, and can have sent that job in
+    the meantime. This narrows the window; it is no promise across
+    processes: another process can still send the job it names between this
+    reading and the send."""
+    if _replaces_record(path) != replaced:
+        raise SealedJobFileError("the job to replace changed while this one was prepared; "
+                                 "nothing was written or sent", reason="job_file_changed",
+                                 path=path)
 
 
 def resend(ctx: Context, *, job_file: Path, seconds: float,
@@ -798,20 +867,44 @@ _MAY_EXIST: Final = ("The batch may exist and may be running. The job file is ke
                      "may run and be charged beside the first).")
 
 
+def _same_key(ctx: Context, path: Path, *, first_sending: bool) -> None:
+    """The client's API key is still the one the call began with, the key
+    the batch's owner was hashed from, which every attempt is sent with.
+    When it is not (the caller's code changed it meanwhile), nothing more is
+    sent: on the body's first sending nothing was sent at all; after an
+    earlier attempt the batch may exist."""
+    if ctx.api_key_now is None or ctx.api_key_now() == ctx.api_key:
+        return
+    if first_sending:
+        raise SealedCreateError(
+            "the client's API key changed during the create, before the body was first sent: "
+            "nothing was sent. The job file and the stored body are kept: create(job_file=...) "
+            "on a client that holds the key they were sealed for sends the same bytes",
+            reason="api_key_changed", outcome="stopped", job_file=path)
+    raise SealedCreateUncertainError(
+        "the client's API key changed during the create; the SDK sends a create only with the "
+        f"key that its owner was hashed from, so it stops sending. {_MAY_EXIST}",
+        reason="api_key_changed", outcome="uncertain", job_file=path)
+
+
 def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *,
          external: ExternalKey | None, fresh: bool) -> Flow[JobFile]:
     """Sends the stored body until the create is accepted, refused, rejected,
     or the caller's time is up. Never seals anything. ``fresh`` says that
     this call sealed the body, so that its first attempt is the first time
-    the body is sent at all."""
+    the body is sent at all. Every attempt is sent with the API key the call
+    began with (``ctx.api_key``), and only while the client still holds it
+    (``_same_key``)."""
     view = view_of(job)
     pause = _FIRST_PAUSE
     attempts = 0
     while True:
         attempts += 1
+        _same_key(ctx, path, first_sending=fresh and attempts == 1)
         reply = _answer((yield HttpRequest("POST", BATCHES_PATH,
                                            (("content-type", "application/json"),), body,
-                                           sealed_model=view.parsed.model)))
+                                           sealed_model=view.parsed.model,
+                                           api_key=ctx.api_key)))
         outcome = classify_create(reply, view)
         if outcome.kind == "accepted":
             return _accept(path, job, outcome.receipt)
@@ -871,8 +964,10 @@ _SEND_LATER: Final = (401, 403, 404, 413)
 
 def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> SealedCreateError:
     status = reply.status if isinstance(reply, HttpAnswer) else None
-    hint = (" The key it was sealed to was lost: seal the requests again with replaces= "
-            "naming this job file."
+    hint = (" It reports that the key the batch was sealed to was lost. The job file holds "
+            "no proof that the batch was accepted, so the requests can be sealed again as a "
+            "new job with replaces= naming this job file (if an earlier attempt got through, "
+            "a second batch may then be charged beside the first)."
             if outcome.reason == "sealing_key_lost" else "")
     if status in _SEND_LATER:
         again = ("sending the same body again now would not help, and the SDK does not seal "
@@ -994,6 +1089,13 @@ class ReplacedReport:
 
 @dataclass(frozen=True)
 class Status:
+    """What a read of the job found. ``summary`` is the final summary, checked;
+    when it is set, ``status`` is the summary's and ``ended`` is true. Without
+    it (a running job), ``status`` and ``request_counts`` are the gateway's
+    word as it gave them: not signed, and unchecked. ``receipt_verified`` says
+    that this read carried a receipt that verified. ``state`` is the job
+    file's (``sealed``, ``accepted`` or ``refused``)."""
+
     id: str
     state: str
     status: str | None
@@ -1015,11 +1117,8 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
                                     "longer serves them", reason=code, outcome="expired",
                                     status_code=410)
     if code == "sealing_key_lost":
-        return SealedBatchReadError(
-            "the batch's key was lost before it ended, so it was given up and the gateway "
-            "serves none of its answers; seal the requests again with replaces= naming this "
-            "job file",
-            reason=code, outcome="key_lost", status_code=410)
+        return SealedBatchReadError(_key_lost(job), reason=code, outcome="key_lost",
+                                    status_code=410)
     if reply.status == 404:
         if job.state == "accepted":
             return SealedBatchReadError(
@@ -1033,6 +1132,23 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
     return SealedBatchReadError(f"the read was answered {_describe(reply)}",
                                 reason=code or str(reply.status), outcome="stopped",
                                 status_code=reply.status)
+
+
+def _key_lost(job: JobFile) -> str:
+    """What a read answered ``410 sealing_key_lost`` reports, and what the
+    caller can do from there, by what the job file holds."""
+    said = ("the gateway reports that the key the batch was sealed to was lost before the "
+            "batch ended, and that it gave the batch up. Its answer is not signed, so it "
+            "cannot establish that by itself. ")
+    if job.state == "accepted":
+        return said + (
+            "The job file holds proof that the batch was accepted, so replaces= cannot name "
+            "it. To run its requests again all the same, create a new job without replaces=: "
+            "that is a second batch, and both may be charged")
+    return said + (
+        "The job file holds no proof that the batch was accepted, so the requests can be "
+        "sealed again as a new job with replaces= naming this job file (if the batch was "
+        "accepted all the same, a second batch may then be charged beside the first)")
 
 
 def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
@@ -1243,7 +1359,8 @@ def wait(
         if ctx.clock() + delay > deadline:
             timeout_exc = SealedBatchReadError(
                 f"the job had not ended when the time allowed was over (its status was "
-                f"{status.status or 'unknown'})", reason="timeout", outcome="timeout")
+                f"{named_status(status.status)}, as the gateway said it; not signed)",
+                reason="timeout", outcome="timeout")
             if status.replaced is not None:
                 timeout_exc = _with_replaced(timeout_exc, status.replaced, status.state)
             raise timeout_exc
@@ -1280,10 +1397,10 @@ def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
     view = view_of(job)
     _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
     if not isinstance(document, dict) or "final" not in document:
-        status = document.get("status") if isinstance(document, dict) else None
-        named = status if isinstance(status, str) else "unknown"
+        named = named_status(document.get("status") if isinstance(document, dict) else None)
         raise SealedBatchReadError(
-            f"the job has not ended (its status is {named}); its answers are served once it has",
+            f"the job has not ended (its status is {named}, as the gateway says it; not "
+            f"signed); its answers are served once it has",
             reason="not_finished", outcome="not_finished")
     try:
         parts: FinishedRead = finished_read_parts(document)

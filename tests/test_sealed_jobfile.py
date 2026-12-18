@@ -15,6 +15,7 @@ import pytest
 pytest.importorskip("cryptography")
 
 from sealed_xwing import xwing_here
+from test_sealed_checker import carried, chain
 
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_formats as formats
@@ -536,6 +537,18 @@ def test_a_job_that_would_not_reopen_is_not_encoded() -> None:
     with pytest.raises(SealedJobFileError) as caught:
         jobfile.job_file_bytes(listed)
     assert "as it was written" in str(caught.value)
+
+
+@pytest.mark.parametrize("damage", ["cut-short", "not-utf8"])
+def test_a_job_file_that_does_not_parse_carries_nothing_of_itself(damage: str) -> None:
+    raw = jobfile.encode_job_file(job_of("managed-x25519"))
+    seed: str = json.loads(raw)["result_key"]["private_seed"]
+    assert seed.encode() in raw
+    damaged = raw[:-1] if damage == "cut-short" else raw.replace(b'"model"', b'"model\xff"', 1)
+    error = refused(damaged)
+    assert "not JSON" in str(error)
+    # Nothing that parsed the file, and so nothing of its seed, rides along.
+    assert chain(error) == [error] and seed not in carried(error)
 
 
 def test_the_body_file_sits_beside_the_job_file() -> None:

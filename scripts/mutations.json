@@ -1046,15 +1046,15 @@
   {
     "name": "sealed-not-taken-first-attempt-only",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "first_sending=fresh and attempts == 1)",
-    "after": "first_sending=fresh)",
+    "before": "raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)",
+    "after": "raise _not_taken(outcome, path, first_sending=fresh)",
     "test": "tests/test_sealed_batches.py::test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist"
   },
   {
     "name": "sealed-not-taken-fresh-body-only",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "first_sending=fresh and attempts == 1)",
-    "after": "first_sending=attempts == 1)",
+    "before": "raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)",
+    "after": "raise _not_taken(outcome, path, first_sending=attempts == 1)",
     "test": "tests/test_sealed_batches.py::test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist"
   },
   {
@@ -1488,8 +1488,8 @@
   {
     "name": "sealed-checker-refreshed-root",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "                    self._offline = OfflineVerifier(root, update_failed=root is None)\n",
-    "after": "                    self._offline = OfflineVerifier(None, update_failed=root is None)\n",
+    "before": "                self._offline = OfflineVerifier(root)\n",
+    "after": "                self._offline = OfflineVerifier(None)\n",
     "test": "tests/test_sealed_checker.py::test_a_refreshed_root_is_used"
   },
   {
@@ -1516,21 +1516,21 @@
   {
     "name": "sealed-engine-window-recheck",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "        check_seal_window(key.epoch, now=now)\n",
+    "before": "    check_seal_window(key.epoch, now=now)\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_the_seal_window_is_checked_again_once_the_checker_returns[at-the-limit]"
   },
   {
     "name": "sealed-decide-token-times",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "            check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,\n                              now=now)\n",
+    "before": "        check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,\n                          now=now)\n",
     "after": "",
     "test": "tests/test_sealed_checker.py::test_evidence_that_expires_while_its_key_is_checked_is_not_sealed_to[token-2-token_expired-stale]"
   },
   {
     "name": "sealed-decide-list-times",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "            check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,\n                             now=now)\n",
+    "before": "        check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,\n                         now=now)\n",
     "after": "",
     "test": "tests/test_sealed_checker.py::test_evidence_that_expires_while_its_key_is_checked_is_not_sealed_to[list-4-custody_list_expired-stale]"
   },
@@ -1642,8 +1642,8 @@
   {
     "name": "sealed-refresh-attempt-without-verifier",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "            finally:\n                # The attempt counts even when no root could be loaded.\n                self._schedule = ended\n",
-    "after": "            except BaseException:\n                raise\n            else:\n                self._schedule = ended\n",
+    "before": "                except Exception:\n                    # Not even the packaged root loads: the failed attempt counts all the same.\n                    self._schedule = ended\n                    raise\n",
+    "after": "                except Exception:\n                    raise\n",
     "test": "tests/test_sealed_checker.py::test_with_neither_root_a_failed_refresh_still_waits_10_minutes"
   },
   {
@@ -1670,8 +1670,8 @@
   {
     "name": "sealed-refresh-monotonic",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "            ended = (self._clock(), root is None)\n            try:\n                # The root in place first, then the schedule, in one value: a\n                # child forked in between keeps its root and the refresh due.\n                if self._offline is None:\n                    self._offline = OfflineVerifier(root, update_failed=root is None)\n                elif root is None:\n                    self._offline.update_failed()\n                else:\n                    self._offline.use(root)\n            finally:\n                # The attempt counts even when no root could be loaded.\n                self._schedule = ended\n            return self._offline\n\n    def _refresh_due(self) -> bool:\n        \"\"\"Never tried; the clock has gone back since the last attempt; 10\n        minutes or more after one that failed; 12 hours or more after one\n        that succeeded.\"\"\"\n        if self._schedule is None:\n            return True\n        attempted_at, failed = self._schedule\n        elapsed = self._clock() - attempted_at\n",
-    "after": "            ended = (self._monotonic(), root is None)\n            try:\n                # The root in place first, then the schedule, in one value: a\n                # child forked in between keeps its root and the refresh due.\n                if self._offline is None:\n                    self._offline = OfflineVerifier(root, update_failed=root is None)\n                elif root is None:\n                    self._offline.update_failed()\n                else:\n                    self._offline.use(root)\n            finally:\n                # The attempt counts even when no root could be loaded.\n                self._schedule = ended\n            return self._offline\n\n    def _refresh_due(self) -> bool:\n        \"\"\"Never tried; the clock has gone back since the last attempt; 10\n        minutes or more after one that failed; 12 hours or more after one\n        that succeeded.\"\"\"\n        if self._schedule is None:\n            return True\n        attempted_at, failed = self._schedule\n        elapsed = self._monotonic() - attempted_at\n",
+    "before": "            ended = (self._clock(), root is None)\n            # The root in place first, then the schedule, in one value: a\n            # child forked in between keeps its root and the refresh due.\n            if root is None:\n                try:\n                    if self._offline is None:\n                        self._offline = OfflineVerifier(None, update_failed=True)\n                    else:\n                        self._offline.update_failed()\n                except Exception:\n                    # Not even the packaged root loads: the failed attempt counts all the same.\n                    self._schedule = ended\n                    raise\n            elif self._offline is None:\n                self._offline = OfflineVerifier(root)\n            else:\n                self._offline.use(root)\n            # Recorded once the root is in place: an install that did not end\n            # (an interrupt) records nothing, and the refresh stays due.\n            self._schedule = ended\n            return self._offline\n\n    def _refresh_due(self) -> bool:\n        \"\"\"Never tried; the clock has gone back since the last attempt; 10\n        minutes or more after one that failed; 12 hours or more after one\n        that succeeded.\"\"\"\n        if self._schedule is None:\n            return True\n        attempted_at, failed = self._schedule\n        elapsed = self._clock() - attempted_at\n",
+    "after": "            ended = (self._monotonic(), root is None)\n            # The root in place first, then the schedule, in one value: a\n            # child forked in between keeps its root and the refresh due.\n            if root is None:\n                try:\n                    if self._offline is None:\n                        self._offline = OfflineVerifier(None, update_failed=True)\n                    else:\n                        self._offline.update_failed()\n                except Exception:\n                    # Not even the packaged root loads: the failed attempt counts all the same.\n                    self._schedule = ended\n                    raise\n            elif self._offline is None:\n                self._offline = OfflineVerifier(root)\n            else:\n                self._offline.use(root)\n            # Recorded once the root is in place: an install that did not end\n            # (an interrupt) records nothing, and the refresh stays due.\n            self._schedule = ended\n            return self._offline\n\n    def _refresh_due(self) -> bool:\n        \"\"\"Never tried; the clock has gone back since the last attempt; 10\n        minutes or more after one that failed; 12 hours or more after one\n        that succeeded.\"\"\"\n        if self._schedule is None:\n            return True\n        attempted_at, failed = self._schedule\n        elapsed = self._monotonic() - attempted_at\n",
     "test": "tests/test_sealed_checker.py::test_the_schedule_follows_the_wall_clock_not_the_monotonic_one"
   },
   {
@@ -1763,8 +1763,8 @@
   {
     "name": "sealed-note-kept-with-verifier",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "                elif root is None:\n                    self._offline.update_failed()\n",
-    "after": "                elif root is None:\n                    pass\n",
+    "before": "                    else:\n                        self._offline.update_failed()\n",
+    "after": "                    else:\n                        pass\n",
     "test": "tests/test_sealed_checker.py::test_a_refreshed_root_kept_after_a_failed_update_is_named_as_possibly_outdated"
   },
   {
@@ -1816,7 +1816,9 @@
     "file": "src/trustedrouter/_sealed_custody.py",
     "before": "            except SealingKeyError as exc:\n                failure = exc\n",
     "after": "            except SealingKeyError as exc:\n                other = mirror if pair is primary else primary\n                if other is not None:\n                    rescued = Pair(pair.raw, other.bundle)\n                    try:\n                        at = _verify(root, rescued)\n                        candidate = trust.parse_custody_list(rescued.raw)\n                        trust.check_custody_list(candidate, integrated_time=at, now=now,\n                                                 document=document)\n                    except SealingKeyError:\n                        pass\n                    else:\n                        best = candidate, rescued\n                        continue\n                failure = exc\n",
-    "test": "tests/test_sealed_checker.py::test_bundles_swapped_between_the_hosts_are_refused"
+    "test": "tests/test_sealed_checker.py::test_bundles_swapped_between_the_hosts_are_refused",
+    "expected_count": 2,
+    "occurrence": 0
   },
   {
     "name": "sealed-check-3-document",
@@ -1984,22 +1986,22 @@
   {
     "name": "sealed-refresh-schedule-after-the-root",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "            ended = (self._clock(), root is None)\n            try:\n",
-    "after": "            ended = (self._clock(), root is None)\n            self._schedule = ended\n            try:\n",
+    "before": "            ended = (self._clock(), root is None)\n",
+    "after": "            ended = (self._clock(), root is None)\n            self._schedule = ended\n",
     "test": "tests/test_sealed_checker.py::test_a_child_forked_between_a_refresh_and_its_root_put_in_use_refreshes_again"
   },
   {
     "name": "sealed-key-get-codings-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            headers=_KEY_HEADERS)\n",
-    "after": "        response = _credential_free_request(client, \"GET\", url, stream=True)\n",
+    "before": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True, headers=_KEY_HEADERS)\n",
+    "after": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True)\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[sync]"
   },
   {
     "name": "sealed-key-get-codings-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   headers=_KEY_HEADERS)\n",
-    "after": "        response = await _acredential_free_request(client, \"GET\", url, stream=True)\n",
+    "before": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True, headers=_KEY_HEADERS)\n",
+    "after": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True)\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[async]"
   },
   {
@@ -2071,5 +2073,344 @@
     "before": "\"variant\": \"shortened_set\"",
     "after": "\"variant\": \"shortened_set \"",
     "test": "tests/test_sealed_vectors.py::test_the_job_file_and_verify_vectors_are_the_ones_run"
+  },
+  {
+    "name": "sealed-decision-newest-list",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "        check_newest_list(fresh, now=now)\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_a_newer_list_within_its_times_at_the_decision_is_the_one_decided_on"
+  },
+  {
+    "name": "sealed-custody-lists-kept",
+    "file": "src/trustedrouter/_sealed_custody.py",
+    "before": "            if _stands(candidate, at, document):\n                standing.append(candidate)\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_a_check_keeps_each_list_that_verified_and_the_decision_chooses_among_them"
+  },
+  {
+    "name": "sealed-decision-after-encapsulation",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "        _holding(key, int(clock()))\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_evidence_that_expires_during_the_encapsulation_is_not_sealed_with"
+  },
+  {
+    "name": "sealed-async-worker-awaited-to-its-end",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    worker = asyncio.get_running_loop().run_in_executor(\n        None, functools.partial(contextvars.copy_context().run, _stoppable, run, stop))\n",
+    "after": "    worker = asyncio.ensure_future(asyncio.to_thread(_stoppable, run, stop))\n",
+    "test": "tests/test_sealed_checker.py::test_an_async_create_ended_during_its_check_returns_only_once_the_check_has[loop-shutdown]"
+  },
+  {
+    "name": "sealed-async-worker-drained-on-cancel",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        stop.set()\n        while not worker.done():\n            with contextlib.suppress(asyncio.CancelledError):\n                await asyncio.wait({worker})\n        if not worker.cancelled():\n            worker.exception()  # taken, so that it is not reported as never retrieved\n        raise\n",
+    "after": "        stop.set()\n        raise\n",
+    "test": "tests/test_sealed_checker.py::test_an_async_create_ended_during_its_check_returns_only_once_the_check_has[cancel]"
+  },
+  {
+    "name": "sealed-refresh-recorded-after-install",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "                self._offline.use(root)\n",
+    "after": "                self._schedule = ended\n                self._offline.use(root)\n",
+    "test": "tests/test_sealed_checker.py::test_a_root_whose_install_is_interrupted_is_refreshed_again"
+  },
+  {
+    "name": "sealed-lookup-helper-end-bounded",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    while thread.is_alive():\n        thread.join(deadline.wait())\n",
+    "after": "    thread.join()\n",
+    "test": "tests/test_sealed_checker.py::test_a_lookup_whose_thread_ends_late_is_given_up_with_its_fetch"
+  },
+  {
+    "name": "sealed-trust-tls-context",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "_tls_context() if ssl_context is None",
+    "after": "httpx.create_ssl_context(trust_env=False) if ssl_context is None",
+    "test": "tests/test_sealed_checker.py::test_the_trust_fetches_write_no_tls_keys_whatever_the_environment_names"
+  },
+  {
+    "name": "sealed-trust-tls-no-key-log",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # verifies the chain and the host name\n",
+    "after": "    context = ssl.create_default_context(cafile=certifi.where())\n",
+    "test": "tests/test_sealed_checker.py::test_the_trust_fetches_write_no_tls_keys_whatever_the_environment_names"
+  },
+  {
+    "name": "sealed-trust-client-refused",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "                self._client = _made_trust_client(self._transport)\n",
+    "after": "                self._client = trust_client(self._transport)\n",
+    "test": "tests/test_sealed_checker.py::test_a_trust_client_that_cannot_be_made_refuses_check_2_with_nothing_of_why"
+  },
+  {
+    "name": "sealed-trust-client-refusal-detached",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    except Exception:  # noqa: BLE001 -- Whatever failed, the refusal names its check alone.\n        client = None\n",
+    "after": "    except Exception:  # noqa: BLE001 -- Whatever failed, the refusal names its check alone.\n        raise _refuse(2, \"trust_client_unavailable\", \"the client could not be made\")\n",
+    "test": "tests/test_sealed_checker.py::test_a_trust_client_that_cannot_be_made_refuses_check_2_with_nothing_of_why"
+  },
+  {
+    "name": "sealed-key-get-own-query-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "own_query_only=True, headers=_KEY_HEADERS)",
+    "after": "headers=_KEY_HEADERS)",
+    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[sync]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-key-get-own-query-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "own_query_only=True, headers=_KEY_HEADERS)",
+    "after": "headers=_KEY_HEADERS)",
+    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[async]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-key-get-own-query-helper",
+    "file": "src/trustedrouter/_requests.py",
+    "before": "    request.url = request.url.copy_with(query=httpx.URL(url).query or None)\n",
+    "after": "    return None\n",
+    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters"
+  },
+  {
+    "name": "sealed-driver-unreadable-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        except _UNREAD as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[sync]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-driver-unreadable-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        except _UNREAD as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[async]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-jobfile-unreadable-detached",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "    document = _job_file_json(raw)\n    if document is _UNREADABLE:\n        raise _refused(\"the job file is not JSON\")\n",
+    "after": "    try:\n        document: object = json.loads(raw.decode(\"utf-8\"), parse_constant=_refuse_constant)\n    except SealedJobFileError:\n        raise\n    except (UnicodeDecodeError, ValueError, RecursionError):\n        raise _refused(\"the job file is not JSON\") from None\n",
+    "test": "tests/test_sealed_jobfile.py::test_a_job_file_that_does_not_parse_carries_nothing_of_itself"
+  },
+  {
+    "name": "sealed-engine-unknown-code",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    return code if code in NAMED_CODES else UNKNOWN_CODE\n",
+    "after": "    return code\n",
+    "test": "tests/test_sealed_batches.py::test_a_code_or_status_the_sdk_does_not_name_reaches_no_error"
+  },
+  {
+    "name": "sealed-engine-unknown-status-unfinished",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        named = named_status(document.get(\"status\") if isinstance(document, dict) else None)\n",
+    "after": "        named = document.get(\"status\") if isinstance(document, dict) else None\n",
+    "test": "tests/test_sealed_batches.py::test_a_code_or_status_the_sdk_does_not_name_reaches_no_error"
+  },
+  {
+    "name": "sealed-engine-unknown-status-timeout",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "f\"{named_status(status.status)}, as the gateway said it; not signed)\"",
+    "after": "f\"{status.status}, as the gateway said it; not signed)\"",
+    "test": "tests/test_sealed_batches.py::test_a_code_or_status_the_sdk_does_not_name_reaches_no_error"
+  },
+  {
+    "name": "sealed-formats-answer-detached",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    value = _answer_json(answer_text(raw, what))\n    if value is _UNREADABLE:\n        raise SealedFormatError(\"not_json\", what)\n",
+    "after": "    try:\n        value: object = json.loads(answer_text(raw, what), parse_constant=_refuse_constant,\n                                   parse_int=float, parse_float=float)\n    except SealedFormatError:\n        raise\n    except (ValueError, RecursionError):\n        raise SealedFormatError(\"not_json\", what) from None\n",
+    "test": "tests/test_sealed_batches.py::test_a_code_or_status_the_sdk_does_not_name_reaches_no_error"
+  },
+  {
+    "name": "sealed-driver-post-key-of-the-step",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    api_key = step.api_key if step.api_key is not None else client.api_key\n",
+    "after": "    api_key = client.api_key\n",
+    "test": "tests/test_sealed_batches.py::test_a_step_that_carries_its_key_is_sent_with_it"
+  },
+  {
+    "name": "sealed-engine-key-snapshot",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        _same_key(ctx, path, first_sending=fresh and attempts == 1)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_create_whose_key_changes_before_its_first_send_sends_nothing"
+  },
+  {
+    "name": "sealed-engine-replaced-job-read-again",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if replaces is not None:\n            _still_replaceable(replaces, replaced)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_replaced_job_that_changes_while_its_replacement_is_prepared_is_not_replaced"
+  },
+  {
+    "name": "sealed-engine-lost-key-advice",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        return SealedBatchReadError(_key_lost(job), reason=code, outcome=\"key_lost\",\n",
+    "after": "        return SealedBatchReadError(\"the batch's key was lost before it ended, so it was \"\n            \"given up and the gateway serves none of its answers; seal the requests again \"\n            \"with replaces= naming this job file\", reason=code, outcome=\"key_lost\",\n",
+    "test": "tests/test_sealed_batches.py::test_what_a_lost_key_report_advises_can_be_done_as_it_says"
+  },
+  {
+    "name": "sealed-formats-pool-read-once",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    given = dict(pool)\n    PoolTerms.from_create(given)\n    return tuple((name, check_text(given[name], f\"pool.{name}\", MAX_POOL_TEXT_BYTES))\n                 for name in POOL_FIELDS if name in given)\n",
+    "after": "    PoolTerms.from_create(pool)\n    return tuple((name, check_text(pool[name], f\"pool.{name}\", MAX_POOL_TEXT_BYTES))\n                 for name in POOL_FIELDS if name in pool)\n",
+    "test": "tests/test_sealed_batches.py::test_the_pool_terms_are_read_from_the_callers_mapping_once"
+  },
+  {
+    "name": "sealed-trust-evidence-document-hidden",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "    document: bytes = field(repr=False)\n    att: str = field(repr=False)\n",
+    "after": "    document: bytes\n    att: str = field(repr=False)\n",
+    "test": "tests/test_sealed_vectors.py::test_key_evidence_repr_shows_none_of_its_four_parts"
+  },
+  {
+    "name": "sealed-read-running-counts",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        request_counts=(plain_numbers(document.get(\"request_counts\"))\n                        if isinstance(document, dict) else None),\n",
+    "after": "        request_counts=None,\n",
+    "test": "tests/test_sealed_batches.py::test_each_read_checks_what_it_says_it_checks"
+  },
+  {
+    "name": "sealed-read-whole-set",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "    if sorted(answer[0] for answer in parsed) != list(range(view.parsed.count)):\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_each_read_checks_what_it_says_it_checks"
+  },
+  {
+    "name": "sealed-read-partial-on-first-advance",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        yield from _open_partial_results(checked, key)\n",
+    "after": "        return _open_partial_results(checked, key)\n",
+    "test": "tests/test_sealed_batches.py::test_each_read_checks_what_it_says_it_checks"
+  },
+  {
+    "name": "sealed-vector-tool-dry-run-job-file",
+    "file": "src/trustedrouter/_sealed_jobfile.py",
+    "before": "    return json.dumps(document, separators=(\",\", \":\"), ensure_ascii=True,\n",
+    "after": "    return json.dumps(document, separators=(\", \", \":\"), ensure_ascii=True,\n",
+    "test": "tests/test_sealed_vectors.py::test_the_tools_dry_run_creates[create_dry_run_x25519]"
+  },
+  {
+    "name": "sealed-vector-tool-dry-run-body",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        write(sealed_request_bytes(context.seal(item_aad(index), plaintext)))\n",
+    "after": "        write(sealed_request_bytes(context.seal(item_aad(index + 1), plaintext)))\n",
+    "test": "tests/test_sealed_vectors.py::test_the_tools_dry_run_creates[create_dry_run_x25519]"
+  },
+  {
+    "name": "sealed-vector-tool-results-order",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        for answer in checked.answers:\n            yield _result(answer, checked.view, key, partial=False)\n",
+    "after": "        for answer in reversed(checked.answers):\n            yield _result(answer, checked.view, key, partial=False)\n",
+    "test": "tests/test_sealed_vectors.py::test_the_tools_results[valid]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-vector-inventory-dry-runs",
+    "file": "tests/test_sealed_vectors.py",
+    "before": "DRY_RUNS = taken(\"tool.json\", \"create_dry_run\")\n",
+    "after": "DRY_RUNS = TOOL[\"create_dry_run\"]\n",
+    "test": "tests/test_sealed_vectors.py::test_every_case_below_the_top_level_is_run_or_named_with_its_reason"
+  },
+  {
+    "name": "sealed-vector-inventory-every-case",
+    "file": "tests/test_sealed_vectors.py",
+    "before": "taken(\"answers.json\", \"run_names\")",
+    "after": "taken(\"answers.json\", \"run_names\", only=lambda e: e[\"variant\"] != \"smallest\")",
+    "test": "tests/test_sealed_vectors.py::test_every_case_below_the_top_level_is_run_or_named_with_its_reason"
+  },
+  {
+    "name": "sealed-formats-reader-base64",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    decoded = _b64_value(value)\n    if decoded is None:\n        raise SealedFormatError(\"invalid_value\", f\"{what} is not standard base64\")\n",
+    "after": "    try:\n        decoded = base64.b64decode(value.encode(\"ascii\"), validate=True)\n    except (UnicodeEncodeError, binascii.Error, ValueError):\n        raise SealedFormatError(\"invalid_value\", f\"{what} is not standard base64\") from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[base64]"
+  },
+  {
+    "name": "sealed-formats-reader-one-spelling-ascii",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if not raw.isascii():\n        raise SealedFormatError(\"not_one_spelling\", f\"{schema.what} holds a byte that is not ASCII\")\n    value = _one_spelling_json(raw.decode(\"ascii\"))\n",
+    "after": "    try:\n        text = raw.decode(\"ascii\")\n    except UnicodeDecodeError:\n        raise SealedFormatError(\"not_one_spelling\", \"not ASCII\") from None\n    value = _one_spelling_json(text)\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[one-spelling-not-ascii]"
+  },
+  {
+    "name": "sealed-formats-reader-one-spelling-json",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "        return _UNREADABLE\n    return value\n\n\ndef read_one_spelling",
+    "after": "        raise SealedFormatError(\"not_json\", \"x\") from None\n    return value\n\n\ndef read_one_spelling",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[one-spelling-not-json]"
+  },
+  {
+    "name": "sealed-formats-reader-answer-utf8",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    text = _utf8(raw)\n    if text is None:\n        raise SealedFormatError(\"not_utf8\", what)\n",
+    "after": "    try:\n        text = raw.decode(\"utf-8\")\n    except UnicodeDecodeError:\n        raise SealedFormatError(\"not_utf8\", what) from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[answer-not-utf8]"
+  },
+  {
+    "name": "sealed-formats-reader-answer-json",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "        return _UNREADABLE\n    return value\n\n\ndef read_api_answer",
+    "after": "        raise SealedFormatError(\"not_json\", \"x\") from None\n    return value\n\n\ndef read_api_answer",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[answer-not-json]"
+  },
+  {
+    "name": "sealed-formats-reader-detail-utf8",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    text = _utf8(raw)\n    if text is None:\n        raise SealedFormatError(\"not_utf8\", \"detail plaintext\")\n",
+    "after": "    try:\n        text = raw.decode(\"utf-8\")\n    except UnicodeDecodeError:\n        raise SealedFormatError(\"not_utf8\", \"detail plaintext\") from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[detail-not-utf8]"
+  },
+  {
+    "name": "sealed-formats-reader-create-json",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "        return _UNREADABLE\n    return document\n\n\ndef parse_sealed_create",
+    "after": "        raise SealedFormatError(\"create_not_json\") from None\n    return document\n\n\ndef parse_sealed_create",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[create-not-json]"
+  },
+  {
+    "name": "sealed-formats-reader-create-request",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    inner = raw[1:-1]\n    ciphertext = _b64_value(inner.decode(\"ascii\")) if inner and inner.isascii() else None\n    if ciphertext is None or b64encode(ciphertext).encode(\"ascii\") != inner:\n        raise SealedFormatError(\"invalid_request\", \"a sealed request is base64\")\n",
+    "after": "    try:\n        ciphertext = b64decode(raw[1:-1].decode(\"ascii\"), \"sealed request\")\n    except (UnicodeDecodeError, SealedFormatError):\n        raise SealedFormatError(\"invalid_request\", \"a sealed request is base64\") from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[create-request-not-ascii]"
+  },
+  {
+    "name": "sealed-formats-reader-header-text",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if not raw.isascii():\n        raise SealedFormatError(\"invalid_header\", f\"{what} is not ASCII\")\n    return raw.decode(\"ascii\")\n",
+    "after": "    try:\n        return raw.decode(\"ascii\")\n    except UnicodeDecodeError:\n        raise SealedFormatError(\"invalid_header\", f\"{what} is not ASCII\") from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[header-text-not-ascii]"
+  },
+  {
+    "name": "sealed-formats-reader-field-text",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    if not value.isascii():\n        raise SealedFormatError(\"invalid_value\", \"a text must be ASCII\")\n    return value.encode(\"ascii\")\n",
+    "after": "    try:\n        return value.encode(\"ascii\")\n    except UnicodeEncodeError:\n        raise SealedFormatError(\"invalid_value\", \"a text must be ASCII\") from None\n",
+    "test": "tests/test_sealed_formats.py::test_what_a_reader_cannot_read_is_refused_with_nothing_of_it[text-not-ascii]"
+  },
+  {
+    "name": "sealed-engine-rollout-code-pool",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"sealed_pool_unavailable\", \"sealed_request_invalid\", \"sealed_request_rejected\",\n",
+    "after": "    \"sealed_request_invalid\", \"sealed_request_rejected\",\n",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
+  },
+  {
+    "name": "sealed-engine-rollout-code-closed",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"bad_request\", \"batch_creates_closed\", \"batch_deleted\", \"batch_expired\",\n",
+    "after": "    \"bad_request\", \"batch_deleted\", \"batch_expired\",\n",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
   }
 ]

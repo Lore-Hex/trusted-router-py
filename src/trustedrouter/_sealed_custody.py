@@ -228,6 +228,16 @@ def _verify(root: _Root, pair: Pair) -> int:
     return at
 
 
+def _stands(custody: trust.CustodyList, at: int, document: trust.SealingKeyDocument) -> bool:
+    """Whether ``custody``, verified at the log time ``at``, passes check 4's
+    rules that no reading of the clock changes."""
+    try:
+        trust.check_list_standing(custody, integrated_time=at, document=document)
+    except SealingKeyError:
+        return False
+    return True
+
+
 class OfflineVerifier:
     """Check fresh answers with the Sigstore verifier it is given (by default
     the packaged root) and an in-memory list history."""
@@ -281,8 +291,14 @@ class OfflineVerifier:
         mirror: Pair | None,
         document: trust.SealingKeyDocument,
         now: int,
-    ) -> tuple[trust.CustodyList, Pair]:
+    ) -> tuple[trust.CustodyList, Pair, tuple[trust.CustodyList, ...]]:
+        """The newest list that verifies under ``root`` and passes every rule
+        of check 4 at ``now``, with its pair; and every list that verifies and
+        passes the rules that no reading of the clock changes, whatever its
+        times at ``now``, for the final decision to choose among again at its
+        own reading of the clock."""
         best: tuple[trust.CustodyList, Pair] | None = None
+        standing: list[trust.CustodyList] = []
         failure = trust._refuse(4, "custody_list_unavailable", "neither trust host returned a pair")
         unverified = False
         for pair in (primary, mirror):
@@ -291,10 +307,16 @@ class OfflineVerifier:
             try:
                 at = _verify(root, pair)
                 candidate = trust.parse_custody_list(pair.raw)
-                trust.check_custody_list(candidate, integrated_time=at, now=now, document=document)
             except SealingKeyError as exc:
                 failure = exc
                 unverified = unverified or exc.reason == "custody_signature_invalid"
+                continue
+            if _stands(candidate, at, document):
+                standing.append(candidate)
+            try:
+                trust.check_custody_list(candidate, integrated_time=at, now=now, document=document)
+            except SealingKeyError as exc:
+                failure = exc
                 continue
             if best is None or candidate.issued_at > best[0].issued_at:
                 best = candidate, pair
@@ -306,7 +328,7 @@ class OfflineVerifier:
                 raise SealingKeyError(str(failure) + note, reason=failure.reason,
                                       step=failure.step)
             raise failure
-        return best
+        return best[0], best[1], tuple(standing)
 
     def _note(self, root: _Root) -> str:
         """What a refusal adds about ``root``: from its latest record while it
@@ -335,7 +357,7 @@ class OfflineVerifier:
             envelope, jwks=jwks, now=now, rules=trust.PRODUCTION_TOKEN_RULES
         )
         root = self._root
-        chosen, pair = self._select(root, primary, mirror, document, now)
+        chosen, pair, standing = self._select(root, primary, mirror, document, now)
         # A newer verified list supersedes an older one even when the image
         # has been removed or the epoch is no longer usable.
         with self._lock:
@@ -349,5 +371,5 @@ class OfflineVerifier:
                 self._newest = chosen
             return trust._checked_key(
                 parsed, claims, document, chosen, pair.raw, pair.bundle, now=now, suites=suites,
-                root=root.generation,
+                root=root.generation, lists=standing,
             )

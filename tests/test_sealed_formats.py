@@ -662,3 +662,39 @@ def test_tokens_are_bounded_and_their_keys_well_formed() -> None:
     with pytest.raises(SealingKeyError) as caught:
         trust.verify_token(f"{header}A.e30.c2ln", jwks={}, now=1)
     assert caught.value.reason == "invalid_token_header"
+
+
+UNREAD_MARKER = "unread-marker"
+# Each reader of outside bytes, given what it cannot read: bytes that are not
+# UTF-8 or not ASCII, JSON that does not parse, base64 that does not decode.
+CANNOT_READ: dict[str, Callable[[], object]] = {
+    "base64": lambda: formats.b64decode(UNREAD_MARKER + chr(0xE9), "a value"),
+    "one-spelling-not-ascii": lambda: formats.read_one_spelling(
+        UNREAD_MARKER.encode() + b"\xff", formats.FINAL_SUMMARY),
+    "one-spelling-not-json": lambda: formats.read_one_spelling(
+        b'{"' + UNREAD_MARKER.encode(), formats.FINAL_SUMMARY),
+    "answer-not-utf8": lambda: formats.read_api_answer(
+        UNREAD_MARKER.encode() + b"\xff", limit=None, what="an answer"),
+    "answer-not-json": lambda: formats.read_api_answer(
+        b'{"' + UNREAD_MARKER.encode(), limit=None, what="an answer"),
+    "detail-not-utf8": lambda: formats.parse_detail_plaintext(
+        UNREAD_MARKER.encode() + b"\xff", count=1),
+    "detail-not-json": lambda: formats.parse_detail_plaintext(
+        b'{"' + UNREAD_MARKER.encode(), count=1),
+    "create-not-json": lambda: formats.parse_sealed_create(b'{"' + UNREAD_MARKER.encode()),
+    "create-request-not-ascii": lambda: formats._parse_sealed_request(
+        b'"' + UNREAD_MARKER.encode() + b'\xff"'),
+    "header-text-not-ascii": lambda: formats._ascii(UNREAD_MARKER.encode() + b"\xff", "a text"),
+    "text-not-ascii": lambda: formats.field_text(UNREAD_MARKER + chr(0xE9)),
+}
+
+
+@pytest.mark.parametrize("name", list(CANNOT_READ))
+def test_what_a_reader_cannot_read_is_refused_with_nothing_of_it(name: str) -> None:
+    with pytest.raises(SealedFormatError) as caught:
+        CANNOT_READ[name]()
+    error = caught.value
+    # Raised once the decoder's handler has ended: no exception rides along,
+    # and with it none of the bytes or the text it holds.
+    assert (error.__cause__, error.__context__) == (None, None)
+    assert UNREAD_MARKER not in repr(error) + repr(error.args) + repr(vars(error))

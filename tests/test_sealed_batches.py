@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import stat
+from collections import Counter
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from sealed_standin import (
 )
 from sealed_trust_hosts import TrustHosts, forbid_network, without_sigstore
 from sealed_xwing import xwing_here
+from test_sealed_checker import carried, chain
 from test_sealed_trust import envelope
 
 import trustedrouter
@@ -671,6 +674,37 @@ def test_the_first_found_and_the_new_one_uncertain(world: World, tmp_path: Path)
     assert "cannot be found" in str(caught.value)
 
 
+@pytest.mark.parametrize("change", ["accepted", "another-job"])
+def test_a_replaced_job_that_changes_while_its_replacement_is_prepared_is_not_replaced(
+    world: World, tmp_path: Path, change: str
+) -> None:
+    first, second = tmp_path / "first.sealed.json", tmp_path / "second.sealed.json"
+    _uncertain(world, first)
+    sent_by_the_caller: list[int] = []
+
+    def requests() -> Iterator[dict[str, Any]]:
+        # The caller's own code, run as the requests are read: it sends the
+        # first job again, which is accepted, or puts another job in its place.
+        if change == "accepted":
+            assert world.client().batches.create(job_file=first).state == "accepted"
+        else:
+            other = tmp_path / "elsewhere" / first.name
+            other.parent.mkdir()
+            _uncertain(world, other)
+            other.replace(first)
+            body_path(other).replace(body_path(first))
+        sent_by_the_caller.append(len(world.posts()))
+        yield from REQUESTS
+
+    with pytest.raises(SealedJobFileError) as caught:
+        create(world, second, requests=requests(), replaces=first)
+    reason = "already_accepted" if change == "accepted" else "job_file_changed"
+    assert caught.value.reason == reason and caught.value.path == first
+    # Nothing of the second job is written or sent.
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("second")) == []
+    assert len(world.posts()) == sent_by_the_caller[0]
+
+
 def _uncertain_with(world: World, path: Path, **kwargs: Any) -> None:
     def drop(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("no answer", request=request)
@@ -714,6 +748,73 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
 
 def _gone_with(code: str, request: httpx.Request) -> httpx.Response:
     return error(410, code)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_what_a_lost_key_report_advises_can_be_done_as_it_says(
+    world: World, tmp_path: Path, accepted: bool
+) -> None:
+    path, again = tmp_path / "a.sealed.json", tmp_path / "again.sealed.json"
+    if accepted:
+        create(world, path)
+    else:
+        _uncertain(world, path)
+    world.standin.read_answers.append(functools.partial(_gone_with, "sealing_key_lost"))
+    with pytest.raises(SealedBatchReadError) as caught:
+        world.client().batches.open(path).refresh()
+    said = str(caught.value)
+    assert caught.value.outcome == "key_lost" and "not signed" in said
+    sent = len(world.posts())
+    if accepted:
+        # It says that replaces= cannot name this job, and that a new job
+        # without it runs the requests again as a second batch.
+        assert "replaces= cannot name it" in said and "create a new job without replaces=" in said
+        with pytest.raises(SealedJobFileError) as refused:
+            create(world, again, replaces=path)
+        assert refused.value.reason == "already_accepted" and not again.exists()
+        job = create(world, again)
+        assert read_job_file(again).replaces is None
+    else:
+        assert "with replaces= naming this job file" in said
+        job = create(world, again, replaces=path)
+        replaced = read_job_file(again).replaces
+        assert replaced is not None and replaced.batch_id == read_job_file(path).batch_id
+    assert job.state == "accepted" and len(world.posts()) == sent + 1
+    # The README gives the same advice.
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    lost = readme[readme.index("410 sealing_key_lost"):][:1500]
+    assert "without `replaces=`" in lost and "`replaces=` naming" in lost
+
+
+def test_each_read_checks_what_it_says_it_checks(world: World, tmp_path: Path) -> None:
+    job = create(world, tmp_path / "a.sealed.json")
+    standin = world.standin
+    batch = standin.jobs[job.id]
+    # refresh() of a running job: its status and counts are the gateway's
+    # word, as given, unchecked; no summary comes with them.
+    standin.read_answers.append(lambda r: json_response(200, {
+        "id": job.id, "status": "in_progress", "sealed": True,
+        "request_counts": {"total": 3, "completed": 7, "failed": 0}}))
+    running = job.refresh()
+    assert (running.status, running.request_counts, running.summary, running.ended) == (
+        "in_progress", {"total": 3, "completed": 7, "failed": 0}, None, False)
+    # wait() ends on a summary that verifies, whatever answers come with it;
+    # results() checks the whole set and yields nothing from a short one.
+    batch.ended = True
+    standin.read_answers.append(lambda r: standin.finished_read(batch, answers=[]))
+    ended = job.wait(timeout=60)
+    assert ended.ended and ended.summary is not None and ended.summary.completed == 3
+    standin.read_answers.append(lambda r: standin.finished_read(batch, answers=[]))
+    with pytest.raises(SealedCheckError) as caught:
+        list(job.results())
+    assert caught.value.check == 2
+    # partial_results() reads nothing until it is iterated.
+    reads = len(standin.seen)
+    later = job.partial_results()
+    assert len(standin.seen) == reads
+    with pytest.raises(SealedBatchReadError):
+        next(later)
+    assert len(standin.seen) == reads + 1
 
 
 def test_a_404_for_a_job_not_known_accepted_proves_nothing(world: World, tmp_path: Path) -> None:
@@ -2616,3 +2717,213 @@ def test_a_link_arriving_during_cleanup_is_preserved(
         kept = body
     assert kept.is_symlink() and kept.readlink() == Path(target.name)
     assert target.read_bytes() == b"keep this file" and job.state == "accepted"
+
+
+# --- what an answer can carry into an error, and the key a create goes with ------
+
+UNNAMED = "unnamed-marker"
+ROTATED = "tr-test-rotated-key"
+
+
+async def created_with(world: World, driver: str, path: Path, **kwargs: Any) -> Any:
+    """``create`` through the sync or the async client."""
+    arguments: dict[str, Any] = {
+        "endpoint": ENDPOINT, "model": MODEL, "requests": REQUESTS, "job_file": path, **kwargs}
+    if driver == "sync":
+        return world.client().batches.create(**arguments)
+    return await world.async_client().batches.create(**arguments)
+
+
+async def refreshed(world: World, driver: str, path: Path, **kwargs: Any) -> Any:
+    if driver == "sync":
+        return world.client().batches.open(path).refresh(**kwargs)
+    return await world.async_client().batches.open(path).refresh(**kwargs)
+
+
+async def waited(world: World, driver: str, path: Path, **kwargs: Any) -> Any:
+    if driver == "sync":
+        return world.client().batches.open(path).wait(**kwargs)
+    return await world.async_client().batches.open(path).wait(**kwargs)
+
+
+async def all_results(world: World, driver: str, path: Path) -> list[Any]:
+    if driver == "sync":
+        return list(world.client().batches.open(path).results())
+    return [r async for r in world.async_client().batches.open(path).results()]
+
+
+def undecodable(request: httpx.Request) -> httpx.Response:
+    """A 200 whose body does not decode by the content coding it names."""
+    return httpx.Response(200, content=b"not gzip at all",
+                          headers={"content-encoding": "gzip", "content-type": "application/json"})
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    # A create: it is no answer, and the same bytes go again.
+    world.standin.create_answers.append(undecodable)
+    job = await created_with(world, driver, path)
+    assert job.state == "accepted" and len(world.posts()) == 2 and len(set(world.posts())) == 1
+    # With no answer that decodes, the outcome stays not known; the error
+    # holds nothing of the request, the response or the exception.
+    world.standin.create_answers.extend([undecodable] * 20)
+    with pytest.raises(SealedCreateUncertainError) as uncertain:
+        await created_with(world, driver, tmp_path / "b.sealed.json", timeout=5)
+    world.standin.create_answers.clear()
+    assert "no answer (DecodingError)" in str(uncertain.value)
+    assert chain(uncertain.value) == [uncertain.value] and API_KEY not in carried(uncertain.value)
+    # A read: the same, until its time is over.
+    world.standin.read_answers.extend([undecodable] * 20)
+    with pytest.raises(SealedBatchReadError) as unread:
+        await refreshed(world, driver, path, timeout=10)
+    world.standin.read_answers.clear()
+    assert unread.value.outcome == "unavailable"
+    assert "no answer (DecodingError)" in str(unread.value)
+    assert chain(unread.value) == [unread.value] and API_KEY not in carried(unread.value)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_code_or_status_the_sdk_does_not_name_reaches_no_error(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    world.standin.create_answers.append(lambda r: error(400, UNNAMED))
+    with pytest.raises(SealedCreateError) as stopped:
+        await created_with(world, driver, tmp_path / "a.sealed.json")
+    assert stopped.value.reason == "unknown_code" and UNNAMED not in carried(stopped.value)
+    assert "400 with a code that the SDK does not name" in str(stopped.value)
+    path = tmp_path / "b.sealed.json"
+    job = await created_with(world, driver, path)
+    running = {"id": job.id, "status": UNNAMED, "sealed": True}
+    world.standin.read_answers.append(lambda r: json_response(200, running))
+    with pytest.raises(SealedBatchReadError) as unfinished:
+        await all_results(world, driver, path)
+    assert unfinished.value.outcome == "not_finished" and UNNAMED not in carried(unfinished.value)
+    assert "its status is unknown" in str(unfinished.value)
+    world.standin.read_answers.extend([lambda r: json_response(200, running)] * 50)
+    with pytest.raises(SealedBatchReadError) as late:
+        await waited(world, driver, path, timeout=30)
+    world.standin.read_answers.clear()
+    assert late.value.outcome == "timeout" and UNNAMED not in carried(late.value)
+    assert "its status was unknown" in str(late.value)
+    # A read that is not JSON: nothing of the parser's error rides along.
+    world.standin.read_answers.append(
+        lambda r: httpx.Response(200, content=b'{"id":"' + UNNAMED.encode()))
+    with pytest.raises(SealedFormatError) as unread:
+        await refreshed(world, driver, path)
+    assert unread.value.reason == "not_json" and chain(unread.value) == [unread.value]
+    assert UNNAMED not in carried(unread.value)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_the_codes_a_create_meets_during_the_rollout_are_named(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    # A sealed create with a pool, where the gateway takes none.
+    world.standin.create_answers.append(lambda r: error(400, "sealed_pool_unavailable"))
+    with pytest.raises(SealedCreateError) as refused:
+        await created_with(world, driver, tmp_path / "a.sealed.json")
+    assert refused.value.reason == "sealed_pool_unavailable"
+    assert "400 sealed_pool_unavailable" in str(refused.value)
+    # Creates closed for an hour, longer than the call's time.
+    world.standin.create_answers.append(
+        lambda r: error(503, "batch_creates_closed", headers={"retry-after": "3600"}))
+    with pytest.raises(SealedCreateUncertainError) as closed:
+        await created_with(world, driver, tmp_path / "b.sealed.json", timeout=5)
+    world.standin.create_answers.clear()
+    assert closed.value.reason == "batch_creates_closed"
+    assert "503 batch_creates_closed" in str(closed.value)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_create_whose_key_changes_before_its_first_send_sends_nothing(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    sync_client, async_client = world.client(), world.async_client()
+
+    def requests() -> Iterator[dict[str, Any]]:
+        # The caller's own code changes the client's key as the requests are read.
+        for request in REQUESTS:
+            sync_client.api_key = async_client.api_key = ROTATED
+            yield request
+
+    arguments: dict[str, Any] = {
+        "endpoint": ENDPOINT, "model": MODEL, "requests": requests(), "job_file": path}
+    with pytest.raises(SealedCreateError) as caught:
+        if driver == "sync":
+            sync_client.batches.create(**arguments)
+        else:
+            await async_client.batches.create(**arguments)
+    assert (caught.value.reason, caught.value.outcome) == ("api_key_changed", "stopped")
+    assert world.posts() == [] and ROTATED not in carried(caught.value)
+    # Both files stay; a client with the key they were sealed for sends them.
+    assert world.client().batches.create(job_file=path).state == "accepted"
+    assert [r.headers["authorization"] for r in world.standin.seen if r.method == "POST"] == [
+        f"Bearer {API_KEY}"]
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_create_whose_key_changes_between_attempts_sends_no_more(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    sync_client, async_client = world.client(), world.async_client()
+
+    def lost_then_changed(request: httpx.Request) -> httpx.Response:
+        sync_client.api_key = async_client.api_key = ROTATED
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    world.standin.create_answers.append(lost_then_changed)
+    arguments: dict[str, Any] = {
+        "endpoint": ENDPOINT, "model": MODEL, "requests": REQUESTS,
+        "job_file": tmp_path / "a.sealed.json"}
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        if driver == "sync":
+            sync_client.batches.create(**arguments)
+        else:
+            await async_client.batches.create(**arguments)
+    assert (caught.value.reason, caught.value.outcome) == ("api_key_changed", "uncertain")
+    assert [r.headers["authorization"] for r in world.standin.seen if r.method == "POST"] == [
+        f"Bearer {API_KEY}"]
+
+
+def test_a_step_that_carries_its_key_is_sent_with_it(world: World) -> None:
+    client = world.client(api_key=ROTATED)
+    step = _sealed_engine.HttpRequest("POST", _sealed_engine.BATCHES_PATH, api_key=API_KEY)
+    sent = batches_module._request_kwargs(client, step)["headers"]["authorization"]
+    plain = _sealed_engine.HttpRequest("GET", _sealed_engine.BATCHES_PATH)
+    assert sent == f"Bearer {API_KEY}"
+    assert batches_module._request_kwargs(client, plain)["headers"]["authorization"] == (
+        f"Bearer {ROTATED}")
+    assert API_KEY not in repr(step)
+
+
+def test_the_pool_terms_are_read_from_the_callers_mapping_once(
+    world: World, tmp_path: Path
+) -> None:
+    class Looked(Mapping[str, object]):
+        """Pool terms that answer each lookup after the first differently."""
+
+        def __init__(self) -> None:
+            self.terms = {"max_price": "150%", "finish_within": "2d"}
+            self.lookups: Counter[str] = Counter()
+
+        def __getitem__(self, name: str) -> object:
+            self.lookups[name] += 1
+            return self.terms[name] if self.lookups[name] == 1 else "7d"
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self.terms)
+
+        def __len__(self) -> int:
+            return len(self.terms)
+
+    pool = Looked()
+    job = create(world, tmp_path / "pool.sealed.json", model="trustedrouter/professional",
+                 pool=pool)
+    assert pool.lookups == {"max_price": 1, "finish_within": 1}
+    parsed = world.standin.jobs[job.id].parsed
+    assert parsed.pool is not None and parsed.pool.finish_within == "2d"
+    assert b'"pool":{"max_price":"150%","finish_within":"2d"}' in world.posts()[0]

@@ -125,12 +125,20 @@ def _install_reserved_header_hook(
     client.event_hooks = client.event_hooks
 
 
+def _own_query_only(request: httpx.Request, url: str) -> None:
+    """The request's URL with the query ``url`` has of its own and nothing
+    else: none of the client's default query parameters, which ``httpx``
+    merges into every request it builds."""
+    request.url = request.url.copy_with(query=httpx.URL(url).query or None)
+
+
 def _credential_free_request(
     client: httpx.Client,
     method: str,
     url: str,
     *,
     stream: bool = False,
+    own_query_only: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     """Send one SDK metadata/OAuth request without ambient credentials.
@@ -140,7 +148,9 @@ def _credential_free_request(
     ``auth=None`` also disables a configured client Auth object.  Redirects are
     disabled so the credential-free boundary cannot silently become a second
     cross-origin request. With ``stream=True`` the body is left unread, for
-    the caller to read and close.
+    the caller to read and close. With ``own_query_only=True`` the client's
+    default query parameters are left out too (``_own_query_only``), for a
+    fixed route that takes none of them.
     """
 
     # Standalone helpers accept a caller-owned client without constructing an
@@ -150,6 +160,8 @@ def _credential_free_request(
     # traffic on the shared client remains untouched.
     _install_reserved_header_hook(client, is_async=False)
     request = client.build_request(method, url, **kwargs)
+    if own_query_only:
+        _own_query_only(request, url)
     _strip_credentials(request.headers)
     _strip_reserved_headers(request.headers)
     request.extensions[_CREDENTIAL_FREE_MARKER] = True
@@ -163,10 +175,13 @@ async def _acredential_free_request(
     url: str,
     *,
     stream: bool = False,
+    own_query_only: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
     _install_reserved_header_hook(client, is_async=True)
     request = client.build_request(method, url, **kwargs)
+    if own_query_only:
+        _own_query_only(request, url)
     _strip_credentials(request.headers)
     _strip_reserved_headers(request.headers)
     request.extensions[_CREDENTIAL_FREE_MARKER] = True

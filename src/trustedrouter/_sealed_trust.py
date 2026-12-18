@@ -22,12 +22,15 @@ them:
 
 The production checker below fetches the key set of check 2 and both trust
 hosts' signed list pairs over its own transport, and the verifier in
-_sealed_custody checks those pairs with a refreshed Sigstore root. Once a
-check has returned, ``decide_then`` makes the one final decision to seal and
+_sealed_custody checks those pairs with a refreshed Sigstore root, keeping
+every list that verified and meets the rules no clock changes. Once a check
+has returned, ``decide_then`` makes the one final decision to seal and
 starts the seal: under the checker's list history lock, at a fresh reading
 of the clock, every rule that time can change is applied again to the
-evidence the check selected, and the encapsulation to the epoch key follows
-under the same lock, with nothing that can wait in between.
+evidence the check selected, the newest of the lists it kept included, and
+the encapsulation to the epoch key follows under the same lock, with nothing
+that can wait in between; once it returns, the clock is read and the rules
+applied once more.
 """
 
 from __future__ import annotations
@@ -528,8 +531,18 @@ def check_list_clock(*, issued_at: int, expires_at: int, now: int) -> None:
 
 def check_custody_list(custody: CustodyList, *, integrated_time: int, now: int,
                        document: SealingKeyDocument) -> None:
-    """Step 4's rules on a list whose signature verified at ``integrated_time``."""
+    """Step 4's rules on a list whose signature verified at ``integrated_time``:
+    its times against the clock, then the rules that no reading of the clock
+    changes."""
     check_list_clock(issued_at=custody.issued_at, expires_at=custody.expires_at, now=now)
+    check_list_standing(custody, integrated_time=integrated_time, document=document)
+
+
+def check_list_standing(custody: CustodyList, *, integrated_time: int,
+                        document: SealingKeyDocument) -> None:
+    """Step 4's rules on a list that no reading of the clock changes: issued
+    no more than 5 minutes ahead of its log time, and at least as new as the
+    list the document names (the same bytes at the same ``issued_at``)."""
     if custody.issued_at > integrated_time + MAX_CUSTODY_LIST_SKEW_SECONDS:
         raise _refuse(4, "custody_list_future_log_time",
                       "the custody list was issued more than 5 minutes ahead of its log time")
@@ -549,7 +562,7 @@ def check_custody_list(custody: CustodyList, *, integrated_time: int, now: int,
 class KeyEvidence:
     """What the client verified before it sealed, kept in the job file."""
 
-    document: bytes
+    document: bytes = field(repr=False)
     att: str = field(repr=False)
     custody_list: bytes = field(repr=False)
     custody_bundle: bytes = field(repr=False)
@@ -558,8 +571,12 @@ class KeyEvidence:
 @dataclass(frozen=True)
 class Freshness:
     """What a check selected that time can change, for the final decision to
-    seal: the token's times, the list's times and SHA-256, and which Sigstore
-    root verified the list (its generation in the verifier)."""
+    seal: the token's times, the list's times and SHA-256, which Sigstore
+    root verified the list (its generation in the verifier), and every list
+    that verified in the same check and passed the rules that no reading of
+    the clock changes, whether or not its times let it be chosen then
+    (``lists``): the decision chooses among them again at its own reading of
+    the clock."""
 
     token_iat: int
     token_exp: int
@@ -568,6 +585,7 @@ class Freshness:
     list_expires_at: int
     list_sha256: bytes = field(repr=False)
     root: int = 0
+    lists: tuple[CustodyList, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -589,6 +607,25 @@ def check_seal_window(epoch: SealingEpoch, *, now: int) -> None:
         raise _refuse(6, "seal_window", "the preferred epoch's seal window ends within a minute")
 
 
+def check_newest_list(fresh: Freshness, *, now: int) -> None:
+    """Check 4's newest list, chosen again at ``now``: no list of the check
+    (``fresh.lists``) other than the one it chose is within its times at
+    ``now`` and as new as that one or newer. A list issued more than 5
+    minutes ahead of the check's clock was not chosen then, and can be
+    within its times a moment later."""
+    for other in fresh.lists:
+        if other.sha256 == fresh.list_sha256 or other.issued_at < fresh.list_issued_at:
+            continue
+        try:
+            check_list_clock(issued_at=other.issued_at, expires_at=other.expires_at, now=now)
+        except SealingKeyError:
+            continue
+        if other.issued_at == fresh.list_issued_at:
+            raise _refuse(4, "custody_list_conflict", "the trust hosts' lists differ at one time")
+        raise _refuse(4, "custody_list_newer",
+                      "a newer custody list that verified is within its times at the decision")
+
+
 @dataclass(frozen=True)
 class SealDecision:
     """The final decision to seal with ``key``, made at ``at`` by the client's
@@ -605,6 +642,22 @@ def decide(checker: SealingKeyChecker, key: CheckedSealingKey, *,
     return decide_then(checker, key, clock=clock, then=lambda decision: decision)
 
 
+def _holding(key: CheckedSealingKey, now: int) -> None:
+    """Every rule that time can change, applied to the evidence ``key``'s
+    check selected, at ``now``: the token's issue time, expiry and future
+    skew (check 2); the list's expiry and issue time, and that no other list
+    of the check is now the newest (check 4); and the epoch's seal window
+    with its minute to spare (check 6)."""
+    fresh = key.freshness
+    if fresh is not None:
+        check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,
+                          now=now)
+        check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,
+                         now=now)
+        check_newest_list(fresh, now=now)
+    check_seal_window(key.epoch, now=now)
+
+
 def decide_then(checker: SealingKeyChecker, key: CheckedSealingKey, *,
                 clock: Callable[[], float], then: Callable[[SealDecision], _T]) -> _T:
     """The one final decision to seal with ``key``, made after its check has
@@ -614,26 +667,27 @@ def decide_then(checker: SealingKeyChecker, key: CheckedSealingKey, *,
 
     Under that lock (``deciding``, with no network there) the clock is read
     afresh, and every rule that time can change is applied again to the
-    evidence the check selected: the token's issue time, expiry and future
-    skew (check 2), the list's expiry and issue time (check 4), and the
-    epoch's seal window with its minute to spare (check 6). The checker
-    refuses there too when the list is no longer the newest it has accepted,
-    or when the Sigstore root that verified the list is no longer the one in
-    use. ``then`` runs only once the decision has passed, before the lock is
-    released; it must not wait (no file, no network, no caller's code), so
-    that nothing that can wait comes between the last look at the evidence
-    and the seal.
+    evidence the check selected (``_holding``), the newest list among those
+    of the check included. The checker refuses there too when the list is no
+    longer the newest it has accepted, or when the Sigstore root that
+    verified the list is no longer the one in use. ``then`` runs only once
+    the decision has passed, before the lock is released; it must not wait
+    (no file, no network, no caller's code), so that nothing that can wait
+    comes between the last look at the evidence and the seal.
+
+    Once ``then`` has returned, the clock is read once more and the same
+    rules are applied again. When one no longer holds, what ``then`` made
+    (the encapsulation) is dropped unused and the decision is refused. The
+    seal is authorized there, by the decision and this last look together:
+    what comes after them (sealing the requests into the body with that
+    encapsulation, writing the files) looks at the evidence no more.
     """
     with checker.deciding(key):
         now = int(clock())
-        fresh = key.freshness
-        if fresh is not None:
-            check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,
-                              now=now)
-            check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,
-                             now=now)
-        check_seal_window(key.epoch, now=now)
-        return then(SealDecision(key, now))
+        _holding(key, now)
+        made = then(SealDecision(key, now))
+        _holding(key, int(clock()))
+        return made
 
 
 def choose_key(document: SealingKeyDocument, *, now: int, suites: Sequence[str]
@@ -685,7 +739,8 @@ def check_envelope(envelope: bytes, *, jwks: Mapping[str, object], custody_list:
 
 def _checked_key(parsed: SealingKeyEnvelope, claims: TokenClaims, document: SealingKeyDocument,
                  custody: CustodyList, custody_list: bytes, custody_bundle: bytes, *,
-                 now: int, suites: Sequence[str], root: int = 0) -> CheckedSealingKey:
+                 now: int, suites: Sequence[str], root: int = 0,
+                 lists: Sequence[CustodyList] = ()) -> CheckedSealingKey:
     if claims.image_digest not in custody.image_digests:
         raise _refuse(5, "image_digest_not_in_custody_list",
                       "the token's image digest is not in the custody list")
@@ -695,7 +750,7 @@ def _checked_key(parsed: SealingKeyEnvelope, claims: TokenClaims, document: Seal
         image_digest=claims.image_digest, custody_list_issued_at=custody.issued_at,
         evidence=KeyEvidence(parsed.document, parsed.att, custody_list, custody_bundle),
         freshness=Freshness(claims.iat, claims.exp, claims.nbf, custody.issued_at,
-                            custody.expires_at, custody.sha256, root),
+                            custody.expires_at, custody.sha256, root, tuple(lists)),
     )
 
 
@@ -912,9 +967,10 @@ class _Deadline:
 def _looked_up(lookup: Callable[[], list[_AddressInfo]], deadline: _Deadline
                ) -> list[_AddressInfo]:
     """``lookup()``, a name lookup, on a helper thread that the fetch waits
-    for until its deadline. A lookup cannot be interrupted: one still running
-    then runs on by itself, and its result is dropped with it. At most
-    ``_MAX_LOOKUPS`` run at once; past that a fetch gets no answer."""
+    for until its deadline, the end of the thread included. A lookup cannot
+    be interrupted: one still running then runs on by itself, and its result
+    is dropped with it. At most ``_MAX_LOOKUPS`` run at once; past that a
+    fetch gets no answer."""
     deadline.check()
     lookups = _lookups  # the one a forked child replaces is not the one taken here
     if not lookups.acquire(blocking=False):
@@ -941,7 +997,12 @@ def _looked_up(lookup: Callable[[], list[_AddressInfo]], deadline: _Deadline
         raise
     while not done.is_set():
         done.wait(deadline.wait())
-    thread.join()
+    # The answer is in, and the helper ends with it. Its end (a finalizer of
+    # one of its thread-local values, say) is waited for as any stage of the
+    # fetch: a wait at a time, given up with the fetch at its deadline or
+    # when its call is stopped.
+    while thread.is_alive():
+        thread.join(deadline.wait())
     return found[0]
 
 
@@ -998,16 +1059,31 @@ class _TrustBody(httpx.SyncByteStream):
             self._connection.close()
 
 
+def _tls_context() -> ssl.SSLContext:
+    """The trust fetches' TLS: the chain verified to certifi's CA bundle (the
+    one httpx uses) and the host name checked, with the verification flags of
+    Python 3.13's default context. It is made here rather than by
+    ``ssl.create_default_context``, which writes the keys of each connection
+    to a file the environment names (``SSLKEYLOGFILE``): no key of a trust
+    fetch is written anywhere."""
+    import certifi
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # verifies the chain and the host name
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 class _TrustTransport(httpx.BaseTransport):
     """The production checker's transport for the evidence of checks 2 and 4:
     HTTP/1.1 over TLS, verified with httpx's own CA bundle (never one the
-    environment names), on a new connection for each request, closed with
-    its response; every stage of it within its fetch's deadline
-    (``_Deadline``). It makes a request only inside ``_fetch``."""
+    environment names) and with no key log (``_tls_context``), on a new
+    connection for each request, closed with its response; every stage of it
+    within its fetch's deadline (``_Deadline``). It makes a request only
+    inside ``_fetch``."""
 
     def __init__(self, ssl_context: ssl.SSLContext | None = None) -> None:
-        self._ssl_context = (httpx.create_ssl_context(trust_env=False) if ssl_context is None
-                             else ssl_context)
+        self._ssl_context = _tls_context() if ssl_context is None else ssl_context
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         deadline = _FETCHING.get()
@@ -1081,6 +1157,21 @@ def trust_client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
             "accept-encoding": "identity",
         },
     )
+
+
+def _made_trust_client(transport: httpx.BaseTransport | None) -> httpx.Client:
+    """``trust_client``, or check 2's refusal when it cannot be made (its TLS
+    context, say), raised once the failure's handler has ended, so that it
+    carries nothing of the failure."""
+    client: httpx.Client | None = None
+    try:
+        client = trust_client(transport)
+    except Exception:  # noqa: BLE001 -- Whatever failed, the refusal names its check alone.
+        client = None
+    if client is None:
+        raise _refuse(2, "trust_client_unavailable",
+                      "the client for the trust fetches could not be made")
+    return client
 
 
 def _fetch(client: httpx.Client, url: str, *, limit: int, clock: Callable[[], float]) -> bytes:
@@ -1207,7 +1298,7 @@ class ProductionSealingKeyChecker:
     def _trust_client(self) -> httpx.Client:
         with self._client_lock:
             if self._client is None:
-                self._client = trust_client(self._transport)
+                self._client = _made_trust_client(self._transport)
             return self._client
 
     def _verifier(self) -> OfflineVerifier:
@@ -1227,18 +1318,25 @@ class ProductionSealingKeyChecker:
             except Exception:  # noqa: BLE001 -- No network, a read-only home, a TUF error.
                 root = None  # A failed refresh keeps the root in use.
             ended = (self._clock(), root is None)
-            try:
-                # The root in place first, then the schedule, in one value: a
-                # child forked in between keeps its root and the refresh due.
-                if self._offline is None:
-                    self._offline = OfflineVerifier(root, update_failed=root is None)
-                elif root is None:
-                    self._offline.update_failed()
-                else:
-                    self._offline.use(root)
-            finally:
-                # The attempt counts even when no root could be loaded.
-                self._schedule = ended
+            # The root in place first, then the schedule, in one value: a
+            # child forked in between keeps its root and the refresh due.
+            if root is None:
+                try:
+                    if self._offline is None:
+                        self._offline = OfflineVerifier(None, update_failed=True)
+                    else:
+                        self._offline.update_failed()
+                except Exception:
+                    # Not even the packaged root loads: the failed attempt counts all the same.
+                    self._schedule = ended
+                    raise
+            elif self._offline is None:
+                self._offline = OfflineVerifier(root)
+            else:
+                self._offline.use(root)
+            # Recorded once the root is in place: an install that did not end
+            # (an interrupt) records nothing, and the refresh stays due.
+            self._schedule = ended
             return self._offline
 
     def _refresh_due(self) -> bool:

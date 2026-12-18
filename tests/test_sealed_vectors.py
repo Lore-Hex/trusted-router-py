@@ -3,21 +3,26 @@
 The vectors are made by the gateway repository and copied here by
 scripts/sync_sealed_vectors.py. Every file and every set in it is either run
 below or named with the reason (a file in NOT_RUN, a set in NOT_RUN_SETS); a
-set the inventory does not know fails the build. Where this Python's
-cryptography has no ML-KEM-768, the X-Wing steps that need it are checked as
-the SDK's refusal of X-Wing by name, and every other step of those cases
-still runs; CI's X-Wing job runs them all (tests/sealed_xwing.py).
+set the inventory does not know fails the build. Below the top level of a
+file, every set of cases, and each case in it by its place and name, is
+either taken by a test (``taken``), run by another test file from a copy
+that must equal it, or named with the reason; a case or a set that none of
+them covers fails the build too. Where this Python's cryptography has no
+ML-KEM-768, the X-Wing steps that need it are checked as the SDK's refusal
+of X-Wing by name, and every other step of those cases still runs; CI's
+X-Wing job runs them all (tests/sealed_xwing.py).
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +31,7 @@ import pytest
 
 import trustedrouter.batches as batches
 from trustedrouter import TrustedRouter
+from trustedrouter import _batch_cli as tool
 from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_custody as custody
@@ -34,6 +40,7 @@ from trustedrouter import _sealed_formats as formats
 from trustedrouter import _sealed_jobfile as jobfile
 from trustedrouter import _sealed_trust as trust
 from trustedrouter._sealed_errors import (
+    SealedBatchesNotTakenError,
     SealedCheckError,
     SealedCreateError,
     SealedCryptoUnavailableError,
@@ -44,7 +51,7 @@ from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence
 
 pytest.importorskip("cryptography")
 
-from sealed_standin import API_KEY, ROOT
+from sealed_standin import API_KEY, ROOT, unknown_field_seal
 from sealed_xwing import XWING_REQUIRED, xwing_here
 
 VECTORS = Path(__file__).parent / "fixtures" / "sealed-batches"
@@ -66,7 +73,7 @@ RUN = {
     # Run as the files the job file and command-line tests run, which they
     # must equal (test_the_job_file_and_verify_vectors_are_the_ones_run).
     "job-file.json": {"set", "about", "cases"},
-    "tool.json": {"set", "about", "verify"},
+    "tool.json": {"set", "about", "create_dry_run", "results", "verify"},
     "answers.json": {"set", "about", "cases", "run_names", "reads_as_received", "partial_read"},
     "spelling.json": {"set", "about", "objects"},
     "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
@@ -90,15 +97,10 @@ NOT_RUN = {
     "encapsulation randomness; the SDK carries none, and "
     "cryptography's ML-KEM-768 takes no given randomness",
 }
-# Sets of a file that is run, which the SDK's tests do not run yet.
-NOT_RUN_SETS = {
-    "tool.json": {
-        "create_dry_run": "the command-line tool's create --dry-run, which the SDK's tool does "
-        "not have yet (work on the tool, not on the checks it runs): not run",
-        "results": "the command-line tool's results, which the SDK's tool does not have yet "
-        "(work on the tool, not on the checks it runs): not run",
-    },
-}
+# Sets of a file that is run, which the SDK's tests do not run: none. (The
+# command-line tool's create --dry-run and results run through the
+# library's own calls, below.)
+NOT_RUN_SETS: dict[str, dict[str, str]] = {}
 # Objects of spelling.json that only the gateway reads or writes.
 STORAGE_ONLY_OBJECTS = {"stored receipt", "manifest, v 2", "stored answer", "deletion marker"}
 SCHEMAS = {
@@ -113,6 +115,92 @@ SCHEMAS = {
 
 def vectors(name: str) -> Any:
     return json.loads((VECTORS / name).read_bytes())
+
+
+# Each set of cases below a file's top level that a test of this file runs,
+# by the file and the set's dotted path in it, with the cases it takes, each
+# by its place and name (``case_ids``). It is filled as the tests are
+# defined, before any of them runs.
+TAKEN: dict[tuple[str, str], set[str]] = {}
+
+
+def case_ids(cases: object) -> list[str]:
+    """Each case of a set by its place and its name (``name``, ``variant``,
+    ``object`` or ``mode``, whichever it has), or, in a set that is an object
+    of cases, by its member's name."""
+    if isinstance(cases, dict):
+        return list(cases)
+    assert isinstance(cases, list)
+    ids = []
+    for place, case in enumerate(cases):
+        named = [case[k] for k in ("name", "variant", "object", "mode") if k in case]
+        ids.append(f"{place}:{named[0] if named else ''}")
+    return ids
+
+
+def set_at(name: str, path: str) -> Any:
+    value = vectors(name)
+    for part in path.split("."):
+        value = value[part]
+    return value
+
+
+def taken(name: str, path: str, only: Callable[[Any], bool] | None = None) -> list[Any]:
+    """The cases of the set at ``path`` of the file ``name`` that a test
+    runs (those ``only`` keeps), recorded for the inventory."""
+    cases = set_at(name, path)
+    chosen = [(i, c) for i, c in zip(case_ids(cases), cases, strict=True)
+              if only is None or only(c)]
+    TAKEN.setdefault((name, path), set()).update(i for i, _ in chosen)
+    return [c for _, c in chosen]
+
+
+def taken_by_name(name: str, path: str) -> list[str]:
+    """The member names of a set that is an object of cases, recorded for
+    the inventory."""
+    names = case_ids(set_at(name, path))
+    TAKEN.setdefault((name, path), set()).update(names)
+    return sorted(names)
+
+
+def case_sets(value: object, path: str = "") -> Iterator[tuple[str, list[str]]]:
+    """Every set of cases below the top level of a vector file, by its dotted
+    path, with its cases' ids: a list of objects, or an object whose members
+    are all objects. A set's own cases are not looked into."""
+    if isinstance(value, list):
+        if value and all(isinstance(member, dict) for member in value):
+            yield path, case_ids(value)
+        return
+    if not isinstance(value, dict):
+        return
+    if path and value and all(isinstance(member, dict) for member in value.values()):
+        yield path, case_ids(value)
+        return
+    for key, member in value.items():
+        yield from case_sets(member, f"{path}.{key}" if path else key)
+
+
+def run_elsewhere() -> dict[tuple[str, str], set[str]]:
+    """The sets that another test file runs from its own copy, which
+    test_the_job_file_and_verify_vectors_are_the_ones_run holds equal to the
+    set here: the cases that file takes."""
+    import test_batch_cli
+    import test_batch_jobs
+
+    jobs = {f"{place}:{case['variant']}" for place, case in enumerate(test_batch_jobs.CASES)}
+    verify = {f"{place}:{case['variant']}"
+              for place, case in enumerate(set_at("tool.json", "verify.cases"))
+              if case["variant"] in test_batch_cli.VERIFY_VARIANTS}
+    return {("job-file.json", "cases"): jobs, ("tool.json", "verify.cases"): verify}
+
+
+def named_not_run() -> dict[tuple[str, str], set[str]]:
+    """Cases of a set that is run, named with the reason: the objects of
+    spelling.json that only the gateway reads or writes."""
+    objects = set_at("spelling.json", "objects")
+    return {("spelling.json", "objects"): {
+        f"{place}:{obj['object']}" for place, obj in enumerate(objects)
+        if obj["object"] in STORAGE_ONLY_OBJECTS}}
 
 
 def b64(value: str) -> bytes:
@@ -155,6 +243,18 @@ def test_every_vector_set_is_run_or_named_with_its_reason() -> None:
     assert NOT_RUN_SETS.keys() <= RUN.keys()
     objects = {o["object"] for o in vectors("spelling.json")["objects"]}
     assert objects == SCHEMAS.keys() | STORAGE_ONLY_OBJECTS
+
+
+def test_every_case_below_the_top_level_is_run_or_named_with_its_reason() -> None:
+    found = {(name, path): ids for name in RUN for path, ids in case_sets(vectors(name))}
+    elsewhere, named = run_elsewhere(), named_not_run()
+    assert TAKEN.keys() | elsewhere.keys() | named.keys() == found.keys()
+    for key, ids in found.items():
+        run = TAKEN.get(key, set()) | elsewhere.get(key, set())
+        assert run | named.get(key, set()) == set(ids), key
+        assert not run & named.get(key, set()), key
+    # The sets the client runs here include the command-line tool's.
+    assert {("tool.json", "create_dry_run"), ("tool.json", "results.cases")} <= TAKEN.keys()
 
 
 def test_the_job_file_and_verify_vectors_are_the_ones_run() -> None:
@@ -260,7 +360,7 @@ def test_the_sync_script_copies_a_commit_and_finds_a_stale_copy(
 # --- epochs: DeriveKeyPair, key ids, the result-signing key -------------------
 
 
-@pytest.mark.parametrize("name", sorted(EPOCHS))
+@pytest.mark.parametrize("name", taken_by_name("epochs.json", "epochs"))
 def test_epochs(name: str) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -319,7 +419,7 @@ def _header(inputs: dict[str, Any]) -> bytes:
     ).encode()
 
 
-@pytest.mark.parametrize("case", vectors("header-and-id.json")["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("header-and-id.json", "cases"), ids=lambda c: c["name"])
 def test_header_and_id(case: dict[str, Any]) -> None:
     inputs = case["inputs"]
     assert formats.owner_hash(inputs["api_key_preimage"]) == inputs["owner"]
@@ -343,7 +443,7 @@ def test_header_and_id(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    "entry", vectors("header-and-id.json")["refused_inputs"], ids=lambda e: e["variant"]
+    "entry", taken("header-and-id.json", "refused_inputs"), ids=lambda e: e["variant"]
 )
 def test_header_inputs_that_are_refused(entry: dict[str, Any]) -> None:
     assert entry["expect"] == "refused"
@@ -403,7 +503,7 @@ def _kem_output(case: dict[str, Any]) -> crypto.KemOutput:
     return crypto.KemOutput(shared, enc)
 
 
-@pytest.mark.parametrize("case", SEALING["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("sealing.json", "cases"), ids=lambda c: c["name"])
 def test_sealing(case: dict[str, Any]) -> None:
     suite = case["recipient"]["suite"]
     info = bytes.fromhex(case["info_hex"])
@@ -523,7 +623,7 @@ def _open_create(body: bytes, owner: str, private: bytes) -> int | None:
     return None
 
 
-@pytest.mark.parametrize("case", SEALING["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("sealing.json", "cases"), ids=lambda c: c["name"])
 def test_bodies_that_must_not_open(case: dict[str, Any]) -> None:
     suite = case["recipient"]["suite"]
     private = bytes.fromhex(case["recipient"]["private_hex"])
@@ -556,7 +656,8 @@ def test_bodies_that_must_not_open(case: dict[str, Any]) -> None:
         ), variant["variant"]
 
 
-@pytest.mark.parametrize("entry", SEALING["bodies_that_are_refused"], ids=lambda e: e["variant"])
+@pytest.mark.parametrize("entry", taken("sealing.json", "bodies_that_are_refused"),
+                         ids=lambda e: e["variant"])
 def test_bodies_that_are_refused(entry: dict[str, Any]) -> None:
     body = entry["body_json"].encode()
     reason = entry["expect"]["refused"]
@@ -609,7 +710,8 @@ def _result_key(name: str) -> tuple[bytes, bool]:
     return bytes.fromhex(key["private_hex"]), not needs_xwing(key["suite"])
 
 
-@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("receipt-refusal-detail.json", "cases"),
+                         ids=lambda c: c["name"])
 def test_receipts(case: dict[str, Any]) -> None:
     this, other = _view(case["this_batch"]), _view(case["another_batch"])
     assert (this.batch_id, other.batch_id) == (
@@ -652,7 +754,8 @@ def test_receipts(case: dict[str, Any]) -> None:
         assert got == entry["expect"], entry["variant"]
 
 
-@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("receipt-refusal-detail.json", "cases"),
+                         ids=lambda c: c["name"])
 def test_refusals(case: dict[str, Any]) -> None:
     this = _view(case["this_batch"])
     for refusal in case["refusals"]:
@@ -684,7 +787,8 @@ def test_refusals(case: dict[str, Any]) -> None:
         assert got == entry["expect"], entry["variant"]
 
 
-@pytest.mark.parametrize("case", DETAILS["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("receipt-refusal-detail.json", "cases"),
+                         ids=lambda c: c["name"])
 def test_validation_details(case: dict[str, Any]) -> None:
     this, other = _view(case["this_batch"]), _view(case["another_batch"])
     detail = case["validation_detail"]
@@ -734,7 +838,8 @@ def test_validation_details(case: dict[str, Any]) -> None:
         assert got == expected, entry["variant"]
 
 
-@pytest.mark.parametrize("entry", DETAILS["detail_plaintexts"], ids=lambda e: e["variant"])
+@pytest.mark.parametrize("entry", taken("receipt-refusal-detail.json", "detail_plaintexts"),
+                         ids=lambda e: e["variant"])
 def test_detail_plaintexts(entry: dict[str, Any]) -> None:
     try:
         opened = formats.parse_detail_plaintext(b64(entry["plaintext_b64"]), count=entry["count"])
@@ -758,7 +863,8 @@ ANSWER_LIMITS = {
 
 
 @pytest.mark.parametrize(
-    "entry", DETAILS["answers_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+    "entry", taken("receipt-refusal-detail.json", "answers_as_received"),
+    ids=lambda e: f"{e['case']}-{e['variant']}"
 )
 def test_answers_as_received(entry: dict[str, Any]) -> None:
     case = {c["name"]: c for c in DETAILS["cases"]}[entry["case"]]
@@ -817,7 +923,8 @@ def client_answering(answer: Callable[[httpx.Request], httpx.Response]) -> Trust
 
 
 @pytest.mark.parametrize(
-    "entry", DETAILS["replies_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+    "entry", taken("receipt-refusal-detail.json", "replies_as_received"),
+    ids=lambda e: f"{e['case']}-{e['variant']}"
 )
 def test_replies_as_received(entry: dict[str, Any], tmp_path: Path) -> None:
     case = {c["name"]: c for c in DETAILS["cases"]}[entry["case"]]
@@ -878,7 +985,7 @@ def _check_hpke_doc(
 # --- answers: checks 1 to 4 ---------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ANSWERS["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("answers.json", "cases"), ids=lambda c: c["name"])
 def test_answers(case: dict[str, Any]) -> None:
     view = checks.batch_view(
         header=b64(case["header_b64"]),
@@ -993,7 +1100,7 @@ def test_a_summary_signed_for_another_header_is_refused() -> None:
     assert (caught.value.check, caught.value.reason) == (1, "summary_header_hash")
 
 
-@pytest.mark.parametrize("case", ANSWERS["cases"], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", taken("answers.json", "cases"), ids=lambda c: c["name"])
 def test_reads_of_a_finished_job(case: dict[str, Any]) -> None:
     view = checks.batch_view(
         header=b64(case["header_b64"]),
@@ -1018,7 +1125,8 @@ def test_reads_of_a_finished_job(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    "entry", ANSWERS["reads_as_received"], ids=lambda e: f"{e['case']}-{e['variant']}"
+    "entry", taken("answers.json", "reads_as_received"),
+    ids=lambda e: f"{e['case']}-{e['variant']}"
 )
 def test_reads_as_received(entry: dict[str, Any]) -> None:
     case = ANSWER_CASES[entry["case"]]
@@ -1041,8 +1149,15 @@ def test_reads_as_received(entry: dict[str, Any]) -> None:
     assert got == entry["expect"]
 
 
+# The one partial read's expectations: what opens, and what is reported.
+PARTIAL_OPENED = taken("answers.json", "partial_read.expect.opened")
+PARTIAL_REPORTED = taken("answers.json", "partial_read.expect.reported")
+
+
 def test_a_partial_read_opens_what_verifies_and_reports_the_rest(tmp_path: Path) -> None:
     entry = ANSWERS["partial_read"]
+    assert (PARTIAL_OPENED, PARTIAL_REPORTED) == (entry["expect"]["opened"],
+                                                  entry["expect"]["reported"])
     case = ANSWER_CASES[entry["case"]]
     view = checks.batch_view(
         header=b64(case["header_b64"]),
@@ -1086,7 +1201,7 @@ def test_a_partial_read_opens_what_verifies_and_reports_the_rest(tmp_path: Path)
     assert sent == [f"GET /api/beta/batches/{view.batch_id}?partial=1"]
 
 
-@pytest.mark.parametrize("entry", ANSWERS["run_names"], ids=lambda e: e["variant"])
+@pytest.mark.parametrize("entry", taken("answers.json", "run_names"), ids=lambda e: e["variant"])
 def test_run_names(entry: dict[str, Any]) -> None:
     try:
         formats.check_run(entry["run"], allow_empty=False)
@@ -1101,7 +1216,7 @@ def test_run_names(entry: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize(
     "obj",
-    [o for o in vectors("spelling.json")["objects"] if o["object"] in SCHEMAS],
+    taken("spelling.json", "objects", only=lambda o: o["object"] in SCHEMAS),
     ids=lambda o: o["object"],
 )
 def test_spelling(obj: dict[str, Any]) -> None:
@@ -1137,8 +1252,11 @@ class _Shake128Stream:
         return out
 
 
+RFC9180_VECTORS = taken("primitives/hpke-rfc9180.json", "vectors")
+
+
 def test_rfc9180_x25519_hkdf_sha256_aes_256_gcm() -> None:
-    (vector,) = vectors("primitives/hpke-rfc9180.json")["vectors"]
+    (vector,) = RFC9180_VECTORS
     assert (vector["mode"], vector["kem_id"], vector["kdf_id"], vector["aead_id"]) == (0, 32, 1, 2)
     suite = formats.SUITE_X25519
     private, public = crypto.derive_key_pair(suite, bytes.fromhex(vector["ikmR"]))
@@ -1164,7 +1282,7 @@ def test_rfc9180_x25519_hkdf_sha256_aes_256_gcm() -> None:
 
 
 @pytest.mark.parametrize(
-    "vector", vectors("primitives/hpke-pq.json")["vectors"], ids=lambda v: hex(v["kem_id"])
+    "vector", taken("primitives/hpke-pq.json", "vectors"), ids=lambda v: hex(v["kem_id"])
 )
 def test_hpke_pq(vector: dict[str, Any]) -> None:
     """ML-KEM-768 alone (KEM 0x0041) and X-Wing (0x647a), from draft-ietf-hpke-pq.
@@ -1226,12 +1344,20 @@ def test_key_evidence_repr_shows_none_of_it() -> None:
     assert "token" not in repr(evidence) and "list" not in repr(evidence)
 
 
+def test_key_evidence_repr_shows_none_of_its_four_parts() -> None:
+    parts = ("part-one-marker", "part-two-marker", "part-three-marker", "part-four-marker")
+    evidence = KeyEvidence(parts[0].encode(), parts[1], parts[2].encode(), parts[3].encode())
+    assert [part for part in parts if part in repr(evidence)] == []
+
+
 # --- the key document: step 4's six checks --------------------------------------
 
 KEY_DOCUMENT = vectors("sealing-document.json")
 # The cases whose rule is the bundle's own Sigstore verification.
-SIGNATURE_CASES = [c for c in KEY_DOCUMENT["cases"] if c["variant"].startswith("bundle_")]
-CHECK_CASES = [c for c in KEY_DOCUMENT["cases"] if not c["variant"].startswith("bundle_")]
+SIGNATURE_CASES = taken("sealing-document.json", "cases",
+                        only=lambda c: c["variant"].startswith("bundle_"))
+CHECK_CASES = taken("sealing-document.json", "cases",
+                    only=lambda c: not c["variant"].startswith("bundle_"))
 
 
 def test_the_key_documents_policy_is_the_sdks() -> None:
@@ -1369,3 +1495,157 @@ def test_the_key_documents_valid_bundle_verifies(tmp_path: Path) -> None:
     root = vector_root(tmp_path)
     assert library_refusal(root, listed, bundle) is None
     assert custody._verify(root, custody.Pair(listed, bundle)) == integrated
+
+
+# --- the command-line tool's create --dry-run and results, through the library ----
+
+TOOL = vectors("tool.json")
+DRY_RUNS = taken("tool.json", "create_dry_run")
+RESULTS = TOOL["results"]
+RESULT_CASES = taken("tool.json", "results.cases")
+
+
+class VectorChecker:
+    """The key check with sealing-document.json's valid evidence and its test
+    trust: the six checks at the client's clock for the case's sealing suite,
+    the list's log time from its bundle, verified under the vector's root."""
+
+    def __init__(self, root: Any, suite: str) -> None:
+        self.root, self.suite = root, suite
+
+    def ready(self) -> None:
+        return None
+
+    def check(self, envelope: bytes, *, now: int, suites: Sequence[str]) -> CheckedSealingKey:
+        assert self.suite in suites
+        _, listed, bundle = key_case(KEY_DOCUMENT["valid"])
+        integrated = custody._verify(self.root, custody.Pair(listed, bundle))
+        return trust.check_envelope(envelope, jwks=json.loads(KEY_DOCUMENT["jwks_json"]),
+                                    custody_list=listed, custody_bundle=bundle,
+                                    integrated_time=integrated, now=now, suites=(self.suite,))
+
+    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+
+def given_randomness(case: dict[str, Any]) -> Any:
+    """The case's randomness, as a create draws it: its seal id, its result
+    seed, and the encapsulation from ikm_e (for X-Wing, whose ML-KEM-768 takes
+    no given randomness here, the case's enc, checked by decapsulation with
+    the epoch's key and its X25519 half against ikm_e)."""
+    given = case["randomness"]
+    ikm_e = bytes.fromhex(given["ikm_e_hex"])
+
+    def encapsulate(suite: str, public: bytes) -> crypto.KemOutput:
+        assert suite == case["suite"]
+        if suite == formats.SUITE_X25519:
+            return crypto._encapsulate_x25519_with(public, ikm_e)
+        enc = b64(json.loads(case["expect"]["job_file_json"])["enc"])
+        assert enc[1088:] == crypto._x25519_public(ikm_e[32:])
+        private = bytes.fromhex(EPOCHS["epoch"]["suites"][suite]["private_hex"])
+        return crypto.KemOutput(crypto.decapsulate(suite, private, enc), enc)
+
+    return engine._SealingRandomness(bytes.fromhex(given["seal_id_hex"]),
+                                     bytes.fromhex(given["result_seed_hex"]), encapsulate)
+
+
+@pytest.mark.parametrize("case", DRY_RUNS, ids=lambda c: c["variant"])
+def test_the_tools_dry_run_creates(case: dict[str, Any], tmp_path: Path,
+                                   monkeypatch: pytest.MonkeyPatch,
+                                   capsys: pytest.CaptureFixture[str]) -> None:
+    expect = case["expect"]
+    args = case["args"]
+    # A request's plaintext is its line's exact bytes without the line ending.
+    lines = case["requests_jsonl"].encode("utf-8").splitlines()
+    assert [line.decode("utf-8") for line in lines] == expect["plaintexts"]
+    requests = [json.loads(line) for line in lines]
+
+    def as_lines(given: Any) -> tuple[list[bytes], list[str]]:
+        assert [dict(item) for item in given] == requests
+        return list(lines), [item["custom_id"] for item in requests]
+
+    monkeypatch.setattr(engine, "serialize_requests", as_lines)
+    monkeypatch.setattr(engine, "_fresh_randomness", lambda: given_randomness(case))
+    monkeypatch.setattr(crypto, "preferred_suites",
+                        lambda: tuple(dict.fromkeys((case["result_suite"], case["suite"]))))
+    checker = VectorChecker(vector_root(tmp_path), case["suite"])
+    monkeypatch.setattr(trust, "production_checker", lambda: checker)
+    monkeypatch.setattr(batches, "_clock", lambda: float(KEY_DOCUMENT["now"]))
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        if request.url.path == trust.SEALING_KEY_PATH:
+            return httpx.Response(200, content=KEY_DOCUMENT["valid"]["answer_json"].encode())
+        # Today's gateway takes no sealed create: nothing is created, and the
+        # two files the create wrote first are the dry run's.
+        return unknown_field_seal(request)
+
+    client = TrustedRouter(api_key=case["api_key"], base_url=f"{ROOT}/v1", telemetry=False,
+                           client=httpx.Client(transport=httpx.MockTransport(answer)))
+    path = tmp_path / args[args.index("--job") + 1]
+
+    def create() -> object:
+        return client.batches.create(
+            endpoint=args[args.index("--endpoint") + 1], model=args[args.index("--model") + 1],
+            requests=requests, job_file=path)
+
+    if needs_xwing(case["suite"]) or needs_xwing(case["result_suite"]):
+        refused_by_name(create)
+        assert sent == [] and list(tmp_path.glob("*.sealed.*")) == []
+        return
+    with pytest.raises(SealedBatchesNotTakenError):
+        create()
+    body = path.parent / jobfile.body_file_name(path)
+    assert path.read_bytes() == expect["job_file_json"].encode("utf-8")
+    assert body.read_bytes() == expect["body_file"].encode("utf-8")
+    assert [r.url.path for r in sent] == [trust.SEALING_KEY_PATH, engine.BATCHES_PATH]
+    assert sent[1].content == body.read_bytes()
+    # The body opens to the plaintexts under epochs.json's keys.
+    created = formats.parse_sealed_create(body.read_bytes())
+    job = jobfile.read_job_file(path)
+    private = bytes.fromhex(EPOCHS["epoch"]["suites"][case["suite"]]["private_hex"])
+    context = crypto.recipient(case["suite"], private, created.seal.enc, job.header)
+    assert [context.open(formats.item_aad(i), sealed)
+            for i, sealed in enumerate(created.requests)] == lines
+    # The tool's line, as the tool writes it.
+    suite, result_suite = engine.suites_of(job)
+    tool._write_compact_ascii_json({
+        "dry_run": True, "batch_id": job.batch_id, "count": job.count, "suite": suite,
+        "result_suite": result_suite, "job_file": path.name, "body_file": body.name})
+    assert capsys.readouterr().out == expect["stdout"]
+    assert expect["exit_code"] == 0
+
+
+@pytest.mark.parametrize("case", RESULT_CASES, ids=lambda c: c["variant"])
+def test_the_tools_results(case: dict[str, Any], tmp_path: Path,
+                           capsys: pytest.CaptureFixture[str]) -> None:
+    expect, args = case["expect"], RESULTS["args"]
+    path = tmp_path / args[2]
+    path.write_bytes(RESULTS["job_file_json"].encode("utf-8"))
+    reads: list[str] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        reads.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, content=case["read_response_json"].encode("utf-8"),
+                              headers={"content-type": "application/json"})
+
+    job = client_answering(answer).batches.open(path)
+    if expect["exit_code"] != 0:
+        with pytest.raises(SealedCheckError) as caught:
+            list(job.results())
+        assert tool._verify_check_failure(caught.value) == expect["exit_code"]
+        assert capsys.readouterr().out == expect["stdout"] and expect["answers_jsonl"] is None
+        return
+    status = job.refresh()
+    results = list(job.results())
+    assert status.summary is not None and reads == [f"GET {engine.BATCHES_PATH}/{job.id}"] * 2
+    # answers.jsonl: one plaintext a line, in request order, once the whole
+    # set has passed.
+    out = tmp_path / args[args.index("--out") + 1]
+    out.write_bytes(b"".join(result.plaintext + b"\n" for result in results))
+    assert out.read_text("utf-8") == expect["answers_jsonl"]
+    tool._write_compact_ascii_json({
+        "verified": True, "batch_id": job.id, "status": status.summary.status,
+        "count": status.summary.count, "written": len(results)})
+    assert capsys.readouterr().out == expect["stdout"]

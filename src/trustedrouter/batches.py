@@ -6,10 +6,15 @@ token was minted, an enclave running an image on the signed custody list held
 the key's private half. Each answer comes back signed by the key's epoch and
 sealed to a result key, which this client makes or the caller passes in
 (``result_key``, kept elsewhere): its public half goes in the batch's header,
-and its private half is never sent. The SDK checks the receipt, the final
-summary and every answer before it shows anything. An **unsealed** batch
-(``create_unsealed``) is the existing API, unchanged. A sealed batch says
-``sealed: true``.
+and its private half is never sent. What each call checks is in its own
+docstring: ``create`` accepts the batch on what the epoch signed for it;
+``refresh`` checks a receipt it has not had yet and, once the job has ended,
+the signed summary, while the status and counts of a running job are the
+gateway's word, unchecked; ``wait`` ends on a summary that verifies;
+``results`` yields nothing before the summary and the whole set of answers
+have passed their checks. An **unsealed** batch (``create_unsealed``) is the
+existing API, unchanged: protected at rest under a key the gateway holds,
+not sealed to the caller. A sealed batch says ``sealed: true``.
 
     job = client.batches.create(
         endpoint="/v1/chat/completions",
@@ -42,16 +47,20 @@ that host's own bundle under a refreshed Sigstore root (the packaged one until
 a refresh succeeds), and needs that list to authorize the image the
 attestation token attests. Everything that can wait is prepared before the
 key is fetched; then, with nothing that can wait in between, it decides once
-more at a fresh reading of the clock and encapsulates to the epoch's key in
-one hold of a lock. Unless every check passes, it refuses to seal
-(``SealingKeyError``). And until the gateway accepts sealed creates, it
-answers one as an unknown field, which ``create`` reports plainly.
+more at a fresh reading of the clock (on the newest of the lists the check
+kept that is within its times then) and encapsulates to the epoch's key in
+one hold of a lock, and reads the clock once more before that encapsulation
+is used. Unless every check passes, it refuses to seal (``SealingKeyError``).
+And until the gateway accepts sealed creates, it answers one as an unknown
+field, which ``create`` reports plainly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import os
 import threading
 import time
@@ -214,8 +223,11 @@ def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.Htt
         headers[name] = value
     if client.workspace_id:
         headers["x-trustedrouter-workspace"] = client.workspace_id
-    if client.api_key:
-        headers["authorization"] = f"Bearer {client.api_key}"
+    # A create's step carries the key it is sent with: the one its owner was
+    # hashed from, taken once when the call began.
+    api_key = step.api_key if step.api_key is not None else client.api_key
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
     kwargs: dict[str, Any] = {"headers": headers}
     if step.content is not None:
         # Sealed creates send the stored bytes, so the ordinary JSON check
@@ -236,10 +248,13 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
                              response.content)
 
 
-# What fetching and reading the /sealing-key answer can raise: a transport
-# failure (an ``OSError`` from a transport passed in among them), and a URL,
-# header or body that cannot be read (httpx builds the next request of a
-# redirect even when it follows none).
+# What sending a request of a sealed call and reading its answer can raise: a
+# transport failure (an ``OSError`` from a transport passed in among them), and
+# a URL, header or body that cannot be read (a body whose content coding does
+# not decode, say; httpx builds the next request of a redirect even when it
+# follows none). Each is no answer, named by its type alone: nothing of the
+# exception (its request, with the API key in its headers, or its response)
+# goes on.
 _UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
            OSError)
 # The GET's own Accept-Encoding: only the codings check 1 reads, whatever the
@@ -257,7 +272,7 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
     is no answer, which check 1 refuses."""
     try:
         response = _credential_free_request(client, "GET", url, stream=True,
-                                            headers=_KEY_HEADERS)
+                                            own_query_only=True, headers=_KEY_HEADERS)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -281,7 +296,7 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
     """``_sealing_key`` for the async client."""
     try:
         response = await _acredential_free_request(client, "GET", url, stream=True,
-                                                   headers=_KEY_HEADERS)
+                                                   own_query_only=True, headers=_KEY_HEADERS)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -350,9 +365,16 @@ async def _off_loop(run: Callable[[], engine.Reply]) -> tuple[engine.Reply, Exce
     When the call is cancelled, the work is told to stop (``trust.stopping_on``:
     no later fetch or refresh starts, and a fetch under way ends at its next
     wait, within its deadline) and waited for before the cancellation goes
-    on: nothing of it outlives the call, and what it ends with is dropped."""
+    on: nothing of it outlives the call, and what it ends with is dropped.
+
+    What is awaited is the executor's own future for the thread, which
+    completes only when the thread has returned, and which no cancellation
+    reaches: not one of the call's, nor one of the loop's shutdown, which
+    cancels tasks (a task wrapping the thread would be cancelled while the
+    thread runs on)."""
     stop = threading.Event()
-    worker = asyncio.ensure_future(asyncio.to_thread(_stoppable, run, stop))
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, functools.partial(contextvars.copy_context().run, _stoppable, run, stop))
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
@@ -378,7 +400,7 @@ class _SyncDriver:
             response = _transport.request_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
-        except (InternalError, httpx.TransportError) as exc:
+        except _UNREAD as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
 
@@ -415,7 +437,7 @@ class _AsyncDriver:
             response = await _transport.arequest_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
-        except (InternalError, httpx.TransportError) as exc:
+        except _UNREAD as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
 
@@ -442,8 +464,10 @@ class _AsyncDriver:
 
 
 def _context(client: TrustedRouter | AsyncTrustedRouter) -> engine.Context:
+    """The call's context: the client's API key taken once, as the call
+    finds it, and a way to read it as it is later (``engine.Context``)."""
     return engine.Context(api_key=client.api_key, checker=trust.production_checker(),
-                          clock=_clock)
+                          clock=_clock, api_key_now=lambda: client.api_key)
 
 
 class SealedBatchJob:
@@ -469,16 +493,20 @@ class SealedBatchJob:
         return read_job_file(self.job_file, expected_id=self._opened_id).state
 
     def refresh(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> SealedBatchStatus:
-        """Reads the job: its status and counts while it runs (and its receipt,
-        checked, when the job file holds none yet); its summary, checked, once
-        it has ended."""
+        """Reads the job. While it runs: its ``status`` and ``request_counts``
+        as the gateway says them, unsigned and unchecked (``summary`` is
+        None), and its receipt, checked, when the job file holds none yet.
+        Once it has ended: its signed summary, checked, whose status is the
+        one returned. The answers are neither read nor checked here."""
         return self._driver.run(engine.refresh(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
             history=self._replacement_history))
 
     def wait(self, *, timeout: float) -> SealedBatchStatus:
         """``refresh`` until the job has ended, with the pauses the server
-        suggests, for at most ``timeout`` seconds."""
+        suggests, for at most ``timeout`` seconds. It ends on a final
+        summary that verifies; whether the answers are all there, and
+        verify, is for ``results``."""
         return self._driver.run(engine.wait(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
             history=self._replacement_history))
@@ -499,9 +527,11 @@ class SealedBatchJob:
     def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                         ) -> Iterator[SealedBatchResult]:
         """For a job given up before it ended (its key was lost): the answers
-        that exist, each verified, in index order. Not the whole job. The
-        gateway does not serve them yet: it answers such a job as lost, and
-        this raises :class:`SealedBatchReadError` with ``outcome == "key_lost"``."""
+        that exist, each verified on its own, in index order. Not the whole
+        job. The read is made when the iterator is first advanced, not when
+        this is called. The gateway's first release of sealed batches serves
+        no such answers: it answers the read as lost, and the first advance
+        raises :class:`SealedBatchReadError` with ``outcome == "key_lost"``."""
         checked = self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -510,9 +540,11 @@ class SealedBatchJob:
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
         """Asks the gateway to delete the finished job's answers; the job file
-        stays. The gateway does not delete sealed batches yet, so this raises
-        :class:`SealedBatchReadError`. A finished sealed job is served for 28
-        days after it ends and removed by the storage's 30-day age rule."""
+        stays. In the gateway's first release of sealed batches deletion is
+        off: there is no delete route, so this raises
+        :class:`SealedBatchReadError`, and a finished sealed job is served for
+        28 days after it ends and then removed by the storage's 30-day age
+        rule (a read is then answered ``404``)."""
         self._driver.run(engine.delete(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
@@ -597,13 +629,17 @@ class Batches:
         Prepares what can wait (the body file, the randomness, the result key
         and the serialized requests), gets and checks the sealing key, then
         decides on it once more at a fresh reading of the clock and
-        encapsulates to the epoch's key in one hold of a lock (if a check
-        fails, ``SealingKeyError``: nothing is sealed or sent, and no file is
-        left). It then seals, writes the job file and the sealed body
-        (``job_file``, and its ``.body`` beside it), sends the create, checks
-        the receipt, marks the job file accepted and removes the stored body.
-        A create whose outcome is not known is sent again, the same bytes, for
-        up to ``timeout`` seconds.
+        encapsulates to the epoch's key in one hold of a lock, reading the
+        clock once more after the encapsulation: the seal is authorized by
+        that decision and that last look together (if a check fails,
+        ``SealingKeyError``: nothing is sealed or sent, and no file is left).
+        It then seals, writes the job file and the sealed body (``job_file``,
+        and its ``.body`` beside it), sends the create, checks the receipt,
+        marks the job file accepted and removes the stored body. A create
+        whose outcome is not known is sent again, the same bytes, for up to
+        ``timeout`` seconds. Every attempt goes with the API key the call
+        began with, the one the batch's owner is hashed from; when the
+        client's key has changed, nothing more is sent.
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 
@@ -613,10 +649,14 @@ class Batches:
         ``replaces`` go with a new batch only, and are refused there).
         ``replaces`` names the job file of a batch whose requests these are,
         sealed again on the caller's word: a second batch may then run and be
-        charged beside the first. The job file keeps the ``custom_id`` list
-        unless ``keep_custom_ids=False``. ``pool`` holds the Pool terms
-        (``max_price``, ``finish_within``, and optionally ``on_deadline`` and
-        ``min_privacy``).
+        charged beside the first. It names only a job not known to be
+        accepted, which is read once more before anything of the new job is
+        written or sent (no promise across processes). The job file keeps the
+        ``custom_id`` list unless ``keep_custom_ids=False``. ``pool`` holds the
+        Pool terms (``max_price``, ``finish_within``, and optionally
+        ``on_deadline`` and ``min_privacy``), each looked up in the mapping
+        once; the gateway's first release of sealed batches refuses a sealed
+        create with a pool (``SealedCreateError``, ``sealed_pool_unavailable``).
         """
         path = _path(job_file)
         if _check_create_arguments(endpoint, model, requests):
