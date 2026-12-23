@@ -1001,8 +1001,8 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
             reason=outcome.reason, outcome="not_taken", job_file=path, status_code=400)
     return SealedCreateUncertainError(
         "an instance of the gateway answered the create's seal block as an unknown field: it "
-        "does not take sealed batches yet. This body was sent before without an answer that "
-        f"settled it, so another instance may have taken it. {_MAY_EXIST}",
+        "does not take sealed batches yet. This body may have been sent before, without an "
+        f"answer that settled it, so another instance may have taken it. {_MAY_EXIST}",
         reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400)
 
 

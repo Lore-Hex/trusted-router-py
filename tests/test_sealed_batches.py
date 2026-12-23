@@ -3420,6 +3420,8 @@ async def test_a_client_that_sends_again_by_itself_is_promised_nothing(
     assert len(set(world.posts())) == 1 and len(world.posts()) == 2
     assert len(world.standin.jobs) == 1 and body_path(path).exists()
     assert "This sending of the body created nothing. If anything else sent" in str(caught.value)
+    assert "a hook or a transport of your HTTP client that sends a request again" in (
+        str(caught.value))
     assert "that batch may exist" in str(caught.value) and "remove" not in str(caught.value)
 
 

@@ -1137,8 +1137,8 @@
   {
     "name": "sealed-first-refusal-says-what-it-cannot-see",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "The SDK sent the body once. Unless your HTTP client \"\n            \"sends a request again by itself (a hook or a transport that retries), nothing was \"\n            \"created, and the job",
-    "after": "Nothing was \"\n            \"created, and the job",
+    "before": "            \"block as an unknown field. This sending of the body created nothing. If anything \"\n            \"else sent the same body (another call with this job file, or a hook or a transport \"\n            \"of your HTTP client that sends a request again), that batch may exist, and reading \"\n            \"it takes the job file.\",\n",
+    "after": "            \"block as an unknown field. Nothing was created, and the job file and the \"\n            \"stored body can be removed.\",\n",
     "test": "tests/test_sealed_batches.py::test_a_client_that_sends_again_by_itself_is_promised_nothing[async]"
   },
   {

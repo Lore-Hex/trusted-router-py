@@ -638,9 +638,9 @@ without the hook (but after a `SealingKeyError` there is no job file: nothing wa
 sealed). What a hook raises counts only for the very request that the SDK made;
 for any other, such as one of the hook's own or one that your client's
 authentication built in place of the SDK's, it is no answer. Leave such hooks off
-the client that you use for sealed batches. A hook that hides a part of a URL from a
-log does that on a copy: once a request itself names another URL, its answer counts
-no more.
+the client that you use for sealed batches. The answer to a batch request counts while
+that request names the method and the URL it was sent to, whatever its query and
+fragment: a hook that hides more of a URL from a log does that on a copy.
 
 Give sealed batches an HTTP client that sends each request once. The SDK cannot see
 what a hook or a transport of your own sends again, so what it says of a create is
@@ -790,12 +790,12 @@ new body: that sending created nothing. Keep the job file all the same when anyt
 else may have sent the body (another call with the job file, or a hook or a transport
 that sends a request again): a batch that another instance took is read with that
 file. When another call has recorded meanwhile that the batch was accepted, `create`
-returns it. After an attempt whose answer was lost, the same answer says only that
-one instance does not take them, so `create` reports `SealedCreateUncertainError`.
-Both files stay each time. The gateway's first release of sealed batches takes no
-sealed create with `pool=`: it raises `SealedCreateError` with
-`reason == "sealed_pool_unavailable"`. Nor does it take a model that calls
-several others for each request (`sealed_model_unavailable`).
+returns it. To a stored body, or after an attempt whose answer was lost, the same
+answer says only that one instance does not take them, so `create` reports
+`SealedCreateUncertainError`. Both errors leave the two files as they are. The
+gateway's first release of sealed batches takes no sealed create with `pool=`: it
+raises `SealedCreateError` with `reason == "sealed_pool_unavailable"`. Nor does it
+take a model that calls several others for each request (`sealed_model_unavailable`).
 
 Unsealed batches are today's API, and protected differently: they are
 encrypted at rest using the cloud key service, and their answers are not
