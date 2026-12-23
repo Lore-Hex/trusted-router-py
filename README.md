@@ -584,8 +584,10 @@ A create whose outcome is not known (no answer, an answer that cannot be
 read, a `429` or `5xx`, an unknown key) is sent again, the same bytes, while
 another attempt fits in `timeout` seconds; the SDK never seals the same requests
 a second time by itself. A sealed call's `timeout` bounds when an attempt may
-start: the first is always made, and none starts once that time is over. It does
-not cut short an attempt under way, which has your HTTP client's own timeouts.
+start: the first is always made, and none starts once that time is over. An
+attempt starts when the SDK decides on it, just before it builds the request: what
+your own code does from then on (a slow hook, say) belongs to the attempt. The time
+does not cut short an attempt under way, which has your HTTP client's own timeouts.
 A call that has to wait longer for its next attempt than the time left ends at
 once, before its time is over, and says that no further attempt fits. The time
 runs on a clock that setting the machine's time of day does not move. One more read
@@ -597,14 +599,16 @@ Between attempts the SDK makes pauses of its own, which grow to 30 seconds (to
 60 between the reads of `wait()`). A create is sent again after a `429` or any
 `5xx`, and a read or a delete is made again after a `429`, `502`, `503` or `504`.
 Such an answer, or a running job's, can ask for a longer pause, up to 60 seconds:
-in `retry-after-ms`, or without it in `Retry-After`, as a number (a date is not
-used). The hint of any other answer is not used either. The client's
+in `retry-after-ms`, or, without a usable one, in `Retry-After`, as a number (a date
+is not used). The hint of any other answer is not used either. The client's
 `max_retries` does not count these attempts.
 
 Every attempt of a create goes with the API key the call began with, the one the
-batch's owner is hashed from: if the client's key changes during the call,
-nothing more is sent (`reason == "api_key_changed"`). A read goes with the key
-that the client has at that moment. If a create's outcome stays
+batch's owner is hashed from, and without your HTTP client's own authentication.
+Before each attempt the SDK looks at the client's key: when it has changed,
+nothing more is sent (`reason == "api_key_changed"`). A read or a delete goes with the
+key that the client has then, or with your HTTP client's authentication when it has
+one. If a create's outcome stays
 unknown, `SealedCreateUncertainError` says that the batch may exist; run
 `create(job_file=...)` alone to send the stored body again (the bytes sealed
 before, with no new fetch or check of the sealing key), `refresh()` the job,
@@ -635,6 +639,12 @@ sealed). What a hook raises counts only for the very request that the SDK made;
 for any other, such as one of the hook's own or one that your client's
 authentication built in place of the SDK's, it is no answer. Leave such hooks off
 the client that you use for sealed batches.
+
+Give sealed batches an HTTP client that sends each request once. The SDK cannot see
+what a hook or a transport of your own sends again, so what it says of a create's
+first attempt holds only when that was sent once. An authentication that builds a
+read's request anew should hand on the request's `extensions`, by which the SDK
+puts its own headers right.
 
 What a read is answered depends on the gateway, and the SDK reports each
 answer as it comes. While the gateway keeps a finished batch, `results()`
@@ -773,7 +783,8 @@ except SealingKeyError as exc:
 
 Until the gateway accepts sealed creates (the switch its design calls
 `sealedCreateMode`), it answers one as an unknown field, which `create`
-reports as `SealedBatchesNotTakenError` when it was the body's first sending.
+reports as `SealedBatchesNotTakenError` when it was the body's first sending:
+nothing was created, provided that your HTTP client sent the request once.
 After an attempt whose answer was lost, the same answer says only that one
 instance does not take them, so `create` reports `SealedCreateUncertainError`
 and keeps both files. The gateway's first release of sealed batches takes no

@@ -3303,8 +3303,10 @@ async def test_an_error_that_is_not_all_about_this_request_is_no_answer(
 class Signing(httpx.Auth):
     """Authentication of the caller's, which makes requests of its own.
     ``token``: one for a token first, which is refused. ``login``: one to
-    where the batch request was redirected. ``anew``: another object in place
-    of the batch request. ``raises`` for the last status, or leaves it."""
+    where the batch request was redirected. ``turned``: the batch request
+    itself, sent on to there. ``anew``: another object in place of the batch
+    request, and ``marked``: one that keeps its extensions. ``raises`` for the
+    last status, or leaves it."""
 
     def __init__(self, what: str, raises: bool) -> None:
         self.what, self.raises = what, raises
@@ -3316,15 +3318,21 @@ class Signing(httpx.Auth):
             first = yield request
             assert first.next_request is not None
             answer = yield first.next_request
+        elif self.what == "turned":
+            first = yield request
+            assert first.next_request is not None
+            request.url = first.next_request.url
+            answer = yield request
         else:
-            answer = yield httpx.Request(request.method, request.url.copy_merge_params({"s": "1"}),
-                                         headers=request.headers)
+            answer = yield httpx.Request(
+                request.method, request.url.copy_merge_params({"s": "1"}), headers=request.headers,
+                extensions=request.extensions if self.what == "marked" else None)
         if self.raises:
             answer.raise_for_status()
 
 
 @pytest.mark.parametrize("raises", [True, False])
-@pytest.mark.parametrize("what", ["token", "login"])
+@pytest.mark.parametrize("what", ["token", "login", "turned"])
 @pytest.mark.parametrize("driver", ["sync", "async"])
 async def test_what_authentication_was_answered_is_no_answer_about_the_batch(
     world: World, tmp_path: Path, driver: str, what: str, raises: bool
@@ -3334,7 +3342,7 @@ async def test_what_authentication_was_answered_is_no_answer_about_the_batch(
     standin = world.standin
     client = with_hooks(world, driver)
     client._client.auth = Signing(what, raises)
-    if what == "login":
+    if what != "token":
         standin.read_answers.append(
             lambda r: httpx.Response(302, headers={"location": f"{ROOT}/login"}))
     before = len(standin.seen)
@@ -3345,9 +3353,11 @@ async def test_what_authentication_was_answered_is_no_answer_about_the_batch(
     assert not unread.value.proof_of_acceptance
     assert ("no answer (HTTPStatusError)" if raises else
             "no answer (a response to another request)") in str(unread.value)
-    assert [r.url.path for r in standin.seen[before:]] == (
-        ["/token"] if what == "token" else
-        [f"/api/beta/batches/{read_job_file(path).batch_id}", "/login"])
+    read = f"/api/beta/batches/{read_job_file(path).batch_id}"
+    assert [r.url.path for r in standin.seen[before:]] == {
+        "token": ["/token"], "login": [read, "/login"],
+        "turned": ["/login", "/login"],  # one object, seen twice: the stand-in keeps it
+    }[what]
     # None of it runs on a create, which carries the call's one key.
     assert (await on(client, driver, "create", tmp_path / "b.sealed.json")).state == "accepted"
 
@@ -3359,12 +3369,89 @@ async def test_a_read_that_authentication_built_anew_is_still_a_read(
     path = tmp_path / "a.sealed.json"
     await created_with(world, driver, path)
     client = with_hooks(world, driver)
-    client._client.auth = Signing("anew", False)
+    client._client.headers["x-tr-client"] = "stale"
+    answers, seen = world.standin.read_answers, world.standin.seen
+    for what in ("anew", "marked"):
+        client._client.auth = Signing(what, False)
+        assert (await on(client, driver, "refresh", path)).status == "in_progress"
+        # The SDK finds the request by its extensions to put its own headers right.
+        assert ("x-tr-client" in seen[-1].headers) is (what == "anew")
+        answers.append(functools.partial(_refused_with, 410, "batch_expired"))
+        with pytest.raises(SealedBatchReadError) as expired:
+            await on(client, driver, "refresh", path)
+        assert (expired.value.outcome, expired.value.status_code) == ("expired", 410)
+        # Its hint for a pause is used: a minute, which does not fit in.
+        before = len(seen)
+        answers.append(lambda r: error(429, "rate_limited", headers={"retry-after": "60"}))
+        with pytest.raises(SealedBatchReadError) as later:
+            await on(client, driver, "refresh", path, timeout=10)
+        assert (later.value.status_code, len(seen) - before) == (429, 1)
+        # Raised by a hook or by the authentication, no status counts for it.
+        client._client.auth = Signing(what, True)
+        answers.append(functools.partial(_refused_with, 410, "batch_expired"))
+        with pytest.raises(SealedBatchReadError) as unread:
+            await on(client, driver, "refresh", path, timeout=0.5)
+        assert (unread.value.outcome, unread.value.status_code) == ("unavailable", None)
+    assert world.pauses == []
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_client_that_sends_again_by_itself_is_promised_nothing(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    # A hook sends the create's own request a second time, and raises for that
+    # answer, which an instance without sealed batches gave. The SDK sees one
+    # attempt. The first sending made the batch.
+    transport = httpx.MockTransport(world.standin.handler)
+
+    def taken(request: httpx.Request) -> httpx.Response:
+        world.standin.open_create(request)
+        return error(503, "batch_creates_closed")
+
+    def hook(response: httpx.Response) -> None:
+        if response.status_code == 503:
+            with httpx.Client(transport=transport) as other:
+                other.send(response.request).raise_for_status()
+
+    path = tmp_path / "a.sealed.json"
+    world.standin.create_answers.extend([taken, unknown_field_seal])
+    with pytest.raises(SealedBatchesNotTakenError) as caught:
+        await on(with_hooks(world, driver, response=hook), driver, "create", path, timeout=1.5)
+    assert len(set(world.posts())) == 1 and len(world.posts()) == 2
+    assert len(world.standin.jobs) == 1 and body_path(path).exists()
+    said = str(caught.value)
+    assert "Unless your HTTP client sends a request again by itself" in said
+    assert said.index("Unless") < said.index("nothing was created") < said.index("can be removed")
+
+
+@pytest.mark.parametrize("host", ["trusted.example", "api.confidential.example"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_private_host_is_asked_on_a_verified_connection_alone(
+    world: World, tmp_path: Path, driver: str, host: str
+) -> None:
+    from trustedrouter._verified_transport import AsyncVerifiedClient, VerifiedClient
+    from trustedrouter.attestation import AttestationVerificationError
+
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    seen = world.standin.seen
+    before = len(seen)
+    client = with_hooks(world, driver)
+    client.base_url = f"https://{host}/v1"
+    for call in ("refresh", "wait", "delete"):
+        with pytest.raises(AttestationVerificationError):
+            await on(client, driver, call, path, timeout=5)
+    assert len(seen) == before and world.pauses == []
+    with pytest.raises(AttestationVerificationError):
+        await on(client, driver, "create", tmp_path / "b.sealed.json")
+    assert [r.url.path for r in seen[before:]] == ["/sealing-key"]
+    client._verified = (VerifiedClient if driver == "sync" else AsyncVerifiedClient)(
+        transport=httpx.MockTransport(world.standin.handler))
     assert (await on(client, driver, "refresh", path)).status == "in_progress"
-    world.standin.read_answers.append(functools.partial(_refused_with, 410, "batch_expired"))
-    with pytest.raises(SealedBatchReadError) as expired:
+    world.standin.read_answers.append(functools.partial(_refused_with, 404, "not_found"))
+    with pytest.raises(SealedBatchReadError):
         await on(client, driver, "refresh", path)
-    assert (expired.value.outcome, expired.value.status_code) == ("expired", 410)
+    assert {r.url.host for r in seen[before:]} == {host}
 
 
 @pytest.mark.parametrize("driver", ["sync", "async"])

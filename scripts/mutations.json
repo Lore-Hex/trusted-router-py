@@ -906,7 +906,7 @@
   {
     "name": "sealed-hook-answer-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request)\n",
+    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request, place)\n",
     "after": "            except ZeroDivisionError:\n                raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]",
     "expected_count": 2,
@@ -915,7 +915,7 @@
   {
     "name": "sealed-hook-answer-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request)\n",
+    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request, place)\n",
     "after": "            except ZeroDivisionError:\n                raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-unread]",
     "expected_count": 2,
@@ -924,7 +924,7 @@
   {
     "name": "sealed-hook-key-status-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request)\n",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request, place)\n",
     "after": "        except ZeroDivisionError:\n            raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
     "expected_count": 2,
@@ -933,7 +933,7 @@
   {
     "name": "sealed-hook-key-status-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request)\n",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request, place)\n",
     "after": "        except ZeroDivisionError:\n            raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
     "expected_count": 2,
@@ -942,7 +942,7 @@
   {
     "name": "sealed-hook-status-of-another-request",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or response.is_success):\n",
+    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or _place(request) != place or response.is_success):\n",
     "after": "    if response.is_success:\n",
     "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[sync-response-elsewhere]"
   },
@@ -970,7 +970,7 @@
   {
     "name": "sealed-hook-raised-for-a-success",
     "file": "src/trustedrouter/batches.py",
-    "before": "\n            or response.is_success):\n",
+    "before": " or response.is_success):\n",
     "after": "):\n",
     "test": "tests/test_sealed_batches.py::test_an_error_raised_for_a_success_is_no_answer[sync-unread]"
   },
@@ -1054,30 +1054,32 @@
   {
     "name": "sealed-hook-request-like-this-one",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or response.is_success):\n",
-    "after": "    if (_place(_asked(error) or request) != _place(request) or response.is_success):\n",
+    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or _place(request) != place or response.is_success):\n",
+    "after": "    if (_place(_asked(error) or request) != place or response.is_success):\n",
     "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[async-response-the same again]"
   },
   {
     "name": "sealed-answer-about-a-token",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
+    "before": "    if asked is None or _place(asked) != place:\n",
     "after": "    if False:\n",
     "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[sync-token-False]"
   },
   {
     "name": "sealed-answer-of-a-login",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
+    "before": "    if asked is None or _place(asked) != place:\n",
     "after": "    if asked is None:\n",
     "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[async-login-False]"
   },
   {
     "name": "sealed-read-built-anew",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
-    "after": "    if asked is not request:\n",
-    "test": "tests/test_sealed_batches.py::test_a_read_that_authentication_built_anew_is_still_a_read[sync]"
+    "before": "        return _heard(response, place)\n",
+    "after": "        return _heard(response, place) if _asked(response) is request else engine.NoAnswer(\"another\")\n",
+    "test": "tests/test_sealed_batches.py::test_a_read_that_authentication_built_anew_is_still_a_read[sync]",
+    "expected_count": 2,
+    "occurrence": 0
   },
   {
     "name": "sealed-read-signed-in-its-query",
@@ -1092,6 +1094,45 @@
     "before": "    how = {\"follow_redirects\": False,\n",
     "after": "    how = {\"follow_redirects\": True,\n",
     "test": "tests/test_sealed_batches.py::test_no_redirect_is_followed[sync]"
+  },
+  {
+    "name": "sealed-request-turned-raised",
+    "file": "src/trustedrouter/batches.py",
+    "before": "            or _place(request) != place or response.is_success):\n",
+    "after": "            or response.is_success):\n",
+    "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[sync-turned-True]"
+  },
+  {
+    "name": "sealed-request-turned-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        return _heard(response, place)\n",
+    "after": "        return _heard(response, _place(request))\n",
+    "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[sync-turned-False]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-request-turned-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        return _heard(response, place)\n",
+    "after": "        return _heard(response, _place(request))\n",
+    "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[async-turned-False]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-private-host-of-a-read",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    require_verified(client._verified or client._client, url,\n                     {\"json\": {\"model\": step.sealed_model}})\n",
+    "after": "    if step.content is not None:\n        require_verified(client._verified or client._client, url,\n                     {\"json\": {\"model\": step.sealed_model}})\n",
+    "test": "tests/test_sealed_batches.py::test_a_private_host_is_asked_on_a_verified_connection_alone[sync-trusted.example]"
+  },
+  {
+    "name": "sealed-first-refusal-says-what-it-cannot-see",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "The SDK sent the body once. Unless your HTTP client \"\n            \"sends a request again by itself (a hook or a transport that retries), nothing was \"\n            \"created, and the job",
+    "after": "Nothing was \"\n            \"created, and the job",
+    "test": "tests/test_sealed_batches.py::test_a_client_that_sends_again_by_itself_is_promised_nothing[async]"
   },
   {
     "name": "sealed-hook-body-that-was-read",

@@ -248,25 +248,27 @@ def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.Htt
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
     kwargs: dict[str, Any] = {"headers": headers}
+    url = _host_root(client) + step.path
     if step.api_key is not None:
         # A caller's default HTTP auth must not replace this call's owner.
-        target = httpx.URL(_host_root(client) + step.path)
+        target = httpx.URL(url)
         if target.userinfo:
             raise httpx.InvalidURL("sealed creates require a URL without user information")
         kwargs["auth"] = httpx.Auth()
         kwargs["extensions"] = {
             _CREATE_OWNER: _create_binding(target, headers["authorization"])}
     if step.content is not None:
-        # Sealed creates send the stored bytes, so the ordinary JSON check
-        # cannot see the model. Use the header bound to these bytes on every
-        # attempt, including a resend from a job file.
         if not step.sealed_model:
             raise ValueError("sealed create missing its model")
-        require_verified(client._verified or client._client, _host_root(client) + step.path,
-                         {"json": {"model": step.sealed_model}})
         kwargs["content"] = step.content
     if step.params:
         kwargs["params"] = dict(step.params)
+    # Every attempt, a read and a delete too: a private host needs a verified
+    # connection, and so does a private model. A sealed create sends the
+    # stored bytes, where the ordinary JSON check cannot see the model: it
+    # goes by the header bound to them, on a resend from a job file as well.
+    require_verified(client._verified or client._client, url,
+                     {"json": {"model": step.sealed_model}})
     return kwargs
 
 
@@ -296,15 +298,16 @@ def _place(request: httpx.Request) -> tuple[str, httpx.URL]:
     return request.method, request.url.copy_with(query=None)
 
 
-def _heard(request: httpx.Request, response: httpx.Response
+def _heard(response: httpx.Response, place: tuple[str, httpx.URL]
            ) -> engine.HttpAnswer | engine.NoAnswer:
-    """The gateway's answer in what the client returned for ``request``. The
-    client's authentication can put a request of its own in its place, which
-    counts at the same method and URL (but for the query). It can also end
-    with the answer to another request, such as one for a token that was
+    """The gateway's answer in what the client returned for the request that
+    went to ``place``, which was noted before it was sent. The client's
+    authentication can put a request of its own in its place, which counts at
+    the same method and URL (but for the query). It can also end with the
+    answer to a request to somewhere else, such as one for a token that was
     refused: then the batch was not asked about."""
     asked = _asked(response)
-    if asked is not request and (asked is None or _place(asked) != _place(request)):
+    if asked is None or _place(asked) != place:
         return engine.NoAnswer("a response to another request")
     return _answer(response)
 
@@ -314,8 +317,8 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
                              response.content)
 
 
-def _answer_behind(error: httpx.HTTPStatusError, request: httpx.Request
-                   ) -> engine.HttpAnswer | engine.NoAnswer:
+def _answer_behind(error: httpx.HTTPStatusError, request: httpx.Request,
+                   place: tuple[str, httpx.URL]) -> engine.HttpAnswer | engine.NoAnswer:
     """The gateway's answer to ``request`` when a response hook of the
     caller's client raised for its status (``response.raise_for_status()``).
     httpx runs those hooks before it reads the body, and closes the response
@@ -323,14 +326,15 @@ def _answer_behind(error: httpx.HTTPStatusError, request: httpx.Request
     the transport had it whole already. Nothing else of the error goes on.
 
     The error counts when it and its response are about this very request
-    object. A status that any other request was answered (one that a hook or
+    object, and that still goes to ``place``, noted before it was sent. A
+    status that any other request was answered (one that a hook or
     the client's authentication made, however like this one it is, or the
     fetch of Google's key set before a request on a verified connection) says
     nothing of this one, which then has no answer. Nor has it one when the
     error was raised for a success, whose body is all that counts."""
     response = error.response
     if (_asked(error) is not request or _asked(response) is not request
-            or response.is_success):
+            or _place(request) != place or response.is_success):
         return engine.NoAnswer(type(error).__name__)
     try:
         return _answer(response)
@@ -339,10 +343,10 @@ def _answer_behind(error: httpx.HTTPStatusError, request: httpx.Request
                                  body_read=False)
 
 
-def _key_answer_behind(error: httpx.HTTPStatusError, request: httpx.Request
-                       ) -> engine.HttpAnswer | engine.NoAnswer:
+def _key_answer_behind(error: httpx.HTTPStatusError, request: httpx.Request,
+                       place: tuple[str, httpx.URL]) -> engine.HttpAnswer | engine.NoAnswer:
     """``_answer_behind`` for ``GET /sealing-key``: the status alone."""
-    answer = _answer_behind(error, request)
+    answer = _answer_behind(error, request, place)
     if isinstance(answer, engine.NoAnswer):
         return answer
     return engine.HttpAnswer(answer.status, httpx.Headers(), b"", body_read=False)
@@ -400,10 +404,11 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
     is no answer, which check 1 refuses."""
     try:
         request = _key_request(client, url)
+        place = _place(request)
         try:
             response = client.send(request, auth=None, follow_redirects=False, stream=True)
         except httpx.HTTPStatusError as exc:
-            return _key_answer_behind(exc, request)
+            return _key_answer_behind(exc, request, place)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -427,10 +432,11 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
     """``_sealing_key`` for the async client."""
     try:
         request = _key_request(client, url)
+        place = _place(request)
         try:
             response = await client.send(request, auth=None, follow_redirects=False, stream=True)
         except httpx.HTTPStatusError as exc:
-            return _key_answer_behind(exc, request)
+            return _key_answer_behind(exc, request, place)
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -531,13 +537,14 @@ class _SyncDriver:
             return _sealing_key(client._client, _host_root(client) + step.path)
         try:
             request, how = _request(client, step)
+            place = _place(request)
             try:
                 response = (client._verified or client._client).send(request, **how)
             except httpx.HTTPStatusError as exc:
-                return _answer_behind(exc, request)
+                return _answer_behind(exc, request, place)
         except _unread_errors(client) as exc:
             return engine.NoAnswer(type(exc).__name__)
-        return _heard(request, response)
+        return _heard(response, place)
 
     def run(self, flow: engine.Flow[T]) -> T:
         try:
@@ -569,13 +576,14 @@ class _AsyncDriver:
             return await _asealing_key(client._client, _host_root(client) + step.path)
         try:
             request, how = _request(client, step)
+            place = _place(request)
             try:
                 response = await (client._verified or client._client).send(request, **how)
             except httpx.HTTPStatusError as exc:
-                return _answer_behind(exc, request)
+                return _answer_behind(exc, request, place)
         except _unread_errors(client) as exc:
             return engine.NoAnswer(type(exc).__name__)
-        return _heard(request, response)
+        return _heard(response, place)
 
     async def run(self, flow: engine.Flow[T]) -> T:
         try:

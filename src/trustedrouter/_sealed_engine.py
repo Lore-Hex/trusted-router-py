@@ -985,12 +985,14 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
     """An instance answered the ``seal`` block as an unknown field. Nothing
     was created only when this was the first time the body was sent at all:
     after an attempt whose answer was lost, another instance (one that takes
-    sealed batches, during their rollout) may have taken it."""
+    sealed batches, during their rollout) may have taken it. The SDK knows
+    its own attempts alone, so the message says what it cannot see."""
     if first_sending:
         return SealedBatchesNotTakenError(
             "the gateway does not take sealed batches yet: it answered the create's seal "
-            "block as an unknown field. Nothing was created; the job file and the stored "
-            "body it wrote are harmless and can be removed.",
+            "block as an unknown field. The SDK sent the body once. Unless your HTTP client "
+            "sends a request again by itself (a hook or a transport that retries), nothing was "
+            "created, and the job file and the stored body can be removed.",
             reason=outcome.reason, outcome="not_taken", job_file=path, status_code=400)
     return SealedCreateUncertainError(
         "an instance of the gateway answered the create's seal block as an unknown field: it "
