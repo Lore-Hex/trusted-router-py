@@ -973,16 +973,29 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
 # Answers after which the same bytes may go through later, once the cause is
 # put right (a key, an access, a route or a size limit on the way).
 _SEND_LATER: Final = (401, 403, 404, 413)
+_GONE_CODES: Final = ("batch_deleted", "batch_expired", "sealing_key_lost")
+
+_KEY_LOST: Final = (
+    "The gateway reports that the sealing key was lost before the batch finished. "
+    "Keep the job file and any saved body private. As the owner, contact support with the "
+    "batch ID to request a refund of all charges for this job. If you still need results "
+    "after confirming the loss, submit a new batch with a new job file. "
+    "The SDK will not resubmit automatically."
+)
+_BATCH_EXPIRED: Final = (
+    "The 28-day read window from ended_at has closed. The gateway no longer serves "
+    "the results. Keep the job file and any results you saved."
+)
 
 
 def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> SealedCreateError:
     status = reply.status if isinstance(reply, HttpAnswer) else None
-    hint = (" It reports that the key the batch was sealed to was lost. The job file holds "
-            "no proof that the batch was accepted, so the requests can be sealed again as a "
-            "new job with replaces= naming this job file (if an earlier attempt got through, "
-            "a second batch may then be charged beside the first)."
-            if outcome.reason == "sealing_key_lost" else "")
-    if status in _SEND_LATER:
+    hint = ""
+    if status == 410 and outcome.reason == "sealing_key_lost":
+        hint = " " + _KEY_LOST
+    elif status == 410 and outcome.reason == "batch_expired":
+        hint = " " + _BATCH_EXPIRED
+    if status in _SEND_LATER and outcome.reason not in _GONE_CODES:
         again = ("sending the same body again now would not help, and the SDK does not seal "
                  "again by itself. The job file and the stored body are kept: once that is put "
                  "right, create(job_file=...) sends the same bytes again.")
@@ -1135,12 +1148,9 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
         return SealedBatchReadError("the batch was deleted; its answers are gone",
                                     reason=code, outcome="deleted", status_code=410)
     if reply.status == 410 and code == "batch_expired":
-        return SealedBatchReadError("the time the gateway keeps the answers is over; it no "
-                                    "longer serves them", reason=code, outcome="expired",
-                                    status_code=410)
+        return SealedBatchReadError(_BATCH_EXPIRED, reason=code, outcome="expired", status_code=410)
     if reply.status == 410 and code == "sealing_key_lost":
-        return SealedBatchReadError(_key_lost(job), reason=code, outcome="key_lost",
-                                    status_code=410)
+        return SealedBatchReadError(_KEY_LOST, reason=code, outcome="key_lost", status_code=410)
     if reply.status == 404:
         if job.state == "accepted" and job.receipt is None:
             return SealedBatchReadError(
@@ -1159,23 +1169,6 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
     return SealedBatchReadError(f"the read was answered {_describe(reply)}",
                                 reason=code or str(reply.status), outcome="stopped",
                                 status_code=reply.status)
-
-
-def _key_lost(job: JobFile) -> str:
-    """What a read answered ``410 sealing_key_lost`` reports, and what the
-    caller can do from there, by what the job file holds."""
-    said = ("the gateway reports that the key the batch was sealed to was lost before the "
-            "batch ended, and that it gave the batch up. Its answer is not signed, so it "
-            "cannot establish that by itself. ")
-    if job.state == "accepted":
-        return said + (
-            "The file records an accepted batch, so replaces= cannot name "
-            "it. To run its requests again all the same, create a new job without replaces=: "
-            "that is a second batch, and both may be charged")
-    return said + (
-        "The job file holds no proof that the batch was accepted, so the requests can be "
-        "sealed again as a new job with replaces= naming this job file (if the batch was "
-        "accepted all the same, a second batch may then be charged beside the first)")
 
 
 def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,

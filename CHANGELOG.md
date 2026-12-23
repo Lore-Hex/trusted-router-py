@@ -11,11 +11,12 @@
   hold yet and, once the job has ended, the signed summary; a running job's
   status and counts are the gateway's word, unchecked. `wait` ends on a summary
   that verifies. `results` yields nothing until the summary and the whole set
-  of answers have passed their checks. In the gateway's first release of sealed
-  batches, a finished sealed batch is served for 28 days after it ends, a sealed
-  create with `pool` is refused (`sealed_pool_unavailable`), and
-  `partial_results` (whose read is made when it is first iterated) and `delete`
-  both raise `SealedBatchReadError`. A create whose outcome is not known is sent
+  of answers have passed their checks. In the preview, a finished sealed batch
+  is served for 28 days after its signed summary's `ended_at` and then answered
+  `410 batch_expired`, a sealed create with `pool` is refused
+  (`sealed_pool_unavailable`), and `partial_results` (whose read is made when it
+  is first iterated) and `delete` both raise `SealedBatchReadError`. After
+  `410 sealing_key_lost` the errors say how to ask for a refund. A create whose outcome is not known is sent
   again byte for byte, always with the API key the call began with; the SDK
   never seals the same requests twice by itself. `replaces=` names only a job
   not known to be accepted, checked again before publishing or sending the new job.

@@ -500,17 +500,26 @@ For deliberate signature-only inspection, pass `require_bindings=False`. For
 compact receipts whose pinned attestation document is unavailable, separately
 pass `require_attestation=False`; both escape hatches must be explicit.
 
-## Batches: sealed by default (preview)
+## Managed encrypted batches (preview)
 
-A batch created sealed says `sealed: true`: its answers are sealed to the
-customer. Each request is encrypted on your machine to the gateway's sealing
-key. The checks below establish that when the key's attestation token was
-minted, an enclave running an image on the signed custody list held the key's
-private half. Each answer comes back signed by the key's epoch and encrypted
-to a result key: one the SDK makes on your machine, or one you pass in as
-`result_key=` and keep elsewhere. Its public half goes to the gateway in the
-batch's header; its private half is never sent. Unsealed batches (below) are
-unchanged.
+This preview covers managed chat completions. Sealed Pool jobs are outside
+the preview. While the gateway does not take sealed batches from your account,
+`create` says so (`SealedBatchesNotTakenError`).
+
+Every batch says how it is protected, in its `sealed` field:
+
+- `sealed: true`: created sealed; its answers are sealed to the customer. Each
+  request is encrypted on your machine to the gateway's sealing key. The checks
+  below establish that when the key's attestation token was minted, an enclave
+  running an image on the signed custody list held the key's private half. Each
+  answer comes back signed by the key's epoch and encrypted to a result key: one
+  the SDK makes on your machine, or one you pass in as `result_key=` and keep
+  elsewhere. Its public half goes to the gateway in the batch's header; its
+  private half is never sent.
+- `sealed: false`: an unsealed batch, encrypted at rest using the cloud key service.
+- `provider_native: true`: an unsealed batch that was uploaded to a model
+  provider as a file to get the provider's batch price. Never set on a sealed
+  batch.
 
 ```python
 def run_a_sealed_batch(client: TrustedRouter) -> None:
@@ -523,7 +532,6 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
     job.wait(timeout=86_400)
     for result in job.results():  # verified and opened, in request order
         print(result.custom_id, result.response, result.error)
-
     job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
 ```
 
@@ -592,26 +600,21 @@ still holds the epoch's signed receipt. A verified summary or answer can
 also establish acceptance. The file records that state without saving the
 summary or answer. A 404 does not undo acceptance.
 
-In the gateway's first release of sealed batches, deletion is off
-(the switch its design calls `sealedDeleteMode`): a finished sealed batch is
-served for 28 days after it ends and the storage's 30-day age rule then
-removes it; no read is refused for a batch's age; and there is no delete
-route, so `job.delete()` raises `SealedBatchReadError`. The design, with that
-switch on, serves the answers for 7 days from a batch's end, then answers
-`410 batch_expired`, and deletes a finished batch on request.
+**Save finished results before the deadline.** The 28-day read window starts
+at `ended_at` in the signed final summary. At or after the cutoff, the gateway
+returns `410 batch_expired` while the summary is present. Once the summary is
+gone, neither status nor results are guaranteed. Each stored object becomes
+eligible for removal 30 days after its own write. Removal time can vary.
+The preview serves complete results only and has no owner deletion operation.
 
-If the key a running batch was sealed to is lost, the gateway reports that it
-gave the batch up: a read is answered `410 sealing_key_lost` and raises
-`SealedBatchReadError` with `outcome == "key_lost"`. That answer is not
-signed, so it cannot establish the loss by itself. What to do then depends on
-the job file. If its state is `accepted`, `replaces=` cannot name it, even
-when there is no saved receipt. Running the requests again requires a new
-job without `replaces=`. Both batches may be charged. Otherwise seal the requests again as a new job with
-`replaces=` naming the old job file (if the first batch was accepted after
-all, a second may then be charged beside it). The first release serves none
-of a lost batch's answers, so `job.partial_results()` raises the same error
-once it is iterated; the design serves the answers that exist to a partial
-read.
+**If you receive `410 sealing_key_lost`**, keep the job file and any saved
+body private. As the owner, contact support with the batch ID to request
+a refund of all charges for the lost job. Do not send the files. If the
+loss is confirmed and you still need results, submit a new batch with a
+new job file. The SDK does not resubmit automatically after this error.
+
+**If a charged item has an error answer**, the owner can request a refund
+for that item by giving support the batch ID and the item index.
 
 Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
 suite; otherwise it uses X25519, which loses the protection against a later

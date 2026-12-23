@@ -453,30 +453,48 @@ def test_a_validation_error_that_does_not_verify_is_reported_as_unchecked(
     assert "could not be checked" in str(caught.value)
 
 
+def _check_read_window_or_loss(code: str, message: str) -> None:
+    assert "Keep the job file" in message
+    assert "partial" not in message.lower() and "delet" not in message.lower()
+    if code == "batch_expired":
+        assert "28-day read window from ended_at" in message
+        assert "no longer serves" in message and "7 days" not in message
+    else:
+        assert code == "sealing_key_lost"
+        assert "owner" in message and "contact support with the batch ID" in message
+        assert "refund of all charges" in message and "new job file" in message
+        assert "will not resubmit automatically" in message
+
+
 @pytest.mark.parametrize(
-    "answer,outcome",
+    "status,code,param,outcome",
     [
-        (lambda r: error(400, "sealed_request_invalid"), "stopped"),
-        (lambda r: error(400, "bad_request", param="model"), "stopped"),
-        (lambda r: error(401, "invalid_api_key"), "stopped"),
-        (lambda r: error(410, "sealing_key_lost"), "gone"),
-        (lambda r: error(410, "batch_deleted"), "gone"),
-        (lambda r: error(409, "batch_id_conflict"), "stopped"),
+        (400, "sealed_request_invalid", None, "stopped"),
+        (400, "bad_request", "model", "stopped"),
+        (401, "invalid_api_key", None, "stopped"),
+        (410, "sealing_key_lost", None, "gone"),
+        (410, "batch_expired", None, "gone"),
+        (410, "batch_deleted", None, "gone"),
+        (409, "batch_id_conflict", None, "stopped"),
     ],
-    ids=["invalid", "other-400", "401", "key-lost", "deleted", "conflict"],
+    ids=["invalid", "other-400", "401", "key-lost", "expired", "deleted", "conflict"],
 )
 def test_answers_after_which_sending_again_would_not_help(
-    world: World, tmp_path: Path, answer: Any, outcome: str
+    world: World, tmp_path: Path, status: int, code: str, param: str | None, outcome: str
 ) -> None:
     path = tmp_path / "a.sealed.json"
-    world.standin.create_answers.append(answer)
+    world.standin.create_answers.append(lambda r: error(status, code, param=param))
     with pytest.raises(SealedCreateError) as caught:
         create(world, path)
     assert caught.value.outcome == outcome and len(world.posts()) == 1
+    assert caught.value.status_code == status and caught.value.reason == code
     assert "does not seal again" in str(caught.value)
-    if "sealing_key_lost" in str(caught.value):
-        assert "replaces=" in str(caught.value)
-        assert "partial_results()" not in str(caught.value)
+    if outcome == "gone":
+        assert caught.value.job_file == path
+        assert code in str(caught.value) and "not signed" in str(caught.value)
+        assert body_path(path).read_bytes() == world.posts()[0]
+        if code != "batch_deleted":
+            _check_read_window_or_loss(code, str(caught.value))
     assert read_job_file(path).state == "sealed"
 
 
@@ -722,6 +740,7 @@ def _uncertain_with(world: World, path: Path, **kwargs: Any) -> None:
 def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None:
     path = tmp_path / "a.sealed.json"
     job = create(world, path)
+    saved = path.read_bytes()
     for code, outcome in (
         ("batch_deleted", "deleted"),
         ("batch_expired", "expired"),
@@ -731,8 +750,10 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
         with pytest.raises(SealedBatchReadError) as caught:
             job.refresh()
         assert caught.value.outcome == outcome
-        assert "7 days" not in str(caught.value)
-        assert "partial_results()" not in str(caught.value)
+        assert caught.value.status_code == 410 and caught.value.reason == code
+        assert path.read_bytes() == saved and len(world.posts()) == 1
+        if code != "batch_deleted":
+            _check_read_window_or_loss(code, str(caught.value))
     world.standin.read_answers.append(lambda r: error(404, "not_found"))
     with pytest.raises(SealedBatchReadError) as caught:
         job.refresh()
@@ -751,6 +772,44 @@ def _gone_with(code: str, request: httpx.Request) -> httpx.Response:
     return error(410, code)
 
 
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("code", ["batch_expired", "sealing_key_lost", "batch_deleted"])
+def test_gone_codes_require_http_410(world: World, tmp_path: Path, status: int, code: str) -> None:
+    def mismatched(request: httpx.Request) -> httpx.Response:
+        return error(status, code)
+
+    def check_message(message: str) -> None:
+        for text in ("410", "read window", "was deleted", "refund", "contact support",
+                     "new batch", "create(job_file=", "partial_results"):
+            assert text not in message
+
+    path = tmp_path / "unconfirmed.sealed.json"
+    world.standin.create_answers.append(mismatched)
+    with pytest.raises(SealedCreateError) as create_error:
+        create(world, path)
+    failure = create_error.value
+    assert (failure.status_code, failure.reason, failure.outcome) == (status, code, "stopped")
+    check_message(str(failure))
+    assert len(world.posts()) == 1 and read_job_file(path).state == "sealed"
+    assert body_path(path).read_bytes() == world.posts()[0]
+
+    unconfirmed = world.client().batches.open(path)
+    accepted = create(world, tmp_path / "accepted.sealed.json")
+    for job in (unconfirmed, accepted):
+        saved = job.job_file.read_bytes()
+        world.standin.read_answers.append(mismatched)
+        with pytest.raises(SealedBatchReadError) as read_error:
+            job.refresh()
+        exc = read_error.value
+        assert exc.status_code == status
+        if status == 404:
+            assert exc.outcome == exc.reason == "not_found"
+            assert exc.proof_of_acceptance is (job is accepted)
+        else:
+            assert exc.outcome == "stopped" and exc.reason == code
+        check_message(str(exc))
+        assert job.job_file.read_bytes() == saved and len(world.posts()) == 2
+    assert body_path(path).read_bytes() == world.posts()[0]
 @pytest.mark.parametrize("accepted", [True, False])
 def test_what_a_lost_key_report_advises_can_be_done_as_it_says(
     world: World, tmp_path: Path, accepted: bool
@@ -760,31 +819,24 @@ def test_what_a_lost_key_report_advises_can_be_done_as_it_says(
         create(world, path)
     else:
         _uncertain(world, path)
+    kept = path.read_bytes()
     world.standin.read_answers.append(functools.partial(_gone_with, "sealing_key_lost"))
     with pytest.raises(SealedBatchReadError) as caught:
         world.client().batches.open(path).refresh()
     said = str(caught.value)
-    assert caught.value.outcome == "key_lost" and "not signed" in said
+    assert caught.value.outcome == "key_lost"
+    _check_read_window_or_loss("sealing_key_lost", said)
+    # It says to submit a new batch with a new job file, whatever this job's
+    # file records, and that works as it says; the old file stays as it was.
     sent = len(world.posts())
-    if accepted:
-        # It says that replaces= cannot name this job, and that a new job
-        # without it runs the requests again as a second batch.
-        assert "replaces= cannot name it" in said and "create a new job without replaces=" in said
-        with pytest.raises(SealedJobFileError) as refused:
-            create(world, again, replaces=path)
-        assert refused.value.reason == "already_accepted" and not again.exists()
-        job = create(world, again)
-        assert read_job_file(again).replaces is None
-    else:
-        assert "with replaces= naming this job file" in said
-        job = create(world, again, replaces=path)
-        replaced = read_job_file(again).replaces
-        assert replaced is not None and replaced.batch_id == read_job_file(path).batch_id
+    job = create(world, again)
+    assert read_job_file(again).replaces is None and path.read_bytes() == kept
     assert job.state == "accepted" and len(world.posts()) == sent + 1
     # The README gives the same advice.
-    readme = (Path(__file__).parents[1] / "README.md").read_text()
-    lost = readme[readme.index("410 sealing_key_lost"):][:1500]
-    assert "without `replaces=`" in lost and "`replaces=` naming" in lost
+    readme = " ".join((Path(__file__).parents[1] / "README.md").read_text().split())
+    lost = readme[readme.index("**If you receive `410 sealing_key_lost`**"):][:600]
+    assert "contact support with the batch ID" in lost
+    assert "refund of all charges" in lost and "submit a new batch with a new job file" in lost
 
 
 def test_each_read_checks_what_it_says_it_checks(world: World, tmp_path: Path) -> None:
@@ -3035,7 +3087,8 @@ def test_acceptance_by_summary_keeps_the_state_without_a_receipt(
     world.standin.read_answers.append(functools.partial(_gone_with, "sealing_key_lost"))
     with pytest.raises(SealedBatchReadError) as lost:
         job.refresh()
-    assert "holds proof" not in str(lost.value) and "replaces= cannot name it" in str(lost.value)
+    assert "holds proof" not in str(lost.value)
+    _check_read_window_or_loss("sealing_key_lost", str(lost.value))
     with pytest.raises(SealedJobFileError) as refused:
         create(world, tmp_path / "b.sealed.json", replaces=path)
     assert refused.value.reason == "already_accepted"

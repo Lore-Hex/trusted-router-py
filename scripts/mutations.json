@@ -2253,8 +2253,8 @@
   {
     "name": "sealed-engine-lost-key-advice",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        return SealedBatchReadError(_key_lost(job), reason=code, outcome=\"key_lost\",\n",
-    "after": "        return SealedBatchReadError(\"the batch's key was lost before it ended, so it was \"\n            \"given up and the gateway serves none of its answers; seal the requests again \"\n            \"with replaces= naming this job file\", reason=code, outcome=\"key_lost\",\n",
+    "before": "        return SealedBatchReadError(_KEY_LOST, reason=code, outcome=\"key_lost\", status_code=410)\n",
+    "after": "        return SealedBatchReadError(\"the batch's key was lost before it ended, so it was \"\n            \"given up and the gateway serves none of its answers; seal the requests again \"\n            \"with replaces= naming this job file\", reason=code, outcome=\"key_lost\",\n            status_code=410)\n",
     "test": "tests/test_sealed_batches.py::test_what_a_lost_key_report_advises_can_be_done_as_it_says"
   },
   {
