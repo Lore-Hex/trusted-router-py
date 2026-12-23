@@ -1137,15 +1137,15 @@
   {
     "name": "sealed-first-refusal-says-what-it-cannot-see",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "            \"block as an unknown field. This sending of the body created nothing. If anything \"\n            \"else sent the same body (another call with this job file, or a hook or a transport \"\n            \"of your HTTP client that sends a request again), that batch may exist, and reading \"\n            \"it takes the job file.\",\n",
-    "after": "            \"block as an unknown field. Nothing was created, and the job file and the \"\n            \"stored body can be removed.\",\n",
+    "before": "            \"create's seal block as an unknown field. This sending of the body created nothing. \"\n            \"If anything else sent the same body (another call with this job file, or a hook or a \"\n            \"transport of your HTTP client that sends a request again), that batch may exist, and \"\n            \"reading it takes the job file.\",\n",
+    "after": "            \"create's seal block as an unknown field. Nothing was created, and the job file \"\n            \"and the stored body can be removed.\",\n",
     "test": "tests/test_sealed_batches.py::test_a_client_that_sends_again_by_itself_is_promised_nothing[async]"
   },
   {
     "name": "sealed-stored-body-says-that-it-was-sent",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "This body may have been sent before, without an \"\n",
-    "after": "This body was sent before, without an \"\n",
+    "before": "This body may have been sent before, \"\n",
+    "after": "This body was sent before, \"\n",
     "test": "tests/test_sealed_batches.py::test_a_stored_body_that_an_instance_does_not_take_may_have_been_sent[async]"
   },
   {
