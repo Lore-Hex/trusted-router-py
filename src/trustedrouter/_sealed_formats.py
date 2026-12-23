@@ -130,6 +130,12 @@ _RULE_RE: Final = re.compile(r"\A[a-z0-9_]{1,64}\Z", re.ASCII)
 _RUN_RE: Final = re.compile(r"\A(?:0|[1-9][0-9]{0,18})-[1-9][0-9]{0,18}\Z", re.ASCII)
 _ITEMS_PART_RE: Final = re.compile(r"\A(0|[1-9][0-9]{0,15})(?:-(0|[1-9][0-9]{0,15}))?\Z", re.ASCII)
 
+# What a decoder or parser gives back in place of a value it could not read.
+# Each refusal of such a value is raised once the decoder's handler has ended,
+# so that the refusal carries neither the decoder's exception nor the bytes or
+# the text that exception holds (an answer, a request, a job file).
+_UNREADABLE: Final = object()
+
 
 # --- primitives of the formats --------------------------------------------------
 
@@ -147,13 +153,19 @@ def b64decode(value: object, what: str) -> bytes:
     decode to the same value)."""
     if not isinstance(value, str) or not value:
         raise SealedFormatError("invalid_value", f"{what} must be non-empty base64")
-    try:
-        decoded = base64.b64decode(value.encode("ascii"), validate=True)
-    except (UnicodeEncodeError, binascii.Error, ValueError):
-        raise SealedFormatError("invalid_value", f"{what} is not standard base64") from None
+    decoded = _b64_value(value)
+    if decoded is None:
+        raise SealedFormatError("invalid_value", f"{what} is not standard base64")
     if b64encode(decoded) != value:
         raise SealedFormatError("invalid_value", f"{what} is not canonical base64")
     return decoded
+
+
+def _b64_value(value: str) -> bytes | None:
+    try:
+        return base64.b64decode(value.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
 
 
 def canonical(label: str, *fields: bytes) -> bytes:
@@ -195,10 +207,9 @@ def field_u64(value: int) -> bytes:
 
 
 def field_text(value: str) -> bytes:
-    try:
-        return value.encode("ascii")
-    except UnicodeEncodeError:
-        raise SealedFormatError("invalid_value", "a text must be ASCII") from None
+    if not value.isascii():
+        raise SealedFormatError("invalid_value", "a text must be ASCII")
+    return value.encode("ascii")
 
 
 def check_text(value: object, what: str, max_bytes: int, *, allow_empty: bool = False) -> str:
@@ -381,10 +392,9 @@ class Header:
 
 
 def _ascii(raw: bytes, what: str) -> str:
-    try:
-        return raw.decode("ascii")
-    except UnicodeDecodeError:
-        raise SealedFormatError("invalid_header", f"{what} is not ASCII") from None
+    if not raw.isascii():
+        raise SealedFormatError("invalid_header", f"{what} is not ASCII")
+    return raw.decode("ascii")
 
 
 def _read_u64(raw: bytes, what: str) -> int:
@@ -644,7 +654,7 @@ def _pairs_without_duplicates(pairs: list[tuple[str, object]]) -> dict[str, obje
     out: dict[str, object] = {}
     for key, value in pairs:
         if key in out:
-            raise SealedFormatError("duplicate_field", key)
+            raise SealedFormatError("duplicate_field", "a member's name appears twice")
         out[key] = value
     return out
 
@@ -664,23 +674,27 @@ def _checked(value: object, schema: _Schema) -> dict[str, object]:
     return checked
 
 
-def read_one_spelling(raw: bytes, schema: _Schema) -> dict[str, object]:
-    """Stored bytes in their one spelling: the size first, then the spelling
-    and the values, and nothing else."""
-    if len(raw) > schema.limit:
-        raise SealedFormatError("too_large", f"{schema.what} exceeds {schema.limit} bytes")
-    try:
-        text = raw.decode("ascii")
-    except UnicodeDecodeError:
-        raise SealedFormatError("not_one_spelling",
-                                f"{schema.what} holds a byte that is not ASCII") from None
+def _one_spelling_json(text: str) -> object:
     try:
         value: object = json.loads(text, object_pairs_hook=_pairs_without_duplicates,
                                    parse_constant=_refuse_constant, parse_float=_refuse_fraction)
     except SealedFormatError:
         raise
     except (ValueError, RecursionError):
-        raise SealedFormatError("not_json", schema.what) from None
+        return _UNREADABLE
+    return value
+
+
+def read_one_spelling(raw: bytes, schema: _Schema) -> dict[str, object]:
+    """Stored bytes in their one spelling: the size first, then the spelling
+    and the values, and nothing else."""
+    if len(raw) > schema.limit:
+        raise SealedFormatError("too_large", f"{schema.what} exceeds {schema.limit} bytes")
+    if not raw.isascii():
+        raise SealedFormatError("not_one_spelling", f"{schema.what} holds a byte that is not ASCII")
+    value = _one_spelling_json(raw.decode("ascii"))
+    if value is _UNREADABLE:
+        raise SealedFormatError("not_json", schema.what)
     checked = _checked(value, schema)
     if _encode_json(checked).encode("ascii") != raw:
         raise SealedFormatError("not_one_spelling", schema.what)
@@ -898,13 +912,33 @@ def parse_seal_block(raw: bytes) -> SealBlock:
 def answer_text(raw: bytes, what: str) -> str:
     """The bytes of an answer of the API as text: valid UTF-8 with no byte
     order mark, checked before they are parsed (and never read as utf-8-sig)."""
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SealedFormatError("not_utf8", what) from None
+    text = _utf8(raw)
+    if text is None:
+        raise SealedFormatError("not_utf8", what)
     if text.startswith("\ufeff"):
         raise SealedFormatError("byte_order_mark", what)
     return text
+
+
+def _utf8(raw: bytes) -> str | None:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _answer_json(text: str) -> object:
+    """``text`` read as an answer of the API: ordinary JSON whose numbers are
+    read by their binary64 value, with no NaN and no Infinity;
+    ``_UNREADABLE`` when it is not JSON."""
+    try:
+        value: object = json.loads(text, parse_constant=_refuse_constant, parse_int=float,
+                                   parse_float=float)
+    except SealedFormatError:
+        raise
+    except (ValueError, RecursionError):
+        return _UNREADABLE
+    return value
 
 
 def read_api_answer(raw: bytes, *, limit: int | None, what: str) -> object:
@@ -913,14 +947,9 @@ def read_api_answer(raw: bytes, *, limit: int | None, what: str) -> object:
     read by their binary64 value. NaN and Infinity are not JSON."""
     if limit is not None and len(raw) > limit:
         raise SealedFormatError("too_large", f"{what} exceeds {limit} bytes")
-    text = answer_text(raw, what)
-    try:
-        value: object = json.loads(text, parse_constant=_refuse_constant, parse_int=float,
-                                   parse_float=float)
-    except SealedFormatError:
-        raise
-    except (ValueError, RecursionError):
-        raise SealedFormatError("not_json", what) from None
+    value = _answer_json(answer_text(raw, what))
+    if value is _UNREADABLE:
+        raise SealedFormatError("not_json", what)
     return value
 
 
@@ -1053,19 +1082,14 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
     bytes in UTF-8. Other members are ignored."""
     if len(raw) > MAX_DETAIL_PLAINTEXT_BYTES:
         raise SealedFormatError("too_large", "detail plaintext")
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise SealedFormatError("not_utf8", "detail plaintext") from None
+    text = _utf8(raw)
+    if text is None:
+        raise SealedFormatError("not_utf8", "detail plaintext")
     if text.startswith("\ufeff"):
         raise SealedFormatError("byte_order_mark", "detail plaintext")
-    try:
-        value: object = json.loads(text, parse_constant=_refuse_constant, parse_int=float,
-                                   parse_float=float)
-    except SealedFormatError:
-        raise
-    except (ValueError, RecursionError):
-        raise SealedFormatError("not_json", "detail plaintext") from None
+    value = _answer_json(text)
+    if value is _UNREADABLE:
+        raise SealedFormatError("not_json", "detail plaintext")
     if not isinstance(value, dict):
         raise SealedFormatError("invalid_value", "detail plaintext must be an object")
     for name in ("index", "rule", "message"):
@@ -1088,15 +1112,15 @@ def parse_detail_plaintext(raw: bytes, *, count: int) -> DetailPlaintext:
 
 
 def pool_as_sent(pool: Mapping[str, object] | None) -> tuple[tuple[str, str], ...] | None:
-    """The create's ``pool`` object, its fields in their order, as given."""
+    """The create's ``pool`` object, its fields in their order, as given:
+    the caller's mapping is read once (each of its fields looked up once),
+    and what is checked and sent is that copy."""
     if pool is None:
         return None
-    PoolTerms.from_create(pool)
-    out = []
-    for name in POOL_FIELDS:
-        if name in pool:
-            out.append((name, check_text(pool[name], f"pool.{name}", MAX_POOL_TEXT_BYTES)))
-    return tuple(out)
+    given = dict(pool)
+    PoolTerms.from_create(given)
+    return tuple((name, check_text(given[name], f"pool.{name}", MAX_POOL_TEXT_BYTES))
+                 for name in POOL_FIELDS if name in given)
 
 
 def create_body_prefix(*, endpoint: str, model: str, seal_block: bytes,
@@ -1211,13 +1235,25 @@ def _parse_sealed_request(raw: bytes) -> bytes:
     """One element of ``requests``: a JSON string of base64, without escapes."""
     if len(raw) < 2 or raw[:1] != b'"' or raw[-1:] != b'"':
         raise SealedFormatError("invalid_request", "a sealed request is a string")
-    try:
-        ciphertext = b64decode(raw[1:-1].decode("ascii"), "sealed request")
-    except (UnicodeDecodeError, SealedFormatError):
-        raise SealedFormatError("invalid_request", "a sealed request is base64") from None
+    inner = raw[1:-1]
+    ciphertext = _b64_value(inner.decode("ascii")) if inner and inner.isascii() else None
+    if ciphertext is None or b64encode(ciphertext).encode("ascii") != inner:
+        raise SealedFormatError("invalid_request", "a sealed request is base64")
     if len(ciphertext) < MIN_SEALED_CIPHERTEXT_BYTES:
         raise SealedFormatError("invalid_request", "a sealed request is at least 17 bytes")
     return ciphertext
+
+
+def _create_json(body: bytes) -> object:
+    try:
+        document: object = json.loads(body.decode("utf-8"),
+                                      object_pairs_hook=_pairs_without_duplicates,
+                                      parse_constant=_refuse_constant)
+    except SealedFormatError:
+        raise
+    except (ValueError, RecursionError):
+        return _UNREADABLE
+    return document
 
 
 def parse_sealed_create(body: bytes) -> SealedCreateBody:
@@ -1227,14 +1263,9 @@ def parse_sealed_create(body: bytes) -> SealedCreateBody:
     result key can be sealed to is a check with a key, made by the caller."""
     if len(body) > MAX_CREATE_BODY_BYTES:
         raise SealedFormatError("create_too_large")
-    try:
-        document: object = json.loads(body.decode("utf-8"),
-                                      object_pairs_hook=_pairs_without_duplicates,
-                                      parse_constant=_refuse_constant)
-    except SealedFormatError:
-        raise
-    except (ValueError, RecursionError):
-        raise SealedFormatError("create_not_json") from None
+    document = _create_json(body)
+    if document is _UNREADABLE:
+        raise SealedFormatError("create_not_json")
     if not isinstance(document, dict):
         raise SealedFormatError("create_fields")
     expected = ["endpoint", "model", "seal", *(["pool"] if "pool" in document else []), "requests"]

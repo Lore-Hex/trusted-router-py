@@ -61,6 +61,10 @@ JOB_FILE_VERSION: Final = 1
 STATES: Final = ("sealed", "accepted", "refused")
 MAX_JOB_FILE_BYTES: Final = 64 * 1024 * 1024
 _FILE_MODE: Final = 0o600
+# What the parser gives back for a job file it could not read: the refusal is
+# raised once the parser's handler has ended, so that it carries neither the
+# parser's exception nor the file's text (the private seed among it).
+_UNREADABLE: Final = object()
 
 
 @dataclass(frozen=True)
@@ -399,6 +403,16 @@ def _hex32(value: object, what: str) -> str:
         raise _refused(f"{what} must be 32 lowercase hex digits") from None
 
 
+def _job_file_json(raw: bytes) -> object:
+    try:
+        document: object = json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
+    except SealedJobFileError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return _UNREADABLE
+    return document
+
+
 def decode_job_file(raw: bytes) -> JobFile:
     """A job file, checked to hold together: the id is the hash of the header
     and ``enc``, the endpoint, model, count and result key are the header's,
@@ -407,12 +421,9 @@ def decode_job_file(raw: bytes) -> JobFile:
     ``refusal`` (which verifies), and ``replaces`` names another valid batch."""
     if len(raw) > MAX_JOB_FILE_BYTES:
         raise _refused("the job file is too large")
-    try:
-        document: object = json.loads(raw.decode("utf-8"), parse_constant=_refuse_constant)
-    except SealedJobFileError:
-        raise
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        raise _refused("the job file is not JSON") from None
+    document = _job_file_json(raw)
+    if document is _UNREADABLE:
+        raise _refused("the job file is not JSON")
     if not isinstance(document, dict):
         raise _refused("the job file must be an object")
     if "v" in document:

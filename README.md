@@ -237,7 +237,13 @@ deployment, a test server, a regional pin — is never rewritten. Pass
 ## Typed errors
 
 Every HTTP failure raises a typed subclass of `TrustedRouterError` so callers
-can discriminate without inspecting status codes:
+can discriminate without inspecting status codes. The sealed batch calls are
+the exception: what goes wrong with a batch raises an error of a family of its
+own, `SealedBatchError` in `trustedrouter.batches`, which `except
+TrustedRouterError` does not catch (see
+[Managed encrypted batches](#managed-encrypted-batches-preview)). Neither family
+holds `AttestationVerificationError`: a call for a model that needs an
+image-pinned `gateway_policy` raises it when the client has none, sealed or not.
 
 ```python
 import logging
@@ -280,6 +286,10 @@ Disable with `max_retries=0`:
 ```python
 client = TrustedRouter(api_key="...", max_retries=0)   # raise immediately on transient
 ```
+
+The sealed batch calls do not follow these settings: they send again by rules
+of their own, within the `timeout` of the call (see
+[Managed encrypted batches](#managed-encrypted-batches-preview)).
 
 Typed inference and control-plane mutation helpers mint one idempotency key at
 the logical call boundary and reuse it unchanged for every retry. The generic
@@ -503,16 +513,21 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 ## Managed encrypted batches (preview)
 
 This preview covers managed chat completions. Sealed Pool jobs are outside
-the preview. The example shows the intended workflow. This build still
-refuses to seal new requests because live custody verification is incomplete.
+the preview. While the gateway does not take sealed batches from your account,
+`create` says so: `SealedBatchesNotTakenError` on the first attempt of the call
+that seals the body, and `SealedCreateUncertainError` on any later attempt and
+for a stored body, which another instance may have taken before.
 
 Every batch says how it is protected, in its `sealed` field:
 
 - `sealed: true`: created sealed; its answers are sealed to the customer. Each
-  request is encrypted on your machine to a key that exists only inside
-  attested gateway enclaves, and each answer comes back encrypted to a result
-  key that the SDK made on your machine and never sent, and signed by the key's
-  epoch.
+  request is encrypted on your machine to the gateway's sealing key. The checks
+  below establish that when the key's attestation token was minted, an enclave
+  running an image on the signed custody list held the key's private half. Each
+  answer comes back signed by the key's epoch and encrypted to a result key: one
+  the SDK makes on your machine, or one you pass in as `result_key=` and keep
+  elsewhere. Its public half goes to the gateway in the batch's header; its
+  private half is never sent.
 - `sealed: false`: an unsealed batch, encrypted at rest using the cloud key service.
 - `provider_native: true`: an unsealed batch that was uploaded to a model
   provider as a file to get the provider's batch price. Never set on a sealed
@@ -533,22 +548,118 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 ```
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
-(`orders-2026-12.sealed.body`), before it sends anything. It holds the result
-key's private seed in the clear: whoever has the file can read the answers, and
-without it nobody can. Keep it where your secrets live; the SDK never prints the
-seed and never puts it in an error or a log line. On Linux and macOS both files
-are readable by you only (mode 0600). Windows does not keep that mode: there
-they take the access rules of their folder, so keep them in a folder only you
-can read.
+(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key
+and the evidence for it are fetched earlier). For a result key the SDK made, it
+holds the key's private seed in the clear: whoever has the file can read the
+answers, and without it nobody can. Keep it where your secrets live; the SDK
+never prints the seed and never puts it in an error or a log line. For a key
+you pass in as `result_key=`, the job file keeps only its name and public
+half, and whoever holds its private half can read the answers. On Linux and
+macOS both files are readable by you only (mode 0600). Windows does not keep
+that mode: there they take the access rules of their folder, so keep them in a
+folder only you can read.
 
-Nothing is shown before it verifies: the receipt, the signed final summary and
-every answer. A create whose outcome is not known (no answer, a `5xx`, an
-unknown key) is sent again, the same bytes, for up to `timeout` seconds; the
-SDK never seals the same requests a second time by itself. If the outcome stays
-unknown, `SealedCreateUncertainError` says that the batch may exist; run
-`create(job_file=...)` alone to send the stored body again, `refresh()` the
-job, or seal the requests again with `replaces=` naming the old job file,
-knowing that a second batch may then run and be charged beside the first.
+What each call checks before it returns anything:
+
+- `create` returns the job once something that the key's epoch signed for
+  the batch verifies (its receipt, as a rule); the job file then says
+  `accepted`.
+- `refresh()` of a running job returns its `status` and `request_counts` as
+  the gateway says them: they are not signed, and nothing checks them (its
+  `summary` is `None`). When the job file holds no receipt yet, the receipt
+  that the read carries is checked (`receipt_verified`). Once the job has
+  ended, the signed final summary is checked, and `status` is the summary's.
+  The outer `request_counts` remains unchecked. Use `summary.count`,
+  `summary.completed` and `summary.failed` for verified counts.
+- `wait()` refreshes until a final summary verifies, and returns that status
+  (`status.summary` is the summary). Once a job has ended, every read of it
+  brings the whole set of answers, but `refresh()` and `wait()` open none of
+  them and do not say whether the set is complete.
+- `results()` yields nothing until the summary and the whole set of answers
+  have passed their checks; each answer is opened as it is yielded.
+- `partial_results()` is kept for compatibility. The preview serves complete
+  results only, so iterating it raises: `SealedFormatError` (`read_answer`)
+  while the job runs, `SealedBatchReadError` (`not_partial`) once it has ended.
+  Neither says that the sealing key was lost; only `outcome == "key_lost"` does.
+
+A create whose outcome is not known (no answer, an answer that cannot be
+read, a `429` or `5xx`, an unknown key) is sent again, the same bytes, while
+another attempt fits in `timeout` seconds; the SDK never seals the same requests
+a second time by itself. A sealed call's `timeout` bounds when an attempt may
+start: the first is always made, and none starts once that time is over. An
+attempt starts when the SDK decides on it, just before it builds the request: what
+your own code does from then on (a slow hook, say) belongs to the attempt. The time
+does not cut short an attempt under way, which has your HTTP client's own timeouts.
+A call that has to wait longer for its next attempt than the time left ends at
+once, before its time is over, and says that no further attempt fits. The time
+runs on a clock that setting the machine's time of day does not move. One more read
+can follow the last answer: after a signed refusal, to look for proof that the
+batch was accepted all the same, and for a job made with `replaces=`, to look
+at the job it replaces. A create's time starts when the body is first sent; the
+checks of the sealing key come before that, with limits of their own (below).
+Between attempts the SDK makes pauses of its own, which grow to 30 seconds (to
+60 between the reads of `wait()`). A create is sent again after a `429` or any
+`5xx`, and a read or a delete is made again after a `429`, `502`, `503` or `504`.
+Such an answer, or a running job's, can ask for a longer pause, up to 60 seconds:
+in `retry-after-ms`, or, without a usable one, in `Retry-After`, as a number (a date
+is not used). The hint of any other answer is not used either. The client's
+`max_retries` does not count these attempts.
+
+Every attempt of a create, and a read that it makes for proof that the batch was
+accepted, goes with the API key the call began with, the one the batch's owner is
+hashed from, and without your HTTP client's own authentication. Before each of them
+the SDK looks at the client's key: when it has changed, nothing more is sent
+(`reason == "api_key_changed"`). Any other read, or a delete, goes with the key that
+the client has then, or with your HTTP client's authentication when it has one. If a
+create's outcome stays unknown, `SealedCreateUncertainError` says that the batch may exist; run
+`create(job_file=...)` alone to send the stored body again (the bytes sealed
+before, with no new fetch or check of the sealing key), `refresh()` the job,
+or seal the requests again with `replaces=` naming the old job file, knowing
+that a second batch may then run and be charged beside the first.
+`replaces=` names only a job file whose batch is not known to be accepted.
+After preparing the new body in temporary storage, the SDK reads the old
+file again. If the file now holds another job, cannot be read, or records
+that the batch was accepted, the SDK stops before publishing the new job files
+or sending the request. Any other change (a refusal recorded meanwhile, say)
+does not stop it. Another process can still send the old job between this check
+and submission.
+
+Errors use recognized codes and map unfamiliar ones to `unknown_code`.
+An authenticated validation error may include the decrypted rule and
+message for the rejected request. Treat these details as private. HTTP
+and parser errors omit the original exception, request and response.
+
+A response hook on your HTTP client that raises for a status
+(`response.raise_for_status()`) runs before the SDK can read the answer. Unless
+the answer's body was there already, the SDK then goes by the status alone. The
+gateway's own reason, such as a refused request, a lost sealing key or a closed
+read window, is in the body and is not known; where it would have decided what
+the error says, the error says that the body could not be read. After such an
+error from `create`, the same bytes can be sent from the job file by a client
+without the hook (but after a `SealingKeyError` there is no job file: nothing was
+sealed). What a hook raises counts only for the very request that the SDK made;
+for any other, such as one of the hook's own or one that your client's
+authentication built in place of the SDK's, it is no answer. Leave such hooks off
+the client that you use for sealed batches. The answer to a batch request counts while
+that request names the method and the URL it was sent to, whatever its query and
+fragment: a hook that hides more of a URL from a log does that on a copy.
+
+Give sealed batches an HTTP client that sends each request once. The SDK cannot see
+what a hook or a transport of your own sends again, so what it says of a create is
+about its own attempts alone. An authentication that builds a
+read's request anew should hand on the request's `extensions`, by which the SDK
+puts its own headers right.
+
+What a read is answered depends on the gateway, and the SDK reports each
+answer as it comes. While the gateway keeps a finished batch, `results()`
+checks and opens its answers. `410 batch_expired` says that the gateway no
+longer serves them (`SealedBatchReadError` with `outcome == "expired"`), and
+`410 batch_deleted` that they were deleted (`"deleted"`). A `404` says that
+the gateway has no such batch, as a read is answered once storage has removed
+it (`"not_found"`). On a read's 404, `proof_of_acceptance` is true when the file
+still holds the epoch's signed receipt. A verified summary or answer can
+also establish acceptance. The file records that state without saving the
+summary or answer. A 404 does not undo acceptance.
 
 **Save finished results before the deadline.** The 28-day read window starts
 at `ended_at` in the signed final summary. At or after the cutoff, the gateway
@@ -573,10 +684,92 @@ quantum computer for that batch, and nothing else. The optional
 Sigstore verifier. X-Wing also requires ML-KEM-768 support in the installed
 cryptographic backend.
 
-This preview checks signed custody evidence offline with the packaged
-Sigstore root. Trust host retrieval and root refresh are still pending.
-Even with the extra installed, `create` refuses to seal and sends nothing.
-Every check is required.
+A new `create` (one that seals) gets the sealing key from the API host and
+checks it before it seals anything:
+
+1. The answer of `GET /sealing-key`, read as it arrives: at most 2 MiB as
+   sent and 1 MiB once decoded. The `GET` asks only for the codings this
+   check reads (identity, gzip or deflate). A status other than 200 is
+   refused with its number alone. If a client you pass in reads the body
+   before the SDK does (a response hook, say), the size as sent can no
+   longer be checked; the decoded limit still applies.
+2. The attestation token, with Google's key set, fetched from Google.
+3. The token's binding of the key document: its nonce is the binding of the
+   document's exact bytes.
+4. A custody list. Both trust hosts (`trust.trustedrouter.com` and its mirror
+   `trust.quill.lorehex.co`) are asked for their list and its Sigstore
+   bundle. At least one host's list must verify against that same host's
+   bundle, and the newest list that verifies and is within its times is
+   used. Every list that verifies and meets the rules that no reading of
+   the clock changes is kept for the decision below.
+5. The list authorizes the image that the token attests.
+6. The epoch's seal window, with a minute to spare.
+
+Together, checks 3 and 5 establish that when the token was minted, an enclave
+running an image on the list held the key's private half.
+
+`create` prepares everything that can wait before the `GET`: it opens the
+body file, draws the batch's seal ID and the seed of the result key it makes
+(or reads the one you pass in) and serializes the requests. Once the checks
+pass, it decides once more, at a fresh reading of the clock, and encapsulates
+to the epoch's key in the same hold of a lock, with nothing that can wait in
+between. The token and the list must still be within their times. The list
+must still be the newest of those the check kept that are within their times
+then (a list issued more than 5 minutes ahead of the check's clock can be
+within its times by the decision), and the newest this process has accepted;
+the Sigstore root that verified it must still be the one in use. The seal
+window must still have its minute to spare. Once the encapsulation returns,
+the clock is read again and the same rules are applied once more. If a rule
+fails, the SDK discards the encapsulation. Conflicting custody lists with the
+same issue time end the call immediately. For other failures at either
+decision, the SDK retries the key step once from the `GET`. When both checks
+pass, the SDK releases the lock, seals the request body and writes the files.
+It makes no further checks of the evidence for that seal.
+
+The Sigstore root comes from sigstore-python's own TUF update, which has its
+own HTTP client and cache. A refresh is due 12 hours after one that
+succeeded, or 10 minutes after one that failed, and runs at the next check
+once it is due. Until a refresh succeeds, the root packaged with sigstore is
+used. When a list does not verify under a root that may be outdated, the
+refusal says so.
+
+Google's key set and the trust hosts' lists and bundles are fetched with an
+HTTP client of their own (the `GET /sealing-key` goes through your client, and
+the TUF update through sigstore-python's). That client takes no proxy, CA
+bundle or TLS key log from the environment (`SSLKEYLOGFILE` included), follows
+no redirect, sends no credential or cookie, and keeps no connection open
+between fetches; if it cannot be made, check 2 refuses. Each of its fetches
+has 10 seconds in all, from the name lookup, through each address tried and
+the TLS handshake, to the end of the body. A name lookup cannot be
+interrupted, so it runs on a helper thread that the fetch stops waiting for
+at its deadline (also when the lookup has answered and its thread has yet to
+end), and a late answer is dropped; at most eight run at once, and past that
+a fetch gets no answer. The async client runs the readiness check, the key
+checks and the final decision on worker threads. When the call is cancelled,
+or the event loop ends with it running, the check stops at its next wait (a
+connect under way first ends, within the fetch's 10 seconds), before any
+later fetch or refresh (a TUF update already under way runs to its end), and
+the call returns only once the worker thread has returned. A refresh is
+recorded only once its root is in use. In a forked process the checker opens
+its own connections and keeps the newest list it had accepted.
+
+The `GET /sealing-key` through your client carries no credential, none of
+your client's default query parameters, and only its own Accept-Encoding.
+Your client's default authentication does not run on a create's `POST` either,
+which carries the one API key of the call. It is looked at once more right
+before it is sent, after the request hooks your client had when the SDK was
+given it: it goes out only to the batch route's scheme, host, port and path,
+with that key. When your own HTTP client sends it, that
+client's default query parameters stay on it, as on any other call of the SDK. A
+client with a `gateway_policy` sends its batch requests on the SDK's own verified
+connection instead, where none of your HTTP client's defaults or hooks apply.
+What the HTTP libraries log is yours to set: httpx, for one, logs each
+request's method and URL at the INFO level of the `httpx` logger.
+
+Unless every check passes, `create` raises `SealingKeyError`, naming the
+check: it seals nothing, leaves no file behind, and sends no batch. When the
+Sigstore verifier is unavailable (sigstore is not installed), it refuses
+before any fetch.
 
 ```python
 from trustedrouter.batches import SealingKeyError
@@ -589,16 +782,27 @@ try:
         job_file="preview.sealed.json",
     )
 except SealingKeyError as exc:
-    print(exc.step, exc.reason)  # 4 custody_list_unverifiable
+    print(exc.step, exc.reason)  # 4 sigstore_missing when the Sigstore verifier is unavailable
 ```
 
-Until the gateway accepts sealed creates, it answers one as an unknown field,
-which `create` reports as `SealedBatchesNotTakenError` when it was the body's
-first sending. After an attempt whose answer was lost, the same answer says
-only that one instance does not take them, so `create` reports
-`SealedCreateUncertainError` and keeps both files.
+Until the gateway accepts sealed creates (the switch its design calls
+`sealedCreateMode`), it answers one as an unknown field, which `create`
+reports as `SealedBatchesNotTakenError` when it was the call's first sending of a
+new body: that sending created nothing. Keep the job file all the same when anything
+else may have sent the body (another call with the job file, or a hook or a transport
+that sends a request again): a batch that another instance took is read with that
+file. When another call has recorded meanwhile that the batch was accepted, `create`
+returns it. To a stored body, or to any later attempt of the call, the same
+answer says only that one instance does not take them, so `create` reports
+`SealedCreateUncertainError`. Both errors leave the two files as they are. The
+gateway's first release of sealed batches takes no sealed create with `pool=`: it
+raises `SealedCreateError` with `reason == "sealed_pool_unavailable"`. Nor does it
+take a model that calls several others for each request (`sealed_model_unavailable`).
 
-Unsealed batches are today's API:
+Unsealed batches are today's API, and protected differently: they are
+encrypted at rest using the cloud key service, and their answers are not
+sealed to you. The `sealed` and `provider_native` fields of a batch object say
+which kind it is (above).
 
 ```python
 def run_an_unsealed_batch(client: TrustedRouter) -> None:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sealed_trust_hosts import TrustHosts, forbid_network, without_sigstore
 
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_formats as formats
@@ -236,7 +237,9 @@ def test_the_binding_is_appendix_a_canonical_of_the_document() -> None:
     "raw,reason",
     [
         (b"[]", "invalid_envelope"),
-        (b"x" * (trust.MAX_ENVELOPE_BYTES + 1), "invalid_envelope"),
+        # Named: pytest puts a test's id into the environment, and Windows takes
+        # no variable of more than 32,767 characters.
+        pytest.param(b"x" * (trust.MAX_ENVELOPE_BYTES + 1), "invalid_envelope", id="too-large"),
         (json.dumps({"document": "AA==", "att": "a.b.c"}).encode(), "invalid_envelope"),
         (
             json.dumps({"document": "AA==", "att": "a.b.c", "att_kind": "other"}).encode(),
@@ -276,15 +279,16 @@ def test_step_1_the_answer_in_its_form(raw: bytes, reason: str) -> None:
     ],
     ids=lambda c: next(iter(c)),
 )
-def test_step_1_the_document_in_its_form(change: dict[str, Any]) -> None:
-    refused(1, "invalid_document", lambda: check(envelope(document(**change))))
+def test_step_3_the_document_in_its_form(change: dict[str, Any]) -> None:
+    # Check 3, as step 4's table and the shared vector number it.
+    refused(3, "invalid_document", lambda: check(envelope(document(**change))))
 
 
-def test_step_1_a_key_whose_id_does_not_name_it() -> None:
+def test_step_3_a_key_whose_id_does_not_name_it() -> None:
     keys = copy.deepcopy(epoch_entry()["keys"])
     keys[0]["key_id"] = "0" * 32
     refused(
-        1, "invalid_document", lambda: check(envelope(document(epochs=[epoch_entry(keys=keys)])))
+        3, "invalid_document", lambda: check(envelope(document(epochs=[epoch_entry(keys=keys)])))
     )
 
 
@@ -478,15 +482,28 @@ def test_step_6_the_preferred_epoch_and_its_window() -> None:
     refused(6, "no_usable_suite", lambda: check(suites=("another-suite",)))
 
 
-def test_the_production_checker_refuses_at_step_4_before_anything() -> None:
-    checker = trust.production_checker()
-    refused(4, "custody_list_unverifiable", checker.ready)
-    refused(
-        4,
-        "custody_list_unverifiable",
-        lambda: checker.check(envelope(), now=NOW, suites=(formats.SUITE_X25519,)),
-    )
-    assert "Sigstore" in trust.ProductionSealingKeyChecker.MESSAGE
+def test_the_production_checker_refuses_at_step_4_before_anything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without the Sigstore verifier, a check cannot be made: refused before
+    # any request. The shared checker is only asked whether it is ready.
+    attempts = forbid_network(monkeypatch)
+    hosts = TrustHosts()
+    checker = hosts.checker()
+    shared = trust.production_checker()
+    with without_sigstore():
+        refused(4, "sigstore_missing", checker.ready)
+        refused(
+            4,
+            "sigstore_missing",
+            lambda: checker.check(envelope(), now=NOW, suites=(formats.SUITE_X25519,)),
+        )
+        refused(4, "sigstore_missing", shared.ready)
+        with pytest.raises(SealingKeyError, match=r"trustedrouter\[sealed\]"):
+            checker.ready()
+    assert hosts.seen == [] and attempts == []
+    assert isinstance(shared, trust.ProductionSealingKeyChecker)
+    assert shared is trust.production_checker()
 
 
 def test_the_token_rules_are_compiled_in() -> None:

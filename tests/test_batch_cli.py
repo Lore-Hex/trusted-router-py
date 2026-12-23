@@ -2,7 +2,8 @@
 
 ``tests/fixtures/batch-verify.json`` is the ``verify`` section of
 ``Lore-Hex/quill-cloud-proxy`` ``testdata/sealed-batches/tool.json`` at commit
-``61d2110de94e502c3f82b3dc47df5f50a4189546``.
+``3e9a68bc6caa221559c4658563a9b5fb7738326d``; tests/test_sealed_vectors.py
+checks that it equals that section of the synced copy.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from trustedrouter._sealed_errors import (
 )
 
 VERIFY_VECTOR = Path(__file__).parent / "fixtures" / "batch-verify.json"
-VERIFY_VECTOR_SHA256 = "5855cfe6dedd513019a8ae06a7b6f7412b7abc4e6ac63f3178cb00b17936ffea"
+VERIFY_VECTOR_SHA256 = "34d005c8a95b61bcb4b09b1276e379c15376e87fa9f20949640344519e401114"
 VERIFY_VARIANTS = (
     "valid",
     "summary_changed_after_signing",
@@ -153,7 +154,8 @@ def test_batch_verify_fixture_checksum_and_four_cases() -> None:
     assert hashlib.sha256(raw).hexdigest() == VERIFY_VECTOR_SHA256
     section = _verify_section()
     assert set(section) == {"args", "job_file_json", "cases"}
-    assert {case["variant"] for case in section["cases"]} == set(VERIFY_VARIANTS)
+    # Each name once: the tests below take a case by its name.
+    assert [case["variant"] for case in section["cases"]] == list(VERIFY_VARIANTS)
 
 
 @pytest.mark.parametrize("global_json", [False, True], ids=["plain", "global-json"])

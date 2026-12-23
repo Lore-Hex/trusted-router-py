@@ -105,7 +105,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     checker = Checker(standin)
     state = World(standin, checker, {"now": float(NOW)})
     monkeypatch.setattr(_sealed_trust, "production_checker", lambda: checker)
-    monkeypatch.setattr(batches_module, "_clock", lambda: state.clock["now"])
+    # The time of day, which a test can set by hand ("set"), and the clock that
+    # a call's time is counted on, which starts anywhere and only runs.
+    monkeypatch.setattr(batches_module, "_clock",
+                        lambda: state.clock["now"] + state.clock.get("set", 0.0))
+    monkeypatch.setattr(batches_module, "_elapsed", lambda: state.clock["now"] - NOW)
 
     def pause(seconds: float) -> None:
         state.pauses.append(seconds)

@@ -4,7 +4,17 @@ Every error carries ``reason``, a short stable word for the rule or the
 answer that stopped the call, and a message in plain words. Neither ever
 holds key material, a request or an answer: a result key's seed, a shared
 secret and an opened answer stay out of every error, as they stay out of
-every log line.
+every log line. One error holds private text of another kind:
+``SealedRequestRejectedError`` carries the rule and the message that the
+gateway sealed to this client about a request that is not valid, and they can
+quote from that request (its ``custom_id``, for one).
+
+The errors of this module are a family of their own, under
+``SealedBatchError``. They are not ``TrustedRouterError``. A sealed call can
+also raise what is not about the batch: ``AttestationVerificationError`` for a
+model that needs an image-pinned gateway policy when the client has none,
+``ValueError`` for arguments that do not go together, and ``OSError`` for a
+file that cannot be written.
 """
 
 from __future__ import annotations
@@ -13,7 +23,8 @@ from pathlib import Path
 
 
 class SealedBatchError(Exception):
-    """Base of every error the sealed batch client raises."""
+    """Base of the errors about a sealed batch, its key and its files (see
+    the module for what else a sealed call can raise)."""
 
     def __init__(self, message: str, *, reason: str) -> None:
         super().__init__(message)
@@ -85,8 +96,9 @@ class SealedCreateError(SealedBatchError):
     signature), ``unchecked`` (the gateway said a request was not valid but
     its answer could not be checked), ``not_taken`` (the gateway does not
     take sealed batches yet), ``gone`` (a 410 response, see ``reason``) or
-    ``stopped`` (any other answer after which sending again would not
-    help). ``job_file`` is where the job is kept; it stays.
+    ``stopped`` (any other answer after which the SDK does not send again;
+    the message says whether the same bytes can go later, once something is
+    put right). ``job_file`` is where the job is kept; it stays.
     """
 
     def __init__(
@@ -171,8 +183,8 @@ class SealedBatchReadError(SealedBatchError):
     ``outcome`` is one of ``deleted``, ``expired``, ``key_lost``,
     ``not_found``, ``not_finished``, ``not_deleted``, ``format_old``,
     ``unavailable``, ``timeout`` and ``stopped``. ``proof_of_acceptance`` is
-    true when the job file holds something the epoch signed for this batch,
-    so a ``not_found`` contradicts what the client can prove. ``replaced``
+    true on a read's 404 when the job file holds the epoch's signed receipt:
+    the batch was accepted, and storage may have removed it since. ``replaced``
     is, for a job made by sealing again, what a read found of the job it
     replaces.
     """

@@ -1,9 +1,10 @@
 # cryptography 50.0.2, the version the gateway's CI uses, for the xwing job of
-# .github/workflows/ci.yml: its ML-KEM-768 lets that job check every X-Wing
-# vector. uv.lock keeps its own cryptography for the SDK; this file only swaps
-# it in that job's environment, by hash. The hashes are those of every
-# artifact PyPI publishes for 50.0.2, as the gateway's committed lock
-# (Lore-Hex/quill-cloud-proxy tools/aws_sealed_bundle.py.lock) records them.
+# .github/workflows/ci.yml: its ML-KEM-768 lets that job check the X-Wing
+# cases of every vector file its tests run. uv.lock keeps its own cryptography
+# for the SDK; this file only swaps it in that job's environment, by hash. The
+# hashes are those of every artifact PyPI publishes for 50.0.2, as the
+# gateway's committed lock (Lore-Hex/quill-cloud-proxy
+# tools/aws_sealed_bundle.py.lock) records them.
 cryptography==50.0.2 \
     --hash=sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5 \
     --hash=sha256:fa8f5efb344d6908a1ce62f4a24e2e5780f825d6f53f5f50ec5ffacac72936cb \
