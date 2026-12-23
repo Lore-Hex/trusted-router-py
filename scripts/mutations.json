@@ -1181,7 +1181,7 @@
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "        if code != \"sealed_request_invalid\" and _unknown_field_seal(reply):",
     "after": "        if False:",
-    "test": "tests/test_sealed_batches.py::test_today_the_gateway_does_not_take_sealed_batches"
+    "test": "tests/test_sealed_batches.py::test_the_gateway_does_not_take_sealed_batches_from_this_account"
   },
   {
     "name": "sealed-detail-shown-unchecked",

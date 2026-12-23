@@ -17,18 +17,20 @@
   summary's `ended_at`. From then on a read is answered `410 batch_expired`
   while the gateway still has the summary, and nothing is promised once it has
   not. A sealed create with `pool` is refused (`sealed_pool_unavailable`), as
-  is one for a model that calls several others for each request
-  (`sealed_model_unavailable`). `partial_results` and `delete` are kept for
-  compatibility and raise: the preview serves complete results only and has no
-  owner deletion. After `410 sealing_key_lost` the errors say how to ask for a
-  refund. A create whose outcome is not known is sent again byte for byte,
-  always with the API key the call began with; the SDK never seals the same
-  requests twice by itself. No attempt starts once the call's `timeout` is
-  over, and a call ends early when its next attempt would start later than
-  that. `replaces=` names only a job not known to be accepted, checked again
-  before publishing or sending the new job.
-  `create_unsealed`, `retrieve_unsealed` and `delete_unsealed` keep today's
-  unsealed batches.
+  is one for an orchestration model such as Fusion, an advisor or Polyphemus
+  (`sealed_model_unavailable`); an item whose body asks for such a model or
+  tool, or for web search, fails and is not charged. `partial_results` and
+  `delete` are kept for compatibility and raise: the preview serves complete
+  results only and has no owner deletion. After `410 sealing_key_lost` the
+  errors say how to ask for a refund. A create whose outcome is not known is
+  sent again byte for byte, always with the API key the call began with; the
+  SDK never seals the same requests twice by itself. No attempt starts once the
+  call's `timeout` is over, and a call ends early when its next attempt would
+  start later than that. `replaces=` names only a job not known to be accepted,
+  checked again before publishing or sending the new job.
+  `create_unsealed` and `retrieve_unsealed` keep today's unsealed batches.
+  `delete_unsealed` is a compatibility method only: the gateway has no route
+  that deletes a batch, so it raises `NotFoundError`.
 - What goes wrong with a sealed batch raises an error of a family of its own
   (`SealedBatchError`), not `TrustedRouterError`. (`AttestationVerificationError`,
   for a model that needs an image-pinned `gateway_policy`, is in neither.) Sealed
@@ -39,8 +41,10 @@
   is no answer. A verified validation error can include private details from the
   decrypted rejection message. On a read's 404, `proof_of_acceptance` reports
   whether the signed receipt is saved.
-- Sealed batches need the `cryptography` package; the X-Wing suite needs a
-  `cryptography` with ML-KEM-768, and X25519 is used otherwise.
+- To create sealed batches, install `trustedrouter[sealed]`: a new sealed
+  `create` needs both `cryptography` and the Sigstore verifier, and refuses to
+  seal when one of them is missing. The X-Wing suite needs a `cryptography` with
+  ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
   and Sigstore verification of signed custody lists. X-Wing also requires
   backend support for ML-KEM-768. A new `create` reads the `/sealing-key` answer
@@ -64,25 +68,27 @@
   key log, the key's `GET` carries none of the client's query parameters, and
   an async create returns only once its worker thread has. It refuses to seal
   (`SealingKeyError`) unless every check passes. Sending a stored body again
-  does not fetch or check the key again. A gateway that takes no sealed
-  creates answers one as an unknown field: `SealedBatchesNotTakenError` on
-  the first attempt of the call that sealed the body, and
-  `SealedCreateUncertainError` on any later attempt and for a stored body, since
-  an earlier sending may have reached an instance that took it.
+  does not fetch or check the key again. A gateway that does not take sealed
+  batches from an account answers its create as an unknown field:
+  `SealedBatchesNotTakenError` on the first attempt of the call that sealed the
+  body, and `SealedCreateUncertainError` on any later attempt and for a stored
+  body, since an earlier sending may have reached an instance that took it.
 - The job file and the sealed body are written readable by their owner only
   (mode 0600) on Linux and macOS. Windows does not keep that mode: keep them in
   a folder only you can read.
+- The command-line tool has two commands for sealed batches, `trustedrouter
+  batch inspect JOB` and `trustedrouter batch verify JOB SAVED_RESPONSE`. Both
+  read local files only, call no service, and print compact JSON of their own
+  form whether or not `--json` is given. There is no `batch create` or `batch
+  results` command yet: use the library's own calls.
 - The shared sealed batch test vectors of the gateway repository are copied into
   `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py` from a
   commit of the gateway repository (never its working tree), and the check fails
   when the copy is stale. Every case of every set is run except the accumulated
   ML-KEM-768 vector; the deletion markers and the other objects only the gateway
-  stores are named, not run. The command-line tool has no `create --dry-run` or
-  `results` command yet: the library's own calls run those cases, and what the
-  commands print and answer is still to be tested. A CI job runs the
-  sealed tests with cryptography 50.0.2, which checks the X-Wing cases of every
-  vector file the tests run. Another runs the sealing-key checker's tests on
-  Linux, macOS and Windows.
+  stores are named, not run. A CI job runs the sealed tests with cryptography
+  50.0.2, which checks the X-Wing cases of every vector file the tests run.
+  Another runs the sealing-key checker's tests on Linux, macOS and Windows.
 
 ## 0.12.0
 

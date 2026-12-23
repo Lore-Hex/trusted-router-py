@@ -542,7 +542,7 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
         requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
         job_file="orders-2026-12.sealed.json",  # the job is kept here
     )
-    job.wait(timeout=26 * 3600)  # a job can take a little over 25 hours
+    job.wait(timeout=26 * 3600)  # up to 25 hours for the job, and time to poll
     for result in job.results():  # verified and opened, in request order
         print(result.custom_id, result.response, result.error)
     job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
@@ -798,7 +798,9 @@ answer says only that one instance does not take them, so `create` reports
 `SealedCreateUncertainError`. Both errors leave the two files as they are. The
 gateway's first release of sealed batches takes no sealed create with `pool=`: it
 raises `SealedCreateError` with `reason == "sealed_pool_unavailable"`. Nor does it
-take a model that calls several others for each request (`sealed_model_unavailable`).
+take an orchestration model, such as Fusion, an advisor or Polyphemus
+(`sealed_model_unavailable`). An item whose body asks for such a model or tool, or
+for web search, fails and is not charged.
 
 Unsealed batches are today's API, and protected differently: they are
 encrypted at rest using the cloud key service, and their answers are not

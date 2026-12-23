@@ -993,16 +993,16 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
     attempts alone, so it never says that the files can go."""
     if first_sending:
         return SealedBatchesNotTakenError(
-            "the gateway does not take sealed batches yet: it answered the create's seal "
-            "block as an unknown field. This sending of the body created nothing. If anything "
-            "else sent the same body (another call with this job file, or a hook or a transport "
-            "of your HTTP client that sends a request again), that batch may exist, and reading "
-            "it takes the job file.",
+            "the gateway does not take sealed batches from this account: it answered the "
+            "create's seal block as an unknown field. This sending of the body created nothing. "
+            "If anything else sent the same body (another call with this job file, or a hook or a "
+            "transport of your HTTP client that sends a request again), that batch may exist, and "
+            "reading it takes the job file.",
             reason=outcome.reason, outcome="not_taken", job_file=path, status_code=400)
     return SealedCreateUncertainError(
         "an instance of the gateway answered the create's seal block as an unknown field: it "
-        "does not take sealed batches yet. This body may have been sent before, without an "
-        f"answer that settled it, so another instance may have taken it. {_MAY_EXIST}",
+        "does not take sealed batches from this account. This body may have been sent before, "
+        f"without an answer that settled it, so another instance may have taken it. {_MAY_EXIST}",
         reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400)
 
 
