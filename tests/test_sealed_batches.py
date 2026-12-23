@@ -768,6 +768,10 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
     assert caught.value.outcome == "unavailable"
 
 
+def _refused_with(status: int, code: str, request: httpx.Request) -> httpx.Response:
+    return error(status, code)
+
+
 def _gone_with(code: str, request: httpx.Request) -> httpx.Response:
     return error(410, code)
 
@@ -2874,12 +2878,16 @@ async def test_a_code_or_status_the_sdk_does_not_name_reaches_no_error(
 async def test_the_codes_a_create_meets_during_the_rollout_are_named(
     world: World, tmp_path: Path, driver: str
 ) -> None:
-    # A sealed create with a pool, where the gateway takes none.
-    world.standin.create_answers.append(lambda r: error(400, "sealed_pool_unavailable"))
-    with pytest.raises(SealedCreateError) as refused:
-        await created_with(world, driver, tmp_path / "a.sealed.json")
-    assert refused.value.reason == "sealed_pool_unavailable"
-    assert "400 sealed_pool_unavailable" in str(refused.value)
+    # A sealed create with a pool, where the gateway takes none; one for a
+    # model that calls several others; one for an endpoint without batches;
+    # and one over the input's limit.
+    for status, code in ((400, "sealed_pool_unavailable"), (400, "sealed_model_unavailable"),
+                         (400, "unsupported_endpoint"), (413, "batch_too_large")):
+        world.standin.create_answers.append(functools.partial(_refused_with, status, code))
+        with pytest.raises(SealedCreateError) as refused:
+            await created_with(world, driver, tmp_path / f"{code}.sealed.json")
+        assert refused.value.reason == code and refused.value.outcome == "stopped"
+        assert f"{status} {code}" in str(refused.value)
     # Creates closed for an hour, longer than the call's time.
     world.standin.create_answers.append(
         lambda r: error(503, "batch_creates_closed", headers={"retry-after": "3600"}))

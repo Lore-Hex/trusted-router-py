@@ -66,8 +66,7 @@ jobs:
   xwing:
     # The sealed batch tests with cryptography 50.0.2, the version the
     # gateway's CI uses. Its ML-KEM-768 lets them check the X-Wing cases of
-    # every vector file they run (not the command-line tool's create --dry-run
-    # cases, which no test runs yet), which the locked cryptography (without
+    # every vector file they run, which the locked cryptography (without
     # ML-KEM-768) checks only as the SDK's refusal of X-Wing by name. uv.lock
     # and the SDK's dependencies stay as they are: this job swaps cryptography
     # in its own environment, by hash, and TRUSTEDROUTER_TEST_XWING=required

@@ -220,17 +220,21 @@ def _sealing(reply: Reply) -> Sealing:
 # The codes of the gateway's answers that the SDK names: those of the batch
 # routes in step 3's and step 4's tables, those that the gateway's rollout of
 # sealed batches answers a create with (creates closed for a while, a sealed
-# create with a pool where none is taken), and those of any route the SDK's
+# create with a pool where none is taken, one for a model that calls several
+# others), those of today's create that a sealed one keeps (a body or an input
+# over its limit, an endpoint without batches), and those of any route the SDK's
 # sealed calls can meet (a 400, a 401, a 404). What an answer says goes into an
 # error, its reason or its message, only as one of these, or as UNKNOWN_CODE
 # for any other code: never as the answer's own text, which nothing signs.
 NAMED_CODES: Final = frozenset({
     "bad_request", "batch_creates_closed", "batch_deleted", "batch_expired",
     "batch_format_newer", "batch_format_old", "batch_id_conflict", "batch_not_finished",
-    "batch_state_invalid", "invalid_api_key", "not_found", "pool_rule_refused",
-    "pool_unavailable", "result_key_unusable", "sealed_header_required",
+    "batch_state_invalid", "batch_too_large", "invalid_api_key", "not_found",
+    "pool_rule_refused", "pool_unavailable", "result_key_unusable", "sealed_header_required",
+    "sealed_model_unavailable",
     "sealed_pool_unavailable", "sealed_request_invalid", "sealed_request_rejected",
     "sealing_key_expired", "sealing_key_lost", "sealing_key_unavailable", "sealing_key_unknown",
+    "unsupported_endpoint",
 })
 UNKNOWN_CODE: Final = "unknown_code"
 # The statuses of a batch that the SDK names, as the gateway's batch object

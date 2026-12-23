@@ -2407,6 +2407,27 @@
     "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
   },
   {
+    "name": "sealed-engine-rollout-code-model",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"sealed_model_unavailable\",\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
+  },
+  {
+    "name": "sealed-engine-create-code-endpoint",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"unsupported_endpoint\",\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
+  },
+  {
+    "name": "sealed-engine-create-code-size",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "\"batch_state_invalid\", \"batch_too_large\", ",
+    "after": "\"batch_state_invalid\", ",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
+  },
+  {
     "name": "sealed-engine-rollout-code-closed",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "    \"bad_request\", \"batch_creates_closed\", \"batch_deleted\", \"batch_expired\",\n",

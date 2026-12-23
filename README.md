@@ -723,7 +723,8 @@ After an attempt whose answer was lost, the same answer says only that one
 instance does not take them, so `create` reports `SealedCreateUncertainError`
 and keeps both files. The gateway's first release of sealed batches takes no
 sealed create with `pool=`: it raises `SealedCreateError` with
-`reason == "sealed_pool_unavailable"`.
+`reason == "sealed_pool_unavailable"`. Nor does it take a model that calls
+several others for each request (`sealed_model_unavailable`).
 
 Unsealed batches are today's API, and protected differently. A batch object
 says how its batch is protected: `sealed: true`, created sealed, its answers
