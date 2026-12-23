@@ -16,7 +16,7 @@ import logging
 import os
 import stat
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -3205,10 +3205,11 @@ def with_hooks(world: World, driver: str, **hooks: Callable[[Any], None]) -> Any
         name: [awaited(run)] for name, run in hooks.items()}), **given)
 
 
-def of_another_request(answer: httpx.Response) -> None:
+def of_another_request(answer: httpx.Response, like: httpx.Request | None = None) -> None:
     """What ``raise_for_status`` raises for the answer to a request that is
-    not the SDK's."""
-    answer.request = httpx.Request("GET", "https://elsewhere.example/")
+    not the SDK's, though it can be ``like`` it in everything."""
+    answer.request = httpx.Request("GET", "https://elsewhere.example/") if like is None else \
+        httpx.Request(like.method, like.url, headers=like.headers, extensions=like.extensions)
     answer.raise_for_status()
 
 
@@ -3222,10 +3223,11 @@ async def on(client: Any, driver: str, call: str, path: Path, **kwargs: Any) -> 
     return await made if driver == "async" else made
 
 
+@pytest.mark.parametrize("which", ["elsewhere", "the same again"])
 @pytest.mark.parametrize("when", ["request", "response"])
 @pytest.mark.parametrize("driver", ["sync", "async"])
 async def test_the_status_of_another_request_is_no_answer(
-    world: World, tmp_path: Path, driver: str, when: str
+    world: World, tmp_path: Path, driver: str, when: str, which: str
 ) -> None:
     # A hook that makes a request of its own raises for that one's status.
     # Each status would settle the batch's call, were it the call's answer.
@@ -3234,7 +3236,7 @@ async def test_the_status_of_another_request_is_no_answer(
     def hook(given: httpx.Request | httpx.Response) -> None:
         request = given if isinstance(given, httpx.Request) else given.request
         if raised["for"] == f"{request.method} {request.url.path.split('/batch_')[0]}":
-            of_another_request(raised["answer"]())
+            of_another_request(raised["answer"](), request if which != "elsewhere" else None)
 
     client = with_hooks(world, driver, **{when: hook})
     path = tmp_path / "a.sealed.json"
@@ -3280,21 +3282,106 @@ async def test_an_error_that_is_not_all_about_this_request_is_no_answer(
 ) -> None:
     path = tmp_path / "a.sealed.json"
     await created_with(world, driver, path)
-    elsewhere = httpx.Request("GET", "https://elsewhere.example/")
 
     def hook(response: httpx.Response) -> None:
         # The answer is the call's own, and the error names no request or
         # another one; or the error names the call's, and the answer is another's.
-        named: Any = {"none": None, "another": elsewhere, "answer": response.request}[what]
+        asked = response.request
+        again = httpx.Request(asked.method, asked.url, extensions=asked.extensions)
+        named: Any = {"none": None, "another": again, "answer": asked}[what]
         if what == "answer":
             response = httpx.Response(response.status_code, content=response.content,
-                                      request=elsewhere)
+                                      request=again)
         raise httpx.HTTPStatusError("no", request=named, response=response)
 
     world.standin.read_answers.append(functools.partial(_refused_with, 410, "sealing_key_lost"))
     with pytest.raises(SealedBatchReadError) as unread:
         await on(with_hooks(world, driver, response=hook), driver, "refresh", path, timeout=0.5)
     assert unread.value.outcome == "unavailable" and unread.value.status_code is None
+
+
+class Signing(httpx.Auth):
+    """Authentication of the caller's, which makes requests of its own.
+    ``token``: one for a token first, which is refused. ``login``: one to
+    where the batch request was redirected. ``anew``: another object in place
+    of the batch request. ``raises`` for the last status, or leaves it."""
+
+    def __init__(self, what: str, raises: bool) -> None:
+        self.what, self.raises = what, raises
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if self.what == "token":
+            answer = yield httpx.Request("POST", f"{ROOT}/token", extensions=request.extensions)
+        elif self.what == "login":
+            first = yield request
+            assert first.next_request is not None
+            answer = yield first.next_request
+        else:
+            answer = yield httpx.Request(request.method, request.url.copy_merge_params({"s": "1"}),
+                                         headers=request.headers)
+        if self.raises:
+            answer.raise_for_status()
+
+
+@pytest.mark.parametrize("raises", [True, False])
+@pytest.mark.parametrize("what", ["token", "login"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_what_authentication_was_answered_is_no_answer_about_the_batch(
+    world: World, tmp_path: Path, driver: str, what: str, raises: bool
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    standin = world.standin
+    client = with_hooks(world, driver)
+    client._client.auth = Signing(what, raises)
+    if what == "login":
+        standin.read_answers.append(
+            lambda r: httpx.Response(302, headers={"location": f"{ROOT}/login"}))
+    before = len(standin.seen)
+    # The stand-in answers 404 to what it does not know: no word on the batch.
+    with pytest.raises(SealedBatchReadError) as unread:
+        await on(client, driver, "refresh", path, timeout=0.5)
+    assert (unread.value.outcome, unread.value.status_code) == ("unavailable", None)
+    assert not unread.value.proof_of_acceptance
+    assert ("no answer (HTTPStatusError)" if raises else
+            "no answer (a response to another request)") in str(unread.value)
+    assert [r.url.path for r in standin.seen[before:]] == (
+        ["/token"] if what == "token" else
+        [f"/api/beta/batches/{read_job_file(path).batch_id}", "/login"])
+    # None of it runs on a create, which carries the call's one key.
+    assert (await on(client, driver, "create", tmp_path / "b.sealed.json")).state == "accepted"
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_read_that_authentication_built_anew_is_still_a_read(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    client = with_hooks(world, driver)
+    client._client.auth = Signing("anew", False)
+    assert (await on(client, driver, "refresh", path)).status == "in_progress"
+    world.standin.read_answers.append(functools.partial(_refused_with, 410, "batch_expired"))
+    with pytest.raises(SealedBatchReadError) as expired:
+        await on(client, driver, "refresh", path)
+    assert (expired.value.outcome, expired.value.status_code) == ("expired", 410)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_no_redirect_is_followed(world: World, tmp_path: Path, driver: str) -> None:
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    client = with_hooks(world, driver)
+    client._client.follow_redirects = True
+    away = {"location": "https://elsewhere.example/"}
+    world.standin.read_answers.append(lambda r: httpx.Response(307, headers=away))
+    world.standin.create_answers.append(lambda r: httpx.Response(307, headers=away))
+    with pytest.raises(SealedBatchReadError) as unread:
+        await on(client, driver, "refresh", path, timeout=0.5)
+    with pytest.raises(SealedCreateError) as unsent:
+        await on(client, driver, "create", tmp_path / "b.sealed.json", timeout=0.5)
+    assert (unread.value.status_code, unsent.value.status_code) == (307, 307)
+    assert {request.url.host for request in world.standin.seen} == {"api.trustedrouter.com"}
 
 
 @pytest.mark.parametrize("driver", ["sync", "async"])

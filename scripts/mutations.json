@@ -906,8 +906,8 @@
   {
     "name": "sealed-hook-answer-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc, attempt)\n",
-    "after": "",
+    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request)\n",
+    "after": "            except ZeroDivisionError:\n                raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]",
     "expected_count": 2,
     "occurrence": 0
@@ -915,8 +915,8 @@
   {
     "name": "sealed-hook-answer-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc, attempt)\n",
-    "after": "",
+    "before": "            except httpx.HTTPStatusError as exc:\n                return _answer_behind(exc, request)\n",
+    "after": "            except ZeroDivisionError:\n                raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-unread]",
     "expected_count": 2,
     "occurrence": 1
@@ -924,8 +924,8 @@
   {
     "name": "sealed-hook-key-status-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "    except httpx.HTTPStatusError as exc:\n        return _key_answer_behind(exc, attempt)\n",
-    "after": "",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request)\n",
+    "after": "        except ZeroDivisionError:\n            raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
     "expected_count": 2,
     "occurrence": 0
@@ -933,8 +933,8 @@
   {
     "name": "sealed-hook-key-status-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "    except httpx.HTTPStatusError as exc:\n        return _key_answer_behind(exc, attempt)\n",
-    "after": "",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _key_answer_behind(exc, request)\n",
+    "after": "        except ZeroDivisionError:\n            raise\n",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
     "expected_count": 2,
     "occurrence": 1
@@ -942,55 +942,37 @@
   {
     "name": "sealed-hook-status-of-another-request",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if response.is_success or any(mark is not attempt for mark in marks):\n",
+    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or response.is_success):\n",
     "after": "    if response.is_success:\n",
-    "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[sync-response]"
+    "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[sync-response-elsewhere]"
   },
   {
     "name": "sealed-hook-error-about-another-request",
     "file": "src/trustedrouter/batches.py",
-    "before": "for request in (error.request, response.request)]\n",
-    "after": "for request in (response.request,)]\n",
+    "before": "_asked(error) is not request or ",
+    "after": "",
     "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[sync-another]"
   },
   {
     "name": "sealed-hook-response-of-another-request",
     "file": "src/trustedrouter/batches.py",
-    "before": "for request in (error.request, response.request)]\n",
-    "after": "for request in (error.request,)]\n",
+    "before": " or _asked(response) is not request\n",
+    "after": "\n",
     "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[sync-answer]"
   },
   {
     "name": "sealed-hook-error-without-a-request",
     "file": "src/trustedrouter/batches.py",
-    "before": "    except RuntimeError:  # httpx's word for an error or a response without its request\n",
+    "before": "    except RuntimeError:  # httpx's word for one that was given none\n",
     "after": "    except ZeroDivisionError:\n",
     "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[async-none]"
   },
   {
     "name": "sealed-hook-raised-for-a-success",
     "file": "src/trustedrouter/batches.py",
-    "before": "    if response.is_success or any(mark is not attempt for mark in marks):\n",
-    "after": "    if any(mark is not attempt for mark in marks):\n",
+    "before": "\n            or response.is_success):\n",
+    "after": "):\n",
     "test": "tests/test_sealed_batches.py::test_an_error_raised_for_a_success_is_no_answer[sync-unread]"
-  },
-  {
-    "name": "sealed-attempt-mark-key-sync",
-    "file": "src/trustedrouter/batches.py",
-    "before": "extensions={_ATTEMPT: attempt})\n",
-    "after": "extensions={})\n",
-    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
-    "expected_count": 2,
-    "occurrence": 0
-  },
-  {
-    "name": "sealed-attempt-mark-key-async",
-    "file": "src/trustedrouter/batches.py",
-    "before": "extensions={_ATTEMPT: attempt})\n",
-    "after": "extensions={})\n",
-    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
-    "expected_count": 2,
-    "occurrence": 1
   },
   {
     "name": "sealed-one-deadline-wait-opens",
@@ -1068,6 +1050,48 @@
     "before": "        if code == \"sealing_key_unknown\" or code is None:\n            return _Outcome(\"uncertain\", code or \"conflict\", _describe(reply))\n",
     "after": "        if code == \"sealing_key_unknown\" or code is None:\n            return _Outcome(\"uncertain\", code or \"conflict\", _describe(reply),\n                            retry_after=_retry_after(reply))\n",
     "test": "tests/test_sealed_batches.py::test_the_clients_max_retries_does_not_count_a_sealed_calls_attempts"
+  },
+  {
+    "name": "sealed-hook-request-like-this-one",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if (_asked(error) is not request or _asked(response) is not request\n            or response.is_success):\n",
+    "after": "    if (_place(_asked(error) or request) != _place(request) or response.is_success):\n",
+    "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[async-response-the same again]"
+  },
+  {
+    "name": "sealed-answer-about-a-token",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[sync-token-False]"
+  },
+  {
+    "name": "sealed-answer-of-a-login",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
+    "after": "    if asked is None:\n",
+    "test": "tests/test_sealed_batches.py::test_what_authentication_was_answered_is_no_answer_about_the_batch[async-login-False]"
+  },
+  {
+    "name": "sealed-read-built-anew",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if asked is not request and (asked is None or _place(asked) != _place(request)):\n",
+    "after": "    if asked is not request:\n",
+    "test": "tests/test_sealed_batches.py::test_a_read_that_authentication_built_anew_is_still_a_read[sync]"
+  },
+  {
+    "name": "sealed-read-signed-in-its-query",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    return request.method, request.url.copy_with(query=None)\n",
+    "after": "    return request.method, request.url\n",
+    "test": "tests/test_sealed_batches.py::test_a_read_that_authentication_built_anew_is_still_a_read[async]"
+  },
+  {
+    "name": "sealed-no-redirect",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    how = {\"follow_redirects\": False,\n",
+    "after": "    how = {\"follow_redirects\": True,\n",
+    "test": "tests/test_sealed_batches.py::test_no_redirect_is_followed[sync]"
   },
   {
     "name": "sealed-hook-body-that-was-read",
@@ -1855,8 +1879,8 @@
   {
     "name": "sealed-sealing-key-unread",
     "file": "src/trustedrouter/batches.py",
-    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
-    "after": "_UNREAD = (InternalError, httpx.HTTPError, \n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
+    "before": "_UNREAD = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError, OSError, EOFError,\n",
+    "after": "_UNREAD = (httpx.HTTPError, OSError, EOFError,\n",
     "test": "tests/test_sealed_checker.py::test_a_redirect_this_client_cannot_read_is_no_answer"
   },
   {
@@ -2171,8 +2195,8 @@
   {
     "name": "sealed-key-get-os-error",
     "file": "src/trustedrouter/batches.py",
-    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
-    "after": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
+    "before": "_UNREAD = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError, OSError, EOFError,\n",
+    "after": "_UNREAD = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError, EOFError,\n",
     "test": "tests/test_sealed_checker.py::test_a_get_that_fails_on_its_way_is_refused_at_check_1_with_nothing_of_it[async-stream-os-error]"
   },
   {
@@ -2220,15 +2244,15 @@
   {
     "name": "sealed-key-get-codings-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True, headers=_KEY_HEADERS,\n",
-    "after": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True,\n",
+    "before": "    request = _credential_free(client, \"GET\", url, headers=_KEY_HEADERS)\n",
+    "after": "    request = _credential_free(client, \"GET\", url)\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[sync]"
   },
   {
     "name": "sealed-key-get-codings-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True, headers=_KEY_HEADERS,\n",
-    "after": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True,\n",
+    "before": "    request = _credential_free(client, \"GET\", url, headers=_KEY_HEADERS)\n",
+    "after": "    request = _credential_free(client, \"GET\", url)\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[async]"
   },
   {
@@ -2381,20 +2405,16 @@
   {
     "name": "sealed-key-get-own-query-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "own_query_only=True, headers=_KEY_HEADERS,",
-    "after": "headers=_KEY_HEADERS,",
-    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[sync]",
-    "expected_count": 2,
-    "occurrence": 0
+    "before": "    _own_query_only(request, url)\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[sync]"
   },
   {
     "name": "sealed-key-get-own-query-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "own_query_only=True, headers=_KEY_HEADERS,",
-    "after": "headers=_KEY_HEADERS,",
-    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[async]",
-    "expected_count": 2,
-    "occurrence": 1
+    "before": "    _own_query_only(request, url)\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[async]"
   },
   {
     "name": "sealed-key-get-own-query-helper",
@@ -2406,8 +2426,8 @@
   {
     "name": "sealed-driver-unreadable-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except _unread_errors(self._client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
-    "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "before": "        except _unread_errors(client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "after": "        except httpx.TransportError as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[sync]",
     "expected_count": 2,
     "occurrence": 0
@@ -2415,8 +2435,8 @@
   {
     "name": "sealed-driver-unreadable-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except _unread_errors(self._client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
-    "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "before": "        except _unread_errors(client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "after": "        except httpx.TransportError as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[async]",
     "expected_count": 2,
     "occurrence": 1
@@ -2713,15 +2733,15 @@
   {
     "name": "sealed-buffered-protocol",
     "file": "src/trustedrouter/batches.py",
-    "before": "           httpcore.ProtocolError)",
-    "after": "           httpcore.NetworkError)",
+    "before": "httpcore.NetworkError, httpcore.ProtocolError)\n",
+    "after": "httpcore.NetworkError)\n",
     "test": "tests/test_sealed_batches.py::test_buffered_core_errors_carry_no_request"
   },
   {
     "name": "sealed-verified-eof",
     "file": "src/trustedrouter/batches.py",
-    "before": "OSError, EOFError, httpcore.TimeoutException",
-    "after": "OSError, httpcore.TimeoutException",
+    "before": "_UNREAD = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError, OSError, EOFError,\n",
+    "after": "_UNREAD = (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError, OSError,\n",
     "test": "tests/test_sealed_batches.py::test_verified_body_interruption_is_an_uncertain_create[eof-sync]"
   },
   {
@@ -2734,20 +2754,16 @@
   {
     "name": "sealed-create-url-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        if httpx.URL(url).userinfo:\n",
-    "after": "        if False:\n",
-    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[sync]",
-    "expected_count": 2,
-    "occurrence": 0
+    "before": "    if httpx.URL(url).userinfo:\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[sync]"
   },
   {
     "name": "sealed-create-url-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        if httpx.URL(url).userinfo:\n",
-    "after": "        if False:\n",
-    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[async]",
-    "expected_count": 2,
-    "occurrence": 1
+    "before": "    if httpx.URL(url).userinfo:\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[async]"
   },
   {
     "name": "sealed-decision-equal-history",

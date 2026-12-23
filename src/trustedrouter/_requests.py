@@ -53,10 +53,6 @@ to the caller's own traffic on a shared client and are left strictly alone.
 """
 
 _CREATE_OWNER = "trustedrouter_create_owner"
-_ATTEMPT = "trustedrouter_attempt"
-"""``Request.extensions`` key under which one attempt of a sealed batch call
-carries a mark of its own, by which an error about its answer is known from
-one about any other request."""
 
 _CREDENTIAL_FREE_MARKER = "trustedrouter_credential_free"
 _CREDENTIAL_HEADERS = frozenset(
@@ -149,25 +145,14 @@ def _own_query_only(request: httpx.Request, url: str) -> None:
     request.url = request.url.copy_with(query=httpx.URL(url).query or None)
 
 
-def _credential_free_request(
-    client: httpx.Client,
-    method: str,
-    url: str,
-    *,
-    stream: bool = False,
-    own_query_only: bool = False,
-    **kwargs: Any,
-) -> httpx.Response:
-    """Send one SDK metadata/OAuth request without ambient credentials.
+def _credential_free(
+    client: httpx.Client | httpx.AsyncClient, method: str, url: str, **kwargs: Any
+) -> httpx.Request:
+    """One SDK metadata/OAuth request without ambient credentials, for the
+    client to send with ``auth=None`` and no redirects.
 
     ``httpx`` merges an injected client's default headers while building the
-    request.  Building first lets us remove that merged state locally; passing
-    ``auth=None`` also disables a configured client Auth object.  Redirects are
-    disabled so the credential-free boundary cannot silently become a second
-    cross-origin request. With ``stream=True`` the body is left unread, for
-    the caller to read and close. With ``own_query_only=True`` the client's
-    default query parameters are left out too (``_own_query_only``), for a
-    fixed route that takes none of them.
+    request.  Building first lets us remove that merged state locally.
     """
 
     # Standalone helpers accept a caller-owned client without constructing an
@@ -175,35 +160,39 @@ def _credential_free_request(
     # flow or an already-configured request hook cannot re-add ambient secrets
     # after the eager scrub below. Installation is idempotent, and unmarked
     # traffic on the shared client remains untouched.
-    _install_reserved_header_hook(client, is_async=False)
+    _install_reserved_header_hook(client, is_async=isinstance(client, httpx.AsyncClient))
     request = client.build_request(method, url, **kwargs)
-    if own_query_only:
-        _own_query_only(request, url)
     _strip_credentials(request.headers)
     _strip_reserved_headers(request.headers)
     request.extensions[_CREDENTIAL_FREE_MARKER] = True
     request.extensions[_RESERVED_MARKER] = None
-    return client.send(request, auth=None, follow_redirects=False, stream=stream)
+    return request
+
+
+def _credential_free_request(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Send one SDK metadata/OAuth request without ambient credentials.
+
+    Passing ``auth=None`` also disables a configured client Auth object.
+    Redirects are disabled so the credential-free boundary cannot silently
+    become a second cross-origin request.
+    """
+    return client.send(_credential_free(client, method, url, **kwargs), auth=None,
+                       follow_redirects=False)
 
 
 async def _acredential_free_request(
     client: httpx.AsyncClient,
     method: str,
     url: str,
-    *,
-    stream: bool = False,
-    own_query_only: bool = False,
     **kwargs: Any,
 ) -> httpx.Response:
-    _install_reserved_header_hook(client, is_async=True)
-    request = client.build_request(method, url, **kwargs)
-    if own_query_only:
-        _own_query_only(request, url)
-    _strip_credentials(request.headers)
-    _strip_reserved_headers(request.headers)
-    request.extensions[_CREDENTIAL_FREE_MARKER] = True
-    request.extensions[_RESERVED_MARKER] = None
-    return await client.send(request, auth=None, follow_redirects=False, stream=stream)
+    return await client.send(_credential_free(client, method, url, **kwargs), auth=None,
+                             follow_redirects=False)
 
 
 def _user_agent() -> str:

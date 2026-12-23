@@ -594,14 +594,17 @@ batch was accepted all the same, and for a job made with `replaces=`, to look
 at the job it replaces. A create's time starts when the body is first sent; the
 checks of the sealing key come before that, with limits of their own (below).
 Between attempts the SDK makes pauses of its own, which grow to 30 seconds (to
-60 between the reads of `wait()`). A `Retry-After` on a `429`, a `5xx` or a
-running job's read makes a pause longer when it asks for more, up to 60 seconds;
-the hint of any other answer is not used. The client's `max_retries` does not
-count these attempts.
+60 between the reads of `wait()`). A create is sent again after a `429` or any
+`5xx`, and a read or a delete is made again after a `429`, `502`, `503` or `504`.
+Such an answer, or a running job's, can ask for a longer pause, up to 60 seconds:
+in `retry-after-ms`, or without it in `Retry-After`, as a number (a date is not
+used). The hint of any other answer is not used either. The client's
+`max_retries` does not count these attempts.
 
-Every attempt goes with the API key the call began with, the one the
+Every attempt of a create goes with the API key the call began with, the one the
 batch's owner is hashed from: if the client's key changes during the call,
-nothing more is sent (`reason == "api_key_changed"`). If the outcome stays
+nothing more is sent (`reason == "api_key_changed"`). A read goes with the key
+that the client has at that moment. If a create's outcome stays
 unknown, `SealedCreateUncertainError` says that the batch may exist; run
 `create(job_file=...)` alone to send the stored body again (the bytes sealed
 before, with no new fetch or check of the sealing key), `refresh()` the job,
@@ -627,9 +630,11 @@ gateway's own reason, such as a refused request, a lost sealing key or a closed
 read window, is in the body and is not known; where it would have decided what
 the error says, the error says that the body could not be read. After such an
 error from `create`, the same bytes can be sent from the job file by a client
-without the hook. An error that a hook raises about another request than the
-SDK's own counts as no answer. Leave such hooks off the client that you use for
-sealed batches.
+without the hook (but after a `SealingKeyError` there is no job file: nothing was
+sealed). What a hook raises counts only for the very request that the SDK made;
+for any other, such as one of the hook's own or one that your client's
+authentication built in place of the SDK's, it is no answer. Leave such hooks off
+the client that you use for sealed batches.
 
 What a read is answered depends on the gateway, and the SDK reports each
 answer as it comes. While the gateway keeps a finished batch, `results()`
@@ -736,10 +741,11 @@ its own connections and keeps the newest list it had accepted.
 
 The `GET /sealing-key` through your client carries no credential, none of
 your client's default query parameters, and only its own Accept-Encoding.
-A create's `POST` is looked at once more right before it is sent, after your
-client's own authentication and the request hooks it had when the SDK was
+Your client's default authentication does not run on a create's `POST` either,
+which carries the one API key of the call. It is looked at once more right
+before it is sent, after the request hooks your client had when the SDK was
 given it: it goes out only to the batch route's scheme, host, port and path,
-with the one API key of the call. When your own HTTP client sends it, that
+with that key. When your own HTTP client sends it, that
 client's default query parameters stay on it, as on any other call of the SDK. A
 client with a `gateway_policy` sends its batch requests on the SDK's own verified
 connection instead, where none of your HTTP client's defaults or hooks apply.

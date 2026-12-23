@@ -148,7 +148,8 @@ class HttpAnswer:
 
 @dataclass(frozen=True)
 class NoAnswer:
-    """The request got no answer (a connection that failed or broke)."""
+    """The request got no answer: a connection that failed or broke, say.
+    ``detail`` is an exception's class name, or words of the SDK's own."""
 
     detail: str
 
