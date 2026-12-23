@@ -78,6 +78,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import httpcore
 import httpx
 
 from trustedrouter import _sealed_checks as checks
@@ -85,7 +86,12 @@ from trustedrouter import _sealed_engine as engine
 from trustedrouter import _sealed_trust as trust
 from trustedrouter import _transport
 from trustedrouter._errors import InternalError, _json_or_raise
-from trustedrouter._requests import _acredential_free_request, _credential_free_request
+from trustedrouter._requests import (
+    _CREATE_OWNER,
+    _acredential_free_request,
+    _create_binding,
+    _credential_free_request,
+)
 from trustedrouter._retry import RetryController
 from trustedrouter._sealed_engine import (
     ExternalKey,
@@ -229,6 +235,13 @@ def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.Htt
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
     kwargs: dict[str, Any] = {"headers": headers}
+    if step.api_key is not None:
+        # A caller's default HTTP auth must not replace this call's owner.
+        target = httpx.URL(_host_root(client) + step.path)
+        if target.userinfo:
+            raise httpx.InvalidURL("sealed creates require a URL without user information")
+        kwargs["auth"] = httpx.Auth()
+        kwargs["extensions"] = {_CREATE_OWNER: _create_binding(target, headers["authorization"])}
     if step.content is not None:
         # Sealed creates send the stored bytes, so the ordinary JSON check
         # cannot see the model. Use the header bound to these bytes on every
@@ -256,7 +269,24 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
 # exception (its request, with the API key in its headers, or its response)
 # goes on.
 _UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
-           OSError)
+           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,
+           httpcore.ProtocolError)
+
+
+def _unread_errors(client: TrustedRouter | AsyncTrustedRouter) -> tuple[type[Exception], ...]:
+    # A verified stream reads directly from the TLS implementation.
+    # Keep the optional package out of ordinary SDK imports.
+    if client._verified is not None:
+        from trustedrouter.session import _load_pyopenssl
+
+        try:
+            ssl, _ = _load_pyopenssl()
+        except ImportError:
+            return _UNREAD
+        return (*_UNREAD, ssl.Error)
+    return _UNREAD
+
+
 # The GET's own Accept-Encoding: only the codings check 1 reads, whatever the
 # client sends by default (httpx adds brotli or zstd where they are installed).
 _KEY_HEADERS = {"accept-encoding": trust.ENVELOPE_ACCEPT_ENCODING}
@@ -271,6 +301,8 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
     limit and closes it. What cannot be read, a transport failure among it,
     is no answer, which check 1 refuses."""
     try:
+        if httpx.URL(url).userinfo:
+            raise httpx.InvalidURL("sealed creates require a URL without user information")
         response = _credential_free_request(client, "GET", url, stream=True,
                                             own_query_only=True, headers=_KEY_HEADERS)
         try:
@@ -295,6 +327,8 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
                         ) -> engine.HttpAnswer | engine.NoAnswer:
     """``_sealing_key`` for the async client."""
     try:
+        if httpx.URL(url).userinfo:
+            raise httpx.InvalidURL("sealed creates require a URL without user information")
         response = await _acredential_free_request(client, "GET", url, stream=True,
                                                    own_query_only=True, headers=_KEY_HEADERS)
         try:
@@ -400,7 +434,7 @@ class _SyncDriver:
             response = _transport.request_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
-        except _UNREAD as exc:
+        except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
 
@@ -437,7 +471,7 @@ class _AsyncDriver:
             response = await _transport.arequest_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
-        except _UNREAD as exc:
+        except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
 
@@ -650,8 +684,9 @@ class Batches:
         ``replaces`` names the job file of a batch whose requests these are,
         sealed again on the caller's word: a second batch may then run and be
         charged beside the first. It names only a job not known to be
-        accepted, which is read once more before anything of the new job is
-        written or sent (no promise across processes). The job file keeps the
+        accepted. After preparing the temporary body, the SDK reads that job
+        again before publishing either new file or sending the body. Another
+        process could still send the earlier job. The job file keeps the
         ``custom_id`` list unless ``keep_custom_ids=False``. ``pool`` holds the
         Pool terms (``max_price``, ``finish_within``, and optionally
         ``on_deadline`` and ``min_privacy``), each looked up in the mapping

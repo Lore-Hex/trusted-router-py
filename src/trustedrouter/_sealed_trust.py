@@ -607,7 +607,8 @@ def check_seal_window(epoch: SealingEpoch, *, now: int) -> None:
         raise _refuse(6, "seal_window", "the preferred epoch's seal window ends within a minute")
 
 
-def check_newest_list(fresh: Freshness, *, now: int) -> None:
+def check_newest_list(fresh: Freshness, *, now: int,
+                      remember: Callable[[CustodyList | None], None] | None = None) -> None:
     """Check 4's newest list, chosen again at ``now``: no list of the check
     (``fresh.lists``) other than the one it chose is within its times at
     ``now`` and as new as that one or newer. A list issued more than 5
@@ -622,6 +623,10 @@ def check_newest_list(fresh: Freshness, *, now: int) -> None:
             continue
         if other.issued_at == fresh.list_issued_at:
             raise _refuse(4, "custody_list_conflict", "the trust hosts' lists differ at one time")
+        # The other verified list now passes check 4. Advance history
+        # under the same lock, even if the retry cannot reach that host.
+        if remember is not None:
+            remember(other)
         raise _refuse(4, "custody_list_newer",
                       "a newer custody list that verified is within its times at the decision")
 
@@ -642,7 +647,8 @@ def decide(checker: SealingKeyChecker, key: CheckedSealingKey, *,
     return decide_then(checker, key, clock=clock, then=lambda decision: decision)
 
 
-def _holding(key: CheckedSealingKey, now: int) -> None:
+def _holding(key: CheckedSealingKey, now: int,
+             remember: Callable[[CustodyList | None], None] | None) -> None:
     """Every rule that time can change, applied to the evidence ``key``'s
     check selected, at ``now``: the token's issue time, expiry and future
     skew (check 2); the list's expiry and issue time, and that no other list
@@ -650,11 +656,13 @@ def _holding(key: CheckedSealingKey, now: int) -> None:
     with its minute to spare (check 6)."""
     fresh = key.freshness
     if fresh is not None:
+        check_newest_list(fresh, now=now, remember=remember)
+        if remember is not None:
+            remember(None)  # the prepared list must still be current
         check_token_times(exp=fresh.token_exp, iat=fresh.token_iat, nbf=fresh.token_nbf,
                           now=now)
         check_list_clock(issued_at=fresh.list_issued_at, expires_at=fresh.list_expires_at,
                          now=now)
-        check_newest_list(fresh, now=now)
     check_seal_window(key.epoch, now=now)
 
 
@@ -682,11 +690,11 @@ def decide_then(checker: SealingKeyChecker, key: CheckedSealingKey, *,
     what comes after them (sealing the requests into the body with that
     encapsulation, writing the files) looks at the evidence no more.
     """
-    with checker.deciding(key):
+    with checker.deciding(key) as remember:
         now = int(clock())
-        _holding(key, now)
+        _holding(key, now, remember)
         made = then(SealDecision(key, now))
-        _holding(key, int(clock()))
+        _holding(key, int(clock()), remember)
         return made
 
 
@@ -763,11 +771,15 @@ class SealingKeyChecker(Protocol):
 
     def check(self, envelope: bytes, *, now: int, suites: Sequence[str]) -> CheckedSealingKey: ...
 
-    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+    def deciding(
+        self, key: CheckedSealingKey,
+    ) -> contextlib.AbstractContextManager[Callable[[CustodyList | None], None] | None]:
         """Hold this checker's list history while ``decide_then`` makes the
         final decision to seal with ``key`` and starts the seal, and refuse
         first where what only this checker knows (the newest list it accepted,
-        the Sigstore root it uses) no longer holds for ``key``. No network."""
+        the Sigstore root it uses) no longer holds for ``key``. A stateful
+        checker supplies a function that records the newer verified list
+        selected during the decision, before the lock is released."""
         ...
 
 
@@ -1289,7 +1301,9 @@ class ProductionSealingKeyChecker:
         return self._verifier().check(envelope, jwks=jwks, now=now, suites=suites,
                                       primary=primary, mirror=mirror)
 
-    def deciding(self, key: CheckedSealingKey) -> contextlib.AbstractContextManager[None]:
+    def deciding(
+        self, key: CheckedSealingKey,
+    ) -> contextlib.AbstractContextManager[Callable[[CustodyList | None], None] | None]:
         offline = self._offline
         if offline is None:
             raise _refuse(4, "no_evidence", "this checker has not checked a list")

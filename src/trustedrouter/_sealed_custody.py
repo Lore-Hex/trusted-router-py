@@ -266,7 +266,9 @@ class OfflineVerifier:
         self._lock = Lock()
 
     @contextlib.contextmanager
-    def deciding(self, key: trust.CheckedSealingKey) -> Iterator[None]:
+    def deciding(
+        self, key: trust.CheckedSealingKey,
+    ) -> Iterator[Callable[[trust.CustodyList | None], None]]:
         """Hold the list history while the final decision to seal with ``key``
         is made, once the root that verified its list is still the one in use
         and its list is still the newest accepted one (issued_at and SHA-256)."""
@@ -277,12 +279,24 @@ class OfflineVerifier:
             if fresh.root != self._root.generation:
                 raise trust._refuse(4, "sigstore_root_changed",
                                     "the Sigstore root changed while the key was checked")
-            newest = self._newest
-            if newest is None or (newest.issued_at, newest.sha256) != (
-                    fresh.list_issued_at, fresh.list_sha256):
-                raise trust._refuse(4, "custody_list_superseded",
-                                    "a newer custody list was accepted while the key was checked")
-            yield
+
+            def remember(other: trust.CustodyList | None) -> None:
+                # Even a superseded check may have fetched a candidate
+                # newer than the intervening list. Compare it first, never
+                # moving history back. A different root was refused above.
+                newest = self._newest
+                if (other is not None and newest is not None
+                        and other.issued_at == newest.issued_at and other.sha256 != newest.sha256):
+                    raise trust._refuse(4, "custody_list_conflict", "the accepted list changed")
+                if other is not None and (newest is None or other.issued_at > newest.issued_at):
+                    self._newest = other
+                    return
+                if newest is None or (newest.issued_at, newest.sha256) != (
+                        fresh.list_issued_at, fresh.list_sha256):
+                    raise trust._refuse(4, "custody_list_superseded",
+                                        "a newer custody list was accepted during the check")
+
+            yield remember
 
     def _select(
         self,

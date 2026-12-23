@@ -1023,8 +1023,6 @@ def test_a_check_keeps_each_list_that_verified_and_the_decision_chooses_among_th
     assert [(c.issued_at, c.sha256) for c in fresh.lists] == [
         (NOW - 3600, hashlib.sha256(OLDER).digest()), (NOW + 301, hashlib.sha256(ahead).digest())]
     assert trust.decide(checker, key, clock=lambda: float(NOW)).at == NOW
-    refused(lambda: trust.decide(checker, key, clock=lambda: float(NOW + 1)), 4,
-            "custody_list_newer")
 
     def deciding_with(raw: bytes, now: int) -> trust.SealDecision:
         other = trust.parse_custody_list(raw)
@@ -1041,6 +1039,10 @@ def test_a_check_keeps_each_list_that_verified_and_the_decision_chooses_among_th
     assert deciding_with(expired, NOW).at == NOW
     assert deciding_with(ahead_of_the_clock(DIGEST), NOW).at == NOW
     assert deciding_with(custody_list(issued_at=NOW - 7200), NOW).at == NOW
+    refused(lambda: trust.decide(checker, key, clock=lambda: float(NOW + 1)), 4,
+            "custody_list_newer")
+    refused(lambda: trust.decide(checker, key, clock=lambda: float(NOW)), 4,
+            "custody_list_superseded")
     # A list issued more than 5 minutes after its log time is kept for nothing.
     hosts.serve(bundle_url(MIRROR), wire(packaged.bundle(ahead, at=NOW)))
     kept = check(hosts.checker()).freshness
@@ -1247,6 +1249,16 @@ def test_evidence_that_changes_while_a_create_prepares_is_not_sealed_to(
             return deciding(key)
 
         monkeypatch.setattr(checker, "deciding", changed_deciding)
+    # The check after encapsulation can also stop the body. Check entry
+    # to encapsulation separately to catch a clock read before the lock.
+    entered: list[int] = []
+    encapsulate = crypto.encapsulate
+
+    def counted(suite: str, public: bytes) -> crypto.KemOutput:
+        entered.append(1)
+        return encapsulate(suite, public)
+
+    monkeypatch.setattr(crypto, "encapsulate", counted)
     sealed = counted_seals(monkeypatch)
     path = jobs / "a.sealed.json"
 
@@ -1256,11 +1268,13 @@ def test_evidence_that_changes_while_a_create_prepares_is_not_sealed_to(
 
     if change == "none":
         assert created().state == "accepted" and made == ["none"]
+        assert entered == [1]
         assert sealed == [1] and sent(api) == [GET_KEY, POST]
         return
     step, reason = CHANGES[change]
     refused(created, step, reason)
     assert made == [change] and sealed == [] and list(jobs.iterdir()) == []
+    assert entered == []
     # Before the GET the check meets the change. After the check the final
     # decision does, and the key step runs once more from the GET, whose
     # check meets it too.
@@ -2959,3 +2973,90 @@ def test_a_successful_update_after_a_failed_one_takes_the_note_away(
     serve_pair(hosts, PRIMARY, earlier, NEWER)
     error = refused(lambda: check(checker), 4, "custody_signature_invalid")
     assert "Sigstore root" not in str(error) and answers == []
+
+
+@pytest.mark.parametrize("names_image", [False, True])
+def test_history_retains_a_newly_eligible_list_after_its_host_disappears(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, names_image: bool
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    api = api_standin(monkeypatch, hosts)
+    clock = engine_clock(monkeypatch)
+    newer = ahead_of_the_clock(DIGEST if names_image else ELSEWHERE_DIGEST)
+    serve_ahead(hosts, packaged, newer, clock)
+    once = hosts.routes[bundle_url(MIRROR)]
+
+    def last_bundle(request: httpx.Request) -> httpx.Response:
+        del hosts.routes[list_url(MIRROR)]
+        return once(request)
+
+    hosts.routes[bundle_url(MIRROR)] = last_bundle
+    sealed = counted_seals(monkeypatch)
+    for name in ("one", "two"):
+        refused(functools.partial(create, sync_client(api), jobs / name), 4,
+                "custody_list_rollback")
+    assert sent(api) == [GET_KEY, GET_KEY, GET_KEY]
+    assert sealed == [] and list(jobs.iterdir()) == []
+
+
+def test_intervening_history_does_not_hide_the_newest_eligible_list(
+    packaged: Authority,
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    serve_ahead(hosts, packaged, ahead_of_the_clock(ELSEWHERE_DIGEST))
+    checker = hosts.checker()
+    pending = check(checker)
+    del hosts.routes[list_url(MIRROR)]
+    serve_pair(hosts, PRIMARY, packaged, NEWER)
+    other = check(checker)
+    with pytest.raises(SealingKeyError):
+        trust.decide(checker, pending, clock=lambda: float(NOW + 1))
+    refused(lambda: trust.decide(checker, other, clock=lambda: float(NOW + 1)), 4,
+            "custody_list_superseded")
+    refused(lambda: check(checker), 4, "custody_list_rollback")
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_decision_compares_a_newly_eligible_list_to_equal_time_history(
+    packaged: Authority, monkeypatch: pytest.MonkeyPatch, jobs: Path, same: bool
+) -> None:
+    hosts = TrustHosts()
+    serve_key_set(hosts)
+    serve_pair(hosts, PRIMARY, packaged, OLDER)
+    api = api_standin(monkeypatch, hosts)
+    clock = engine_clock(monkeypatch)
+    current = ahead_of_the_clock(DIGEST)
+    serve_ahead(hosts, packaged, current if same else ahead_of_the_clock(ELSEWHERE_DIGEST), clock)
+    checker = trust.production_checker()
+    assert isinstance(checker, trust.ProductionSealingKeyChecker)
+    deciding = checker.deciding
+    observed: list[bytes] = []
+
+    def intervening(key: trust.CheckedSealingKey) -> Any:
+        if not observed:
+            # A different check sees the new primary alone. A retry would
+            # see only this same primary, after the mirror disappears.
+            del hosts.routes[list_url(MIRROR)]
+            hosts.serve(list_url(PRIMARY), current)
+            hosts.serve(bundle_url(PRIMARY), wire(packaged.bundle(current, at=NOW + 1)))
+            other = checker.check(envelope(), now=NOW + 1, suites=SUITES)
+            assert other.evidence is not None
+            observed.append(other.evidence.custody_list)
+        return deciding(key)
+
+    monkeypatch.setattr(checker, "deciding", intervening)
+    sealed = counted_seals(monkeypatch)
+    path = jobs / "a.sealed.json"
+    if same:
+        assert create(sync_client(api), path).state == "accepted"
+        assert read_job_file(path).key_evidence.custody_list == current
+        assert sealed == [1] and sent(api) == [GET_KEY, GET_KEY, POST]
+    else:
+        refused(lambda: create(sync_client(api), path), 4, "custody_list_conflict")
+        assert sealed == [] and list(jobs.iterdir()) == []
+        assert sent(api) == [GET_KEY]
+    assert observed == [current]

@@ -8,6 +8,7 @@ the single key generator) and replayed verbatim on every attempt and domain.
 
 from __future__ import annotations
 
+import hashlib
 import platform
 import sys
 from collections.abc import Mapping, MutableMapping
@@ -51,6 +52,7 @@ Carries the value the reservation must end up with: a recorder string, or
 to the caller's own traffic on a shared client and are left strictly alone.
 """
 
+_CREATE_OWNER = "trustedrouter_create_owner"
 _CREDENTIAL_FREE_MARKER = "trustedrouter_credential_free"
 _CREDENTIAL_HEADERS = frozenset(
     {
@@ -82,6 +84,10 @@ def _strip_credentials(headers: MutableMapping[str, str]) -> None:
             del headers[key]
 
 
+def _create_binding(url: httpx.URL, authorization: str) -> tuple[httpx.URL, bytes]:
+    return url.copy_with(query=None), hashlib.sha256(authorization.encode("utf-8")).digest()
+
+
 def _enforce_reserved_headers(request: httpx.Request) -> None:
     """Re-assert the reservation on a fully built, post-Auth, post-hook request.
 
@@ -89,6 +95,12 @@ def _enforce_reserved_headers(request: httpx.Request) -> None:
     before the transport. Only touches requests the SDK marked: an unmarked
     request is the caller's other traffic on a client they also lent to us.
     """
+    owner = request.extensions.pop(_CREATE_OWNER, None)
+    if owner is not None:
+        sent = request.headers.get_list("authorization")
+        if (len(sent) != 1 or request.url.userinfo
+                or _create_binding(request.url, sent[0]) != owner):
+            raise httpx.RequestError("sealed create request changed before sending")
     if _RESERVED_MARKER not in request.extensions:
         if request.extensions.get(_CREDENTIAL_FREE_MARKER) is True:
             _strip_credentials(request.headers)

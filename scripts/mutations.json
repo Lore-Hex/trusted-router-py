@@ -843,7 +843,7 @@
   {
     "name": "sealed-refused-read-by-id",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "            found = yield from _evidence(view)\n            if found is not None:\n                return _accept(path, job, found.receipt)\n            current = _current(path, job)",
+    "before": "            found = yield from _create_evidence(ctx, path, view)\n            if found is not None:\n                return _accept(path, job, found.receipt)\n            current = _current(path, job)",
     "after": "            found = None\n            if found is not None:\n                return _accept(path, job, found.receipt)\n            current = _current(path, job)",
     "test": "tests/test_sealed_batches.py::test_one_instance_accepts_another_refuses_the_client_ends_with_one_batch"
   },
@@ -1551,7 +1551,7 @@
   {
     "name": "sealed-decide-newest-list",
     "file": "src/trustedrouter/_sealed_custody.py",
-    "before": "            newest = self._newest\n            if newest is None or (newest.issued_at, newest.sha256) != (\n                    fresh.list_issued_at, fresh.list_sha256):\n                raise trust._refuse(4, \"custody_list_superseded\",\n                                    \"a newer custody list was accepted while the key was checked\")\n",
+    "before": "                if newest is None or (newest.issued_at, newest.sha256) != (\n                        fresh.list_issued_at, fresh.list_sha256):\n                    raise trust._refuse(4, \"custody_list_superseded\",\n                                        \"a newer custody list was accepted during the check\")\n",
     "after": "",
     "test": "tests/test_sealed_checker.py::test_a_newer_list_accepted_between_check_and_seal_is_the_one_decided_on[False]"
   },
@@ -1565,7 +1565,7 @@
   {
     "name": "sealed-engine-rerun",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    with contextlib.suppress(SealingKeyError):\n        return _sealing((yield decision))\n    checked = yield from _checked_key(ctx, suites)\n    return _sealing((yield Blocking(functools.partial(_decided_seal, ctx, checked,\n                                                      header_for(checked), encapsulate))))\n",
+    "before": "    try:\n        return _sealing((yield decision))\n    except SealingKeyError as exc:\n        # A fresh fetch may see just one side of a known disagreement.\n        if exc.reason == \"custody_list_conflict\":\n            raise\n    checked = yield from _checked_key(ctx, suites)\n    return _sealing((yield Blocking(functools.partial(_decided_seal, ctx, checked,\n                                                      header_for(checked), encapsulate))))\n",
     "after": "    return _sealing((yield decision))\n",
     "test": "tests/test_sealed_checker.py::test_evidence_that_expires_while_its_key_is_checked_is_not_sealed_to[token-2-token_expired-fresh]"
   },
@@ -1628,8 +1628,8 @@
   {
     "name": "sealed-sealing-key-unread",
     "file": "src/trustedrouter/batches.py",
-    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError)\n",
-    "after": "_UNREAD = (InternalError, httpx.HTTPError, OSError)\n",
+    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
+    "after": "_UNREAD = (InternalError, httpx.HTTPError, \n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
     "test": "tests/test_sealed_checker.py::test_a_redirect_this_client_cannot_read_is_no_answer"
   },
   {
@@ -1879,8 +1879,8 @@
   {
     "name": "sealed-decide-clock-under-the-lock",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "    with checker.deciding(key):\n        now = int(clock())\n",
-    "after": "    now = int(clock())\n    with checker.deciding(key):\n",
+    "before": "    with checker.deciding(key) as remember:\n        now = int(clock())\n",
+    "after": "    now = int(clock())\n    with checker.deciding(key) as remember:\n",
     "test": "tests/test_sealed_checker.py::test_evidence_that_changes_while_a_create_prepares_is_not_sealed_to[token-expires-before-the-lock]"
   },
   {
@@ -1944,8 +1944,8 @@
   {
     "name": "sealed-key-get-os-error",
     "file": "src/trustedrouter/batches.py",
-    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError)\n",
-    "after": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError)\n",
+    "before": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
+    "after": "_UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,\n           EOFError, httpcore.TimeoutException, httpcore.NetworkError,\n           httpcore.ProtocolError)\n",
     "test": "tests/test_sealed_checker.py::test_a_get_that_fails_on_its_way_is_refused_at_check_1_with_nothing_of_it[async-stream-os-error]"
   },
   {
@@ -2077,7 +2077,7 @@
   {
     "name": "sealed-decision-newest-list",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "        check_newest_list(fresh, now=now)\n",
+    "before": "        check_newest_list(fresh, now=now, remember=remember)\n",
     "after": "",
     "test": "tests/test_sealed_checker.py::test_a_newer_list_within_its_times_at_the_decision_is_the_one_decided_on"
   },
@@ -2091,7 +2091,7 @@
   {
     "name": "sealed-decision-after-encapsulation",
     "file": "src/trustedrouter/_sealed_trust.py",
-    "before": "        _holding(key, int(clock()))\n",
+    "before": "        _holding(key, int(clock()), remember)\n",
     "after": "",
     "test": "tests/test_sealed_checker.py::test_evidence_that_expires_during_the_encapsulation_is_not_sealed_with"
   },
@@ -2179,7 +2179,7 @@
   {
     "name": "sealed-driver-unreadable-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except _UNREAD as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "before": "        except _unread_errors(self._client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[sync]",
     "expected_count": 2,
@@ -2188,7 +2188,7 @@
   {
     "name": "sealed-driver-unreadable-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except _UNREAD as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
+    "before": "        except _unread_errors(self._client) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "after": "        except (InternalError, httpx.TransportError) as exc:\n            return engine.NoAnswer(type(exc).__name__)\n",
     "test": "tests/test_sealed_batches.py::test_an_answer_that_does_not_decode_is_no_answer_and_carries_nothing[async]",
     "expected_count": 2,
@@ -2412,5 +2412,114 @@
     "before": "    \"bad_request\", \"batch_creates_closed\", \"batch_deleted\", \"batch_expired\",\n",
     "after": "    \"bad_request\", \"batch_deleted\", \"batch_expired\",\n",
     "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named"
+  },
+  {
+    "name": "sealed-retain-newer-list",
+    "file": "src/trustedrouter/_sealed_trust.py",
+    "before": "            remember(other)",
+    "after": "            pass",
+    "test": "tests/test_sealed_checker.py::test_history_retains_a_newly_eligible_list_after_its_host_disappears"
+  },
+  {
+    "name": "sealed-intervening-list",
+    "file": "src/trustedrouter/_sealed_custody.py",
+    "before": "                if other is not None and (newest is None or other.issued_at > newest.issued_at):",
+    "after": "                if other is not None and newest is not None and newest.issued_at == fresh.list_issued_at:",
+    "test": "tests/test_sealed_checker.py::test_intervening_history_does_not_hide_the_newest_eligible_list"
+  },
+  {
+    "name": "sealed-create-evidence-owner",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    _same_key(ctx, path, first_sending=False, body_missing=body_missing)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_create_evidence_stays_with_the_original_owner"
+  },
+  {
+    "name": "sealed-create-default-auth",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        kwargs[\"auth\"] = httpx.Auth()\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_create_owns_its_auth_through_the_evidence_read"
+  },
+  {
+    "name": "sealed-create-hook-owner",
+    "file": "src/trustedrouter/_requests.py",
+    "before": "    if owner is not None:\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_preinstalled_hook_cannot_change_the_sealed_owner"
+  },
+  {
+    "name": "sealed-read-status-preserved",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if reply.status == 410 and code == \"batch_deleted\":",
+    "after": "    if code == \"batch_deleted\":",
+    "test": "tests/test_sealed_batches.py::test_read_keeps_the_actual_http_status[batch_deleted]"
+  },
+  {
+    "name": "sealed-accepted-without-receipt",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if job.state == \"accepted\" and job.receipt is None:\n",
+    "after": "        if False:\n",
+    "test": "tests/test_sealed_batches.py::test_acceptance_by_summary_keeps_the_state_without_a_receipt"
+  },
+  {
+    "name": "sealed-buffered-protocol",
+    "file": "src/trustedrouter/batches.py",
+    "before": "           httpcore.ProtocolError)",
+    "after": "           httpcore.NetworkError)",
+    "test": "tests/test_sealed_batches.py::test_buffered_core_errors_carry_no_request"
+  },
+  {
+    "name": "sealed-verified-eof",
+    "file": "src/trustedrouter/batches.py",
+    "before": "OSError, EOFError, httpcore.TimeoutException",
+    "after": "OSError, httpcore.TimeoutException",
+    "test": "tests/test_sealed_batches.py::test_verified_body_interruption_is_an_uncertain_create[eof-sync]"
+  },
+  {
+    "name": "sealed-verified-tls",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        return (*_UNREAD, ssl.Error)",
+    "after": "        return _UNREAD",
+    "test": "tests/test_sealed_batches.py::test_verified_body_interruption_is_an_uncertain_create[tls-async]"
+  },
+  {
+    "name": "sealed-create-url-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        if httpx.URL(url).userinfo:\n",
+    "after": "        if False:\n",
+    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[sync]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-create-url-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        if httpx.URL(url).userinfo:\n",
+    "after": "        if False:\n",
+    "test": "tests/test_sealed_batches.py::test_create_rejects_url_user_information_before_fetch[async]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-decision-equal-history",
+    "file": "src/trustedrouter/_sealed_custody.py",
+    "before": "                if (other is not None and newest is not None\n                        and other.issued_at == newest.issued_at and other.sha256 != newest.sha256):\n                    raise trust._refuse(4, \"custody_list_conflict\", \"the accepted list changed\")\n",
+    "after": "",
+    "test": "tests/test_sealed_checker.py::test_decision_compares_a_newly_eligible_list_to_equal_time_history"
+  },
+  {
+    "name": "sealed-decision-conflict-terminal",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if exc.reason == \"custody_list_conflict\":\n            raise\n",
+    "after": "        pass\n",
+    "test": "tests/test_sealed_checker.py::test_decision_compares_a_newly_eligible_list_to_equal_time_history"
+  },
+  {
+    "name": "sealed-missing-advice",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": ", body_missing=True)",
+    "after": ")",
+    "test": "tests/test_sealed_batches.py::test_create_evidence_stays_with_the_original_owner"
   }
 ]

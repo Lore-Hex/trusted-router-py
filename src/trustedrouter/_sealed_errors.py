@@ -167,7 +167,7 @@ class SealedBatchReadError(SealedBatchError):
     ``outcome`` is one of ``deleted``, ``expired``, ``key_lost``,
     ``not_found``, ``not_finished``, ``not_deleted``, ``format_old``,
     ``unavailable``, ``timeout`` and ``stopped``. ``proof_of_acceptance`` is
-    true when the job file holds something the epoch signed for this batch,
+    true on a 404 when the job file holds the epoch's signed receipt,
     so a ``not_found`` contradicts what the client can prove. ``replaced``
     is, for a job made by sealing again, what a read found of the job it
     replaces.

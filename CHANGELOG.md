@@ -18,13 +18,13 @@
   both raise `SealedBatchReadError`. A create whose outcome is not known is sent
   again byte for byte, always with the API key the call began with; the SDK
   never seals the same requests twice by itself. `replaces=` names only a job
-  not known to be accepted, read again before the new job is written or sent.
+  not known to be accepted, checked again before publishing or sending the new job.
   `create_unsealed`, `retrieve_unsealed` and `delete_unsealed` keep today's
   unsealed batches.
-- Errors of sealed calls carry no request, response, HTTP library exception or
-  parser exception, and none of an answer's own text: a code the SDK does not
-  name is `unknown_code`, and an answer that cannot be read (a body whose
-  content coding does not decode, say) is no answer.
+- Sealed transport errors omit the original request, response and exception.
+  An unreadable response leaves the outcome unknown. A verified validation
+  error can include private details from the decrypted rejection message.
+  On a 404, `proof_of_acceptance` reports whether the signed receipt is saved.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
@@ -44,8 +44,9 @@
   the list's times, the newest list (the newest of those the check kept that is
   within its times then), the Sigstore root and the seal window again at a
   fresh reading of the clock and encapsulates to the epoch's key in one hold of
-  a lock, applies the same rules once more after the encapsulation, and runs
-  the key step once more if they no longer hold. Its trust client writes no TLS
+  a lock, then applies the same rules once more. Conflicting custody lists
+  with the same issue time end the call immediately. Other failures at either
+  decision allow one retry of the key step. Its trust client writes no TLS
   key log, the key's `GET` carries none of the client's query parameters, and
   an async create returns only once its worker thread has. It refuses to seal
   (`SealingKeyError`) unless every check passes. Sending a stored body again

@@ -549,6 +549,8 @@ What each call checks before it returns anything:
   `summary` is `None`). When the job file holds no receipt yet, the receipt
   that the read carries is checked (`receipt_verified`). Once the job has
   ended, the signed final summary is checked, and `status` is the summary's.
+  The outer `request_counts` remains unchecked. Use `summary.count`,
+  `summary.completed` and `summary.failed` for verified counts.
 - `wait()` refreshes until a final summary verifies, and returns it. It does
   not read or check the answers.
 - `results()` yields nothing until the summary and the whole set of answers
@@ -569,16 +571,15 @@ before, with no new fetch or check of the sealing key), `refresh()` the job,
 or seal the requests again with `replaces=` naming the old job file, knowing
 that a second batch may then run and be charged beside the first.
 `replaces=` names only a job file whose batch is not known to be accepted.
-The SDK reads that file once more just before it writes or sends anything
-of the new job, and stops if it changed or says `accepted` by then (your
-code, reading the requests, may have sent it meanwhile). That narrows the
-window; it is no promise across processes, since another process can still
-send that job between that reading and the new job's create.
+After preparing the new body in temporary storage, the SDK reads the old
+file again. If it changed or now says `accepted`, the SDK stops before
+publishing the new job files or sending the request. Another process can
+still send the old job between this check and submission.
 
-Errors name an answer by its status and by the codes the SDK knows; any
-other code is `unknown_code` and any other batch status is "unknown", and
-nothing of the answer's own text is repeated. No error carries the request,
-the response, the HTTP library's exception or the parser's.
+Errors use recognized codes and map unfamiliar ones to `unknown_code`.
+An authenticated validation error may include the decrypted rule and
+message for the rejected request. Treat these details as private. HTTP
+and parser errors omit the original exception, request and response.
 
 What a read is answered depends on the gateway, and the SDK reports each
 answer as it comes. While the gateway keeps a finished batch, `results()`
@@ -586,9 +587,12 @@ checks and opens its answers. `410 batch_expired` says that the gateway no
 longer serves them (`SealedBatchReadError` with `outcome == "expired"`), and
 `410 batch_deleted` that they were deleted (`"deleted"`). A `404` says that
 the gateway has no such batch, as a read is answered once storage has removed
-it (`"not_found"`): `proof_of_acceptance` is true when the job file holds the
-epoch's signed proof that the batch was accepted; otherwise a 404 proves
-nothing. In the gateway's first release of sealed batches, deletion is off
+it (`"not_found"`). On a 404, `proof_of_acceptance` is true when the file
+still holds the epoch's signed receipt. A verified summary or answer can
+also establish acceptance. The file records that state without saving the
+summary or answer. A 404 does not undo acceptance.
+
+In the gateway's first release of sealed batches, deletion is off
 (the switch its design calls `sealedDeleteMode`): a finished sealed batch is
 served for 28 days after it ends and the storage's 30-day age rule then
 removes it; no read is refused for a batch's age; and there is no delete
@@ -600,10 +604,9 @@ If the key a running batch was sealed to is lost, the gateway reports that it
 gave the batch up: a read is answered `410 sealing_key_lost` and raises
 `SealedBatchReadError` with `outcome == "key_lost"`. That answer is not
 signed, so it cannot establish the loss by itself. What to do then depends on
-the job file. If it holds the epoch's proof that the batch was accepted (its
-state is `accepted`), `replaces=` cannot name it: to run the requests again
-all the same, create a new job without `replaces=`; that is a second batch,
-and both may be charged. Otherwise seal the requests again as a new job with
+the job file. If its state is `accepted`, `replaces=` cannot name it, even
+when there is no saved receipt. Running the requests again requires a new
+job without `replaces=`. Both batches may be charged. Otherwise seal the requests again as a new job with
 `replaces=` naming the old job file (if the first batch was accepted after
 all, a second may then be charged beside it). The first release serves none
 of a lost batch's answers, so `job.partial_results()` raises the same error
@@ -652,12 +655,12 @@ ahead of the check's clock can be within its times by the decision), and
 the newest this process has accepted; the Sigstore root that verified it
 must still be the one in use. The seal window must still have its minute to
 spare. Once the encapsulation returns, the clock is read again and the same
-rules are applied once more; if one no longer holds, the encapsulation is
-dropped unused. The seal is authorized there, by the decision and that last
-look together. If either fails, nothing has been sealed, and the key step
-runs once more from the `GET`, and only once. Then, with the lock released,
-the requests are sealed into the body with that encapsulation and the files
-are written, with no further look at the evidence.
+rules are applied once more. If a rule fails, the SDK discards the
+encapsulation. Conflicting custody lists with the same issue time end the
+call immediately. For other failures at either decision, the SDK retries
+the key step once from the `GET`. When both checks pass, the SDK
+releases the lock, seals the request body and writes the files. It makes
+no further checks of the evidence for that seal.
 
 The Sigstore root comes from sigstore-python's own TUF update, which has its
 own HTTP client and cache. A refresh is due 12 hours after one that

@@ -140,6 +140,8 @@ def check(report_path: Path | None = None) -> None:
             shutil.copytree(ROOT / directory, root / directory,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
+        # Lost-job guidance is checked against the shipped README.
+        shutil.copyfile(ROOT / "README.md", root / "README.md")
         gate = run(root, ["scripts/boundary_check.py"])
         if gate.returncode:
             raise ValueError(f"Boundary baseline failed: {gate.stdout}\n{gate.stderr}")

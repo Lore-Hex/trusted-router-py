@@ -595,13 +595,17 @@ def _sealed_to_a_decided_key(ctx: Context, suites: tuple[str, ...],
     makes for that key. When the decision fails, because the evidence
     expired or was superseded since it was checked, the key step runs once
     more from the GET, and only once: a second failure refuses with the rule
-    that failed. Only a decision that failed is taken up again, before
-    anything is sealed or written."""
+    that failed. Conflicting lists at the same time end this call immediately.
+    Any retry precedes sealing the body and writing the files."""
     checked = yield from _checked_key(ctx, suites)
     decision = Blocking(functools.partial(_decided_seal, ctx, checked, header_for(checked),
                                           encapsulate))
-    with contextlib.suppress(SealingKeyError):
+    try:
         return _sealing((yield decision))
+    except SealingKeyError as exc:
+        # A fresh fetch may see just one side of a known disagreement.
+        if exc.reason == "custody_list_conflict":
+            raise
     checked = yield from _checked_key(ctx, suites)
     return _sealing((yield Blocking(functools.partial(_decided_seal, ctx, checked,
                                                       header_for(checked), encapsulate))))
@@ -736,15 +740,17 @@ def _replaces_record(path: Path) -> Replaces:
 
 def _still_replaceable(path: Path, replaced: Replaces | None) -> None:
     """The job that ``replaces`` names, read once more once everything is
-    prepared and before anything is written or sent: the same job, and still
-    not accepted. The caller's code (the requests, as they are read) runs
+    prepared, including the temporary body, and before publishing either
+    new file or sending the body. It must still be the same job and have
+    no recorded acceptance. The caller's code (reading the requests) runs
     between the first reading and this one, and can have sent that job in
     the meantime. This narrows the window; it is no promise across
     processes: another process can still send the job it names between this
     reading and the send."""
     if _replaces_record(path) != replaced:
         raise SealedJobFileError("the job to replace changed while this one was prepared; "
-                                 "nothing was written or sent", reason="job_file_changed",
+                                 "the new job was never published or sent",
+                                 reason="job_file_changed",
                                  path=path)
 
 
@@ -768,7 +774,7 @@ def resend(ctx: Context, *, job_file: Path, seconds: float,
         else:
             return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
                                     external=external, fresh=False))
-    found = yield from _evidence(view_of(job))
+    found = yield from _create_evidence(ctx, job_file, view_of(job), body_missing=True)
     if found is not None:
         return _accept(job_file, job, found.receipt)
     raise SealedCreateUncertainError(
@@ -867,7 +873,8 @@ _MAY_EXIST: Final = ("The batch may exist and may be running. The job file is ke
                      "may run and be charged beside the first).")
 
 
-def _same_key(ctx: Context, path: Path, *, first_sending: bool) -> None:
+def _same_key(ctx: Context, path: Path, *, first_sending: bool,
+              body_missing: bool = False) -> None:
     """The client's API key is still the one the call began with, the key
     the batch's owner was hashed from, which every attempt is sent with.
     When it is not (the caller's code changed it meanwhile), nothing more is
@@ -881,6 +888,12 @@ def _same_key(ctx: Context, path: Path, *, first_sending: bool) -> None:
             "nothing was sent. The job file and the stored body are kept: create(job_file=...) "
             "on a client that holds the key they were sealed for sends the same bytes",
             reason="api_key_changed", outcome="stopped", job_file=path)
+    if body_missing:
+        raise SealedCreateUncertainError(
+            "the client's API key changed before the batch could be read. The stored body is gone "
+            "and the batch may exist. Keep the job file and refresh it with the original API key "
+            "to look for signed evidence of acceptance",
+            reason="api_key_changed", outcome="uncertain", job_file=path)
     raise SealedCreateUncertainError(
         "the client's API key changed during the create; the SDK sends a create only with the "
         f"key that its owner was hashed from, so it stops sending. {_MAY_EXIST}",
@@ -909,7 +922,7 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
         if outcome.kind == "accepted":
             return _accept(path, job, outcome.receipt)
         if outcome.kind == "refused" and outcome.refusal is not None:
-            found = yield from _evidence(view)
+            found = yield from _create_evidence(ctx, path, view)
             if found is not None:
                 return _accept(path, job, found.receipt)
             current = _current(path, job)
@@ -1009,10 +1022,11 @@ class Evidence:
     receipt: bytes | None = field(default=None, repr=False)
 
 
-def _read(view: checks.BatchView, *, partial: bool = False) -> Flow[HttpAnswer | NoAnswer]:
+def _read(view: checks.BatchView, *, partial: bool = False,
+          api_key: str | None = None) -> Flow[HttpAnswer | NoAnswer]:
     reply = _answer((yield HttpRequest(
         "GET", f"{BATCHES_PATH}/{view.batch_id}", read_headers(view),
-        params=(("partial", "1"),) if partial else ())))
+        params=(("partial", "1"),) if partial else (), api_key=api_key)))
     return reply
 
 
@@ -1055,6 +1069,14 @@ def evidence_in(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> Evidenc
     except SealedFormatError:
         return None
     return _signed_evidence(document, view)
+
+
+def _create_evidence(ctx: Context, path: Path, view: checks.BatchView, *,
+                     body_missing: bool = False) -> Flow[Evidence | None]:
+    """A read inside a create belongs to the original owner of that call."""
+    _same_key(ctx, path, first_sending=False, body_missing=body_missing)
+    reply = yield from _read(view, api_key=ctx.api_key)
+    return evidence_in(reply, view)
 
 
 def _evidence(view: checks.BatchView) -> Flow[Evidence | None]:
@@ -1109,17 +1131,22 @@ class Status:
 
 def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
     code = _code(reply)
-    if code == "batch_deleted":
+    if reply.status == 410 and code == "batch_deleted":
         return SealedBatchReadError("the batch was deleted; its answers are gone",
                                     reason=code, outcome="deleted", status_code=410)
-    if code == "batch_expired":
+    if reply.status == 410 and code == "batch_expired":
         return SealedBatchReadError("the time the gateway keeps the answers is over; it no "
                                     "longer serves them", reason=code, outcome="expired",
                                     status_code=410)
-    if code == "sealing_key_lost":
+    if reply.status == 410 and code == "sealing_key_lost":
         return SealedBatchReadError(_key_lost(job), reason=code, outcome="key_lost",
                                     status_code=410)
     if reply.status == 404:
+        if job.state == "accepted" and job.receipt is None:
+            return SealedBatchReadError(
+                "the gateway says it has no such batch. The file records an accepted batch "
+                "without a saved receipt", reason="not_found", outcome="not_found",
+                status_code=404)
         if job.state == "accepted":
             return SealedBatchReadError(
                 "the gateway says it has no such batch, although the job file holds proof, "
@@ -1142,7 +1169,7 @@ def _key_lost(job: JobFile) -> str:
             "cannot establish that by itself. ")
     if job.state == "accepted":
         return said + (
-            "The job file holds proof that the batch was accepted, so replaces= cannot name "
+            "The file records an accepted batch, so replaces= cannot name "
             "it. To run its requests again all the same, create a new job without replaces=: "
             "that is a second batch, and both may be charged")
     return said + (
