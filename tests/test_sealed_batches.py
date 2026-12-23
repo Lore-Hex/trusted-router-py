@@ -447,29 +447,48 @@ def test_a_validation_error_that_does_not_verify_is_reported_as_unchecked(
     assert "could not be checked" in str(caught.value)
 
 
+def _check_read_window_or_loss(code: str, message: str) -> None:
+    assert "Keep the job file" in message
+    assert "partial" not in message.lower() and "delet" not in message.lower()
+    if code == "batch_expired":
+        assert "28-day read window from ended_at" in message
+        assert "no longer serves" in message and "7 days" not in message
+    else:
+        assert code == "sealing_key_lost"
+        assert "owner" in message and "contact support with the batch ID" in message
+        assert "refund of all charges" in message and "new job file" in message
+        assert "will not resubmit automatically" in message
+
+
 @pytest.mark.parametrize(
-    "answer,outcome",
+    "status,code,param,outcome",
     [
-        (lambda r: error(400, "sealed_request_invalid"), "stopped"),
-        (lambda r: error(400, "bad_request", param="model"), "stopped"),
-        (lambda r: error(401, "invalid_api_key"), "stopped"),
-        (lambda r: error(410, "sealing_key_lost"), "gone"),
-        (lambda r: error(410, "batch_deleted"), "gone"),
-        (lambda r: error(409, "batch_id_conflict"), "stopped"),
+        (400, "sealed_request_invalid", None, "stopped"),
+        (400, "bad_request", "model", "stopped"),
+        (401, "invalid_api_key", None, "stopped"),
+        (410, "sealing_key_lost", None, "gone"),
+        (410, "batch_expired", None, "gone"),
+        (410, "batch_deleted", None, "gone"),
+        (409, "batch_id_conflict", None, "stopped"),
     ],
-    ids=["invalid", "other-400", "401", "key-lost", "deleted", "conflict"],
+    ids=["invalid", "other-400", "401", "key-lost", "expired", "deleted", "conflict"],
 )
 def test_answers_after_which_sending_again_would_not_help(
-    world: World, tmp_path: Path, answer: Any, outcome: str
+    world: World, tmp_path: Path, status: int, code: str, param: str | None, outcome: str
 ) -> None:
     path = tmp_path / "a.sealed.json"
-    world.standin.create_answers.append(answer)
+    world.standin.create_answers.append(lambda r: error(status, code, param=param))
     with pytest.raises(SealedCreateError) as caught:
         create(world, path)
     assert caught.value.outcome == outcome and len(world.posts()) == 1
+    assert caught.value.status_code == status and caught.value.reason == code
     assert "does not seal again" in str(caught.value)
-    if "sealing_key_lost" in str(caught.value):
-        assert "partial_results()" in str(caught.value)
+    if outcome == "gone":
+        assert caught.value.job_file == path
+        assert code in str(caught.value) and "not signed" in str(caught.value)
+        assert body_path(path).read_bytes() == world.posts()[0]
+        if code != "batch_deleted":
+            _check_read_window_or_loss(code, str(caught.value))
     assert read_job_file(path).state == "sealed"
 
 
@@ -684,6 +703,7 @@ def _uncertain_with(world: World, path: Path, **kwargs: Any) -> None:
 def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None:
     path = tmp_path / "a.sealed.json"
     job = create(world, path)
+    saved = path.read_bytes()
     for code, outcome in (
         ("batch_deleted", "deleted"),
         ("batch_expired", "expired"),
@@ -693,6 +713,10 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
         with pytest.raises(SealedBatchReadError) as caught:
             job.refresh()
         assert caught.value.outcome == outcome
+        assert caught.value.status_code == 410 and caught.value.reason == code
+        assert path.read_bytes() == saved and len(world.posts()) == 1
+        if code != "batch_deleted":
+            _check_read_window_or_loss(code, str(caught.value))
     world.standin.read_answers.append(lambda r: error(404, "not_found"))
     with pytest.raises(SealedBatchReadError) as caught:
         job.refresh()
@@ -709,6 +733,46 @@ def test_reads_that_the_gateway_answers_no(world: World, tmp_path: Path) -> None
 
 def _gone_with(code: str, request: httpx.Request) -> httpx.Response:
     return error(410, code)
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("code", ["batch_expired", "sealing_key_lost", "batch_deleted"])
+def test_gone_codes_require_http_410(world: World, tmp_path: Path, status: int, code: str) -> None:
+    def mismatched(request: httpx.Request) -> httpx.Response:
+        return error(status, code)
+
+    def check_message(message: str) -> None:
+        for text in ("410", "read window", "was deleted", "refund", "contact support",
+                     "new batch", "create(job_file=", "partial_results"):
+            assert text not in message
+
+    path = tmp_path / "unconfirmed.sealed.json"
+    world.standin.create_answers.append(mismatched)
+    with pytest.raises(SealedCreateError) as create_error:
+        create(world, path)
+    failure = create_error.value
+    assert (failure.status_code, failure.reason, failure.outcome) == (status, code, "stopped")
+    check_message(str(failure))
+    assert len(world.posts()) == 1 and read_job_file(path).state == "sealed"
+    assert body_path(path).read_bytes() == world.posts()[0]
+
+    unconfirmed = world.client().batches.open(path)
+    accepted = create(world, tmp_path / "accepted.sealed.json")
+    for job in (unconfirmed, accepted):
+        saved = job.job_file.read_bytes()
+        world.standin.read_answers.append(mismatched)
+        with pytest.raises(SealedBatchReadError) as read_error:
+            job.refresh()
+        exc = read_error.value
+        assert exc.status_code == status
+        if status == 404:
+            assert exc.outcome == exc.reason == "not_found"
+            assert exc.proof_of_acceptance is (job is accepted)
+        else:
+            assert exc.outcome == "stopped" and exc.reason == code
+        check_message(str(exc))
+        assert job.job_file.read_bytes() == saved and len(world.posts()) == 2
+    assert body_path(path).read_bytes() == world.posts()[0]
 
 
 def test_a_404_for_a_job_not_known_accepted_proves_nothing(world: World, tmp_path: Path) -> None:

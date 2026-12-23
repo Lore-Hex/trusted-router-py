@@ -1,15 +1,17 @@
-"""Batches, sealed by default (a preview).
+"""Managed encrypted batches (preview).
+
+This preview covers managed chat completions. Save finished results before
+the 28-day read window from the final summary's ``ended_at`` closes.
 
 A **sealed** batch is encrypted on this machine, request by request, to a key
 that exists only inside attested gateway enclaves; each answer comes back
 sealed to a result key that this client made and never sends, and signed by
 the key's epoch. The SDK checks the receipt, the final summary and every
 answer before it shows anything. An **unsealed** batch (``create_unsealed``)
-is today's API: protected at rest under the held key and readable inside an
-enclave that holds the epoch. A batch says which it is in its ``sealed``
-field; ``provider_native`` marks an unsealed batch that was uploaded to a
-model provider as a file for the provider's batch price, which is never done
-with a sealed one.
+is encrypted at rest using the cloud key service. A batch says which it is
+in its ``sealed`` field. The ``provider_native`` field marks an unsealed batch
+uploaded to a model provider as a file for the provider's batch price.
+A sealed batch is never uploaded this way.
 
     job = client.batches.create(
         endpoint="/v1/chat/completions",
@@ -34,11 +36,10 @@ Where the installed ``cryptography`` has ML-KEM-768, the SDK seals with the
 X-Wing suite; otherwise with X25519, which loses the protection against a
 later quantum computer for that batch, and nothing else.
 
-Sealed batches are a preview: this build cannot yet check the sealing key's
-custody list (its fetch from the trust hosts and its Sigstore verification
-are not built), so ``create`` refuses to seal and says so. And until the
-gateway accepts sealed creates, it answers one as an unknown field, which
-``create`` reports plainly.
+With ``trustedrouter[sealed]`` this build checks signed custody evidence
+offline. Live retrieval and root refresh are pending, so ``create``
+refuses to seal new requests. If a gateway reports the seal block as an
+unknown field, ``create`` reports that the gateway does not accept sealed jobs.
 """
 
 from __future__ import annotations
@@ -363,8 +364,7 @@ class SealedBatchJob:
 
     def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                         ) -> Iterator[SealedBatchResult]:
-        """For a job given up before it ended (its key was lost): the answers
-        that exist, each verified, in index order. Not the whole job."""
+        """Compatibility method. The preview serves only complete results."""
         checked = self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -372,8 +372,7 @@ class SealedBatchJob:
         yield from _open_partial_results(checked, key)
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
-        """Deletes the finished job's answers on the gateway's side. The job
-        file stays."""
+        """Compatibility method. Owner deletion is unavailable in the preview."""
         self._driver.run(engine.delete(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
@@ -420,6 +419,7 @@ class AsyncSealedBatchJob:
 
     async def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                               ) -> AsyncIterator[SealedBatchResult]:
+        """Compatibility method. The preview serves only complete results."""
         checked = await self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -429,12 +429,13 @@ class AsyncSealedBatchJob:
                 yield result
 
     async def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
+        """Compatibility method. Owner deletion is unavailable in the preview."""
         await self._driver.run(engine.delete(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
 
 class Batches:
-    """``client.batches``: sealed batches by default, unsealed on request."""
+    """Batch API with a preview of encrypted managed chat completions."""
 
     def __init__(self, client: TrustedRouter) -> None:
         self._client = client
@@ -453,7 +454,10 @@ class Batches:
         result_key: ExternalResultKey | None = None,
         replaces: str | os.PathLike[str] | None = None,
     ) -> SealedBatchJob:
-        """Seals ``requests`` and creates the batch.
+        """Preview of encrypted managed batches. Leave ``pool`` unset.
+
+        This build refuses to seal new requests until it can verify live
+        custody evidence. The intended workflow follows.
 
         Gets and checks the sealing key, makes the result key, seals, writes
         the job file and the sealed body (``job_file``, and its ``.body``
@@ -469,9 +473,7 @@ class Batches:
         ``replaces`` names the job file of a batch whose requests these are,
         sealed again on the caller's word: a second batch may then run and be
         charged beside the first. The job file keeps the ``custom_id`` list
-        unless ``keep_custom_ids=False``. ``pool`` holds the Pool terms
-        (``max_price``, ``finish_within``, and optionally ``on_deadline`` and
-        ``min_privacy``).
+        unless ``keep_custom_ids=False``.
         """
         path = _path(job_file)
         if _check_create_arguments(endpoint, model, requests):
@@ -521,7 +523,7 @@ class Batches:
         return self._json("GET", f"{engine.BATCHES_PATH}/{check_batch_id(batch_id)}")
 
     def delete_unsealed(self, batch_id: str) -> dict[str, Any]:
-        """Deletes an unsealed batch's results on the gateway's side."""
+        """Compatibility method. The gateway has no batch deletion route."""
         return self._json("DELETE", f"{engine.BATCHES_PATH}/{check_batch_id(batch_id)}")
 
 
@@ -591,4 +593,5 @@ class AsyncBatches:
         return await self._json("GET", f"{engine.BATCHES_PATH}/{check_batch_id(batch_id)}")
 
     async def delete_unsealed(self, batch_id: str) -> dict[str, Any]:
+        """Compatibility method. The gateway has no batch deletion route."""
         return await self._json("DELETE", f"{engine.BATCHES_PATH}/{check_batch_id(batch_id)}")
