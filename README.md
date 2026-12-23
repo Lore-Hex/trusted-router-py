@@ -512,7 +512,8 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 
 ## Managed encrypted batches (preview)
 
-This preview covers managed chat completions. Sealed Pool jobs are outside
+This preview covers the gateway's four batch endpoints: `/v1/chat/completions`,
+`/v1/responses`, `/v1/messages` and `/v1/embeddings`. Sealed Pool jobs are outside
 the preview. While the gateway does not take sealed batches from your account,
 `create` says so: `SealedBatchesNotTakenError` on the first attempt of the call
 that seals the body, and `SealedCreateUncertainError` on any later attempt and
@@ -541,7 +542,7 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
         requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
         job_file="orders-2026-12.sealed.json",  # the job is kept here
     )
-    job.wait(timeout=86_400)
+    job.wait(timeout=26 * 3600)  # a job can take a little over 25 hours
     for result in job.results():  # verified and opened, in request order
         print(result.custom_id, result.response, result.error)
     job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
@@ -785,8 +786,8 @@ except SealingKeyError as exc:
     print(exc.step, exc.reason)  # 4 sigstore_missing when the Sigstore verifier is unavailable
 ```
 
-Until the gateway accepts sealed creates (the switch its design calls
-`sealedCreateMode`), it answers one as an unknown field, which `create`
+A gateway that takes no sealed creates from your account (the switch its design
+calls `sealedCreateMode`) answers one as an unknown field, which `create`
 reports as `SealedBatchesNotTakenError` when it was the call's first sending of a
 new body: that sending created nothing. Keep the job file all the same when anything
 else may have sent the body (another call with the job file, or a hook or a transport

@@ -1,6 +1,6 @@
 """Managed encrypted batches (preview).
 
-This preview covers managed chat completions. Save finished results before
+This preview covers the gateway's four batch endpoints. Save finished results before
 the 28-day read window from the final summary's ``ended_at`` closes.
 
 A **sealed** batch is encrypted on this machine, request by request, to the
@@ -771,7 +771,7 @@ class AsyncSealedBatchJob:
 
 
 class Batches:
-    """Batch API with a preview of encrypted managed chat completions."""
+    """Batch API with a preview of sealed (encrypted) batches."""
 
     def __init__(self, client: TrustedRouter) -> None:
         self._client = client

@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
-- `client.batches` (sync and async): batches, sealed by default, as a preview.
+- `client.batches` (sync and async): batches, sealed by default, as a preview,
+  for the gateway's four batch endpoints.
   `create` checks the sealing key, seals every request on this machine to it
   (when its attestation token was minted, an enclave running an image on the
   signed custody list held its private half), writes a sealed job file and the
@@ -63,8 +64,8 @@
   key log, the key's `GET` carries none of the client's query parameters, and
   an async create returns only once its worker thread has. It refuses to seal
   (`SealingKeyError`) unless every check passes. Sending a stored body again
-  does not fetch or check the key again. Until the gateway accepts sealed
-  creates, it answers one as an unknown field: `SealedBatchesNotTakenError` on
+  does not fetch or check the key again. A gateway that takes no sealed
+  creates answers one as an unknown field: `SealedBatchesNotTakenError` on
   the first attempt of the call that sealed the body, and
   `SealedCreateUncertainError` on any later attempt and for a stored body, since
   an earlier sending may have reached an instance that took it.
