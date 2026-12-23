@@ -603,13 +603,13 @@ in `retry-after-ms`, or, without a usable one, in `Retry-After`, as a number (a 
 is not used). The hint of any other answer is not used either. The client's
 `max_retries` does not count these attempts.
 
-Every attempt of a create goes with the API key the call began with, the one the
-batch's owner is hashed from, and without your HTTP client's own authentication.
-Before each attempt the SDK looks at the client's key: when it has changed,
-nothing more is sent (`reason == "api_key_changed"`). A read or a delete goes with the
-key that the client has then, or with your HTTP client's authentication when it has
-one. If a create's outcome stays
-unknown, `SealedCreateUncertainError` says that the batch may exist; run
+Every attempt of a create, and a read that it makes for proof that the batch was
+accepted, goes with the API key the call began with, the one the batch's owner is
+hashed from, and without your HTTP client's own authentication. Before each of them
+the SDK looks at the client's key: when it has changed, nothing more is sent
+(`reason == "api_key_changed"`). Any other read, or a delete, goes with the key that
+the client has then, or with your HTTP client's authentication when it has one. If a
+create's outcome stays unknown, `SealedCreateUncertainError` says that the batch may exist; run
 `create(job_file=...)` alone to send the stored body again (the bytes sealed
 before, with no new fetch or check of the sealing key), `refresh()` the job,
 or seal the requests again with `replaces=` naming the old job file, knowing
@@ -638,11 +638,13 @@ without the hook (but after a `SealingKeyError` there is no job file: nothing wa
 sealed). What a hook raises counts only for the very request that the SDK made;
 for any other, such as one of the hook's own or one that your client's
 authentication built in place of the SDK's, it is no answer. Leave such hooks off
-the client that you use for sealed batches.
+the client that you use for sealed batches. A hook that hides a part of a URL from a
+log does that on a copy: once a request itself names another URL, its answer counts
+no more.
 
 Give sealed batches an HTTP client that sends each request once. The SDK cannot see
-what a hook or a transport of your own sends again, so what it says of a create's
-first attempt holds only when that was sent once. An authentication that builds a
+what a hook or a transport of your own sends again, so what it says of a create is
+about its own attempts alone. An authentication that builds a
 read's request anew should hand on the request's `extensions`, by which the SDK
 puts its own headers right.
 
@@ -783,11 +785,14 @@ except SealingKeyError as exc:
 
 Until the gateway accepts sealed creates (the switch its design calls
 `sealedCreateMode`), it answers one as an unknown field, which `create`
-reports as `SealedBatchesNotTakenError` when it was the body's first sending:
-nothing was created, provided that your HTTP client sent the request once.
-After an attempt whose answer was lost, the same answer says only that one
-instance does not take them, so `create` reports `SealedCreateUncertainError`
-and keeps both files. The gateway's first release of sealed batches takes no
+reports as `SealedBatchesNotTakenError` when it was the call's first sending of a
+new body: that sending created nothing. Keep the job file all the same when anything
+else may have sent the body (another call with the job file, or a hook or a transport
+that sends a request again): a batch that another instance took is read with that
+file. When another call has recorded meanwhile that the batch was accepted, `create`
+returns it. After an attempt whose answer was lost, the same answer says only that
+one instance does not take them, so `create` reports `SealedCreateUncertainError`.
+Both files stay each time. The gateway's first release of sealed batches takes no
 sealed create with `pool=`: it raises `SealedCreateError` with
 `reason == "sealed_pool_unavailable"`. Nor does it take a model that calls
 several others for each request (`sealed_model_unavailable`).

@@ -3419,9 +3419,68 @@ async def test_a_client_that_sends_again_by_itself_is_promised_nothing(
         await on(with_hooks(world, driver, response=hook), driver, "create", path, timeout=1.5)
     assert len(set(world.posts())) == 1 and len(world.posts()) == 2
     assert len(world.standin.jobs) == 1 and body_path(path).exists()
-    said = str(caught.value)
-    assert "Unless your HTTP client sends a request again by itself" in said
-    assert said.index("Unless") < said.index("nothing was created") < said.index("can be removed")
+    assert "This sending of the body created nothing. If anything else sent" in str(caught.value)
+    assert "that batch may exist" in str(caught.value) and "remove" not in str(caught.value)
+
+
+@pytest.mark.parametrize("answered", [False, True], ids=["lost", "accepted"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_batch_that_another_call_made_meanwhile_is_not_denied(
+    world: World, tmp_path: Path, driver: str, answered: bool
+) -> None:
+    # While a create's one POST is under way, another call sends the same body
+    # from the job file, and an instance that takes sealed batches has it. The
+    # first call is then answered by an instance that does not.
+    path = tmp_path / "a.sealed.json"
+    standin = world.standin
+
+    def taken_then_lost(request: httpx.Request) -> httpx.Response:
+        standin.open_create(request)
+        raise httpx.ReadTimeout("the answer was lost", request=request)
+
+    def meanwhile(request: httpx.Request) -> httpx.Response:
+        if answered:
+            assert world.client().batches.create(job_file=path).state == "accepted"
+        else:
+            standin.create_answers.append(taken_then_lost)
+            with pytest.raises(SealedCreateUncertainError):
+                world.client().batches.create(job_file=path, timeout=0.5)
+        return unknown_field_seal(request)
+
+    client = with_hooks(world, driver)
+    standin.create_answers.append(meanwhile)
+    if answered:
+        assert (await on(client, driver, "create", path)).state == "accepted"
+        assert read_job_file(path).receipt is not None
+    else:
+        with pytest.raises(SealedBatchesNotTakenError) as caught:
+            await on(client, driver, "create", path)
+        assert "another call with this job file" in str(caught.value)
+        assert "that batch may exist" in str(caught.value) and "remove" not in str(caught.value)
+        assert read_job_file(path).state == "sealed" and body_path(path).exists()
+    assert len(world.posts()) == 2 and len(set(world.posts())) == 1 and len(standin.jobs) == 1
+    assert (await on(client, driver, "refresh", path)).status == "in_progress"
+
+
+@pytest.mark.parametrize("raises", [False, True], ids=["returned", "raised"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_fragment_that_a_hook_puts_on_a_request_changes_no_answer(
+    world: World, tmp_path: Path, driver: str, raises: bool
+) -> None:
+    def hook(response: httpx.Response) -> None:
+        response.request.url = response.request.url.copy_with(fragment="seen")
+        if raises:
+            response.raise_for_status()
+
+    client, path = with_hooks(world, driver, response=hook), tmp_path / "a.sealed.json"
+    assert (await on(client, driver, "create", path, timeout=0.5)).state == "accepted"
+    world.standin.read_answers.append(functools.partial(_refused_with, 410, "batch_expired"))
+    with pytest.raises(SealedBatchReadError) as expired:
+        await on(client, driver, "refresh", path, timeout=0.5)
+    assert (expired.value.outcome, expired.value.status_code) == ("expired", 410)
+    world.standin.envelope_status = 503
+    with pytest.raises(SealingKeyError, match="status 503; nothing was sealed"):
+        await on(client, driver, "create", tmp_path / "b.sealed.json")
 
 
 @pytest.mark.parametrize("host", ["trusted.example", "api.confidential.example"])
@@ -3445,12 +3504,20 @@ async def test_a_private_host_is_asked_on_a_verified_connection_alone(
     with pytest.raises(AttestationVerificationError):
         await on(client, driver, "create", tmp_path / "b.sealed.json")
     assert [r.url.path for r in seen[before:]] == ["/sealing-key"]
+    verified: list[httpx.Request] = []
+
+    def over_it(request: httpx.Request) -> httpx.Response:
+        verified.append(request)
+        return world.standin.handler(request)
+
     client._verified = (VerifiedClient if driver == "sync" else AsyncVerifiedClient)(
-        transport=httpx.MockTransport(world.standin.handler))
+        transport=httpx.MockTransport(over_it))
     assert (await on(client, driver, "refresh", path)).status == "in_progress"
     world.standin.read_answers.append(functools.partial(_refused_with, 404, "not_found"))
-    with pytest.raises(SealedBatchReadError):
+    with pytest.raises(SealedBatchReadError) as unknown:
         await on(client, driver, "refresh", path)
+    assert (unknown.value.outcome, unknown.value.status_code) == ("not_found", 404)
+    assert [r.method for r in verified] == ["GET", "GET"] and seen[before + 1:] == verified
     assert {r.url.host for r in seen[before:]} == {host}
 
 

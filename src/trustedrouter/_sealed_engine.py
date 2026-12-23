@@ -968,6 +968,9 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
         if outcome.kind == "rejected" and isinstance(reply, HttpAnswer):
             raise _rejected(reply, view, job, path, external)
         if outcome.kind == "not_taken":
+            current = _current(path, job)
+            if current.state == "accepted":
+                return current  # another call's sending of this body was accepted
             raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)
         if outcome.kind in ("stopped", "gone"):
             raise _stopped(outcome, reply, path)
@@ -982,17 +985,19 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
 
 
 def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedCreateError:
-    """An instance answered the ``seal`` block as an unknown field. Nothing
-    was created only when this was the first time the body was sent at all:
-    after an attempt whose answer was lost, another instance (one that takes
-    sealed batches, during their rollout) may have taken it. The SDK knows
-    its own attempts alone, so the message says what it cannot see."""
+    """An instance answered the ``seal`` block as an unknown field: this
+    sending created nothing. Another sending of the same body may have reached
+    an instance that takes sealed batches, during their rollout: an earlier
+    attempt whose answer was lost, another call with this job file, or what the
+    client's own hooks and transport sent again. This call knows its own
+    attempts alone, so it never says that the files can go."""
     if first_sending:
         return SealedBatchesNotTakenError(
             "the gateway does not take sealed batches yet: it answered the create's seal "
-            "block as an unknown field. The SDK sent the body once. Unless your HTTP client "
-            "sends a request again by itself (a hook or a transport that retries), nothing was "
-            "created, and the job file and the stored body can be removed.",
+            "block as an unknown field. This sending of the body created nothing. If anything "
+            "else sent the same body (another call with this job file, or a hook or a transport "
+            "of your HTTP client that sends a request again), that batch may exist, and reading "
+            "it takes the job file.",
             reason=outcome.reason, outcome="not_taken", job_file=path, status_code=400)
     return SealedCreateUncertainError(
         "an instance of the gateway answered the create's seal block as an unknown field: it "

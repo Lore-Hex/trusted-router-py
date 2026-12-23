@@ -295,7 +295,9 @@ def _asked(about: httpx.Response | httpx.HTTPStatusError) -> httpx.Request | Non
 
 
 def _place(request: httpx.Request) -> tuple[str, httpx.URL]:
-    return request.method, request.url.copy_with(query=None)
+    """Where a request goes, but for its query, which the client's
+    authentication may sign, and the fragment, which is not sent."""
+    return request.method, request.url.copy_with(query=None, fragment=None)
 
 
 def _heard(response: httpx.Response, place: tuple[str, httpx.URL]
@@ -806,9 +808,11 @@ class Batches:
         bounds when an attempt may start, counted from the first, which is
         always made: none starts once that many seconds are over (when the
         next one would, the call ends at once). An attempt under way is not
-        cut short; it has the HTTP client's own timeouts. Every attempt goes
-        with the API key the call began with, the one the batch's owner is
-        hashed from; when the client's key has changed, nothing more is sent.
+        cut short; it has the HTTP client's own timeouts. Every attempt, and
+        a read that the create makes for proof that the batch was accepted,
+        goes with the API key the call began with, the one the batch's owner
+        is hashed from. The SDK looks at the client's key before each of them:
+        when it has changed, nothing more is sent.
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 
