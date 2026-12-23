@@ -500,7 +500,11 @@ For deliberate signature-only inspection, pass `require_bindings=False`. For
 compact receipts whose pinned attestation document is unavailable, separately
 pass `require_attestation=False`; both escape hatches must be explicit.
 
-## Batches: sealed by default (preview)
+## Managed encrypted batches (preview)
+
+This preview covers managed chat completions. Sealed Pool jobs are outside
+the preview. The example shows the intended workflow. This build still
+refuses to seal new requests because live custody verification is incomplete.
 
 Every batch says how it is protected, in its `sealed` field:
 
@@ -509,8 +513,7 @@ Every batch says how it is protected, in its `sealed` field:
   attested gateway enclaves, and each answer comes back encrypted to a result
   key that the SDK made on your machine and never sent, and signed by the key's
   epoch.
-- `sealed: false`: an unsealed batch, protected at rest under the held key and
-  readable inside an enclave that holds the epoch.
+- `sealed: false`: an unsealed batch, encrypted at rest using the cloud key service.
 - `provider_native: true`: an unsealed batch that was uploaded to a model
   provider as a file to get the provider's batch price. Never set on a sealed
   batch.
@@ -526,8 +529,6 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
     job.wait(timeout=86_400)
     for result in job.results():  # verified and opened, in request order
         print(result.custom_id, result.response, result.error)
-    job.delete()  # removes the answers from the gateway's storage
-
     job = client.batches.open("orders-2026-12.sealed.json")  # later, in another process
 ```
 
@@ -548,6 +549,22 @@ unknown, `SealedCreateUncertainError` says that the batch may exist; run
 `create(job_file=...)` alone to send the stored body again, `refresh()` the
 job, or seal the requests again with `replaces=` naming the old job file,
 knowing that a second batch may then run and be charged beside the first.
+
+**Save finished results before the deadline.** The 28-day read window starts
+at `ended_at` in the signed final summary. At or after the cutoff, the gateway
+returns `410 batch_expired` while the summary is present. Once the summary is
+gone, neither status nor results are guaranteed. Each stored object becomes
+eligible for removal 30 days after its own write. Removal time can vary.
+The preview serves complete results only and has no owner deletion operation.
+
+**If you receive `410 sealing_key_lost`**, keep the job file and any saved
+body private. As the owner, contact support with the batch ID to request
+a refund of all charges for the lost job. Do not send the files. If the
+loss is confirmed and you still need results, submit a new batch with a
+new job file. The SDK does not resubmit automatically after this error.
+
+**If a charged item has an error answer**, the owner can request a refund
+for that item by giving support the batch ID and the item index.
 
 Where the installed `cryptography` has ML-KEM-768, the SDK seals with the X-Wing
 suite; otherwise it uses X25519, which loses the protection against a later

@@ -720,13 +720,29 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
 # Answers after which the same bytes may go through later, once the cause is
 # put right (a key, an access, a route or a size limit on the way).
 _SEND_LATER: Final = (401, 403, 404, 413)
+_GONE_CODES: Final = ("batch_deleted", "batch_expired", "sealing_key_lost")
+
+_KEY_LOST: Final = (
+    "The gateway reports that the sealing key was lost before the batch finished. "
+    "Keep the job file and any saved body private. As the owner, contact support with the "
+    "batch ID to request a refund of all charges for this job. If you still need results "
+    "after confirming the loss, submit a new batch with a new job file. "
+    "The SDK will not resubmit automatically."
+)
+_BATCH_EXPIRED: Final = (
+    "The 28-day read window from ended_at has closed. The gateway no longer serves "
+    "the results. Keep the job file and any results you saved."
+)
 
 
 def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> SealedCreateError:
     status = reply.status if isinstance(reply, HttpAnswer) else None
-    hint = (" For a lost key, partial_results() fetches the answers that exist."
-            if outcome.reason == "sealing_key_lost" else "")
-    if status in _SEND_LATER:
+    hint = ""
+    if status == 410 and outcome.reason == "sealing_key_lost":
+        hint = " " + _KEY_LOST
+    elif status == 410 and outcome.reason == "batch_expired":
+        hint = " " + _BATCH_EXPIRED
+    if status in _SEND_LATER and outcome.reason not in _GONE_CODES:
         again = ("sending the same body again now would not help, and the SDK does not seal "
                  "again by itself. The job file and the stored body are kept: once that is put "
                  "right, create(job_file=...) sends the same bytes again.")
@@ -859,17 +875,13 @@ class Status:
 
 def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
     code = _code(reply)
-    if code == "batch_deleted":
+    if reply.status == 410 and code == "batch_deleted":
         return SealedBatchReadError("the batch was deleted; its answers are gone",
                                     reason=code, outcome="deleted", status_code=410)
-    if code == "batch_expired":
-        return SealedBatchReadError("the answers' 7 days are over; the gateway no longer "
-                                    "serves them", reason=code, outcome="expired", status_code=410)
-    if code == "sealing_key_lost":
-        return SealedBatchReadError(
-            "the batch's key was lost before it ended, so it was given up; partial_results() "
-            "fetches the answers it had sealed, which are not the whole job",
-            reason=code, outcome="key_lost", status_code=410)
+    if reply.status == 410 and code == "batch_expired":
+        return SealedBatchReadError(_BATCH_EXPIRED, reason=code, outcome="expired", status_code=410)
+    if reply.status == 410 and code == "sealing_key_lost":
+        return SealedBatchReadError(_KEY_LOST, reason=code, outcome="key_lost", status_code=410)
     if reply.status == 404:
         if job.state == "accepted":
             return SealedBatchReadError(
