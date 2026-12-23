@@ -1,6 +1,6 @@
 """Managed encrypted batches (preview).
 
-This preview covers managed chat completions. Save finished results before
+This preview covers the gateway's four batch endpoints. Save finished results before
 the 28-day read window from the final summary's ``ended_at`` closes.
 
 A **sealed** batch is encrypted on this machine, request by request, to the
@@ -27,7 +27,7 @@ A sealed batch is never uploaded this way.
         requests=[{"custom_id": "a", "body": {...}}],
         job_file="orders-2026-12.sealed.json",
     )
-    job.wait(timeout=86_400)
+    job.wait(timeout=26 * 3600)  # up to 25 hours for the job, and time to poll
     for result in job.results():
         result.custom_id, result.response, result.error
 
@@ -56,8 +56,8 @@ more at a fresh reading of the clock (on the newest of the lists the check
 kept that is within its times then) and encapsulates to the epoch's key in
 one hold of a lock, and reads the clock once more before that encapsulation
 is used. Unless every check passes, it refuses to seal (``SealingKeyError``).
-And until the gateway accepts sealed creates, it answers one as an unknown
-field, which ``create`` reports plainly.
+And a gateway that does not take sealed batches from an account answers its
+create as an unknown field, which ``create`` reports plainly.
 """
 
 from __future__ import annotations
@@ -771,7 +771,7 @@ class AsyncSealedBatchJob:
 
 
 class Batches:
-    """Batch API with a preview of encrypted managed chat completions."""
+    """Batch API with a preview of sealed (encrypted) batches."""
 
     def __init__(self, client: TrustedRouter) -> None:
         self._client = client

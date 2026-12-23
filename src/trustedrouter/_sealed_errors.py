@@ -95,10 +95,10 @@ class SealedCreateError(SealedBatchError):
     ``rejected`` (the gateway found a request not valid, under its
     signature), ``unchecked`` (the gateway said a request was not valid but
     its answer could not be checked), ``not_taken`` (the gateway does not
-    take sealed batches yet), ``gone`` (a 410 response, see ``reason``) or
-    ``stopped`` (any other answer after which the SDK does not send again;
-    the message says whether the same bytes can go later, once something is
-    put right). ``job_file`` is where the job is kept; it stays.
+    take sealed batches from this account), ``gone`` (a 410 response, see
+    ``reason``) or ``stopped`` (any other answer after which the SDK does not
+    send again; the message says whether the same bytes can go later, once
+    something is put right). ``job_file`` is where the job is kept; it stays.
     """
 
     def __init__(
@@ -168,8 +168,8 @@ class SealedRequestRejectedError(SealedCreateError):
 
 
 class SealedBatchesNotTakenError(SealedCreateError):
-    """The gateway does not take sealed batches yet: it answered the create's
-    ``seal`` block as it answers an unknown field."""
+    """The gateway does not take sealed batches from this account: it
+    answered the create's ``seal`` block as it answers an unknown field."""
 
 
 class SealedBatchReadError(SealedBatchError):

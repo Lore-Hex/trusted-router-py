@@ -232,12 +232,13 @@ def test_open_loads_a_job_file_without_the_network(world: World, tmp_path: Path)
 # --- the gateway says no ------------------------------------------------------
 
 
-def test_today_the_gateway_does_not_take_sealed_batches(world: World, tmp_path: Path) -> None:
+def test_the_gateway_does_not_take_sealed_batches_from_this_account(
+        world: World, tmp_path: Path) -> None:
     path = tmp_path / "a.sealed.json"
     world.standin.create_answers.append(unknown_field_seal)
     with pytest.raises(SealedBatchesNotTakenError) as caught:
         create(world, path)
-    assert "does not take sealed batches yet" in str(caught.value)
+    assert "does not take sealed batches from this account" in str(caught.value)
     assert caught.value.outcome == "not_taken" and caught.value.job_file == path
     assert read_job_file(path).state == "sealed" and body_path(path).exists()
     assert len(world.posts()) == 1
