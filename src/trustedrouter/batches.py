@@ -266,13 +266,29 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
                              response.content)
 
 
+def _answer_behind(error: httpx.HTTPStatusError) -> engine.HttpAnswer:
+    """The gateway's answer when a response hook of the caller's client raised
+    for its status (``response.raise_for_status()``). httpx runs those hooks
+    before it reads the body, and closes the response when one raises: the
+    status and headers are there, and the body only when the transport had it
+    whole already. Nothing else of the error goes on."""
+    response = error.response
+    try:
+        return _answer(response)
+    except httpx.ResponseNotRead:
+        return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers), b"",
+                                 body_read=False)
+
+
 # What sending a request of a sealed call and reading its answer can raise: a
 # transport failure (an ``OSError`` from a transport passed in among them), and
 # a URL, header or body that cannot be read (a body whose content coding does
 # not decode, say; httpx builds the next request of a redirect even when it
 # follows none). Each is no answer, named by its type alone: nothing of the
 # exception (its request, with the API key in its headers, or its response)
-# goes on.
+# goes on. An ``HTTPStatusError`` is not one of them, although it is an
+# ``HTTPError``: it is a response hook's word about an answer that did come
+# (``_answer_behind``), and is caught before them.
 _UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
            OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,
            httpcore.ProtocolError)
@@ -324,6 +340,8 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
             return engine.HttpAnswer(200, httpx.Headers(response.headers), reader.body())
         finally:
             response.close()
+    except httpx.HTTPStatusError as exc:
+        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b"", body_read=False)
     except _UNREAD as exc:
         return engine.NoAnswer(type(exc).__name__)
 
@@ -350,6 +368,8 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
             return engine.HttpAnswer(200, httpx.Headers(response.headers), reader.body())
         finally:
             await response.aclose()
+    except httpx.HTTPStatusError as exc:
+        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b"", body_read=False)
     except _UNREAD as exc:
         return engine.NoAnswer(type(exc).__name__)
 
@@ -439,6 +459,8 @@ class _SyncDriver:
             response = _transport.request_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
+        except httpx.HTTPStatusError as exc:
+            return _answer_behind(exc)
         except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
@@ -476,6 +498,8 @@ class _AsyncDriver:
             response = await _transport.arequest_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
                 step.path, _request_kwargs(self._client, step))
+        except httpx.HTTPStatusError as exc:
+            return _answer_behind(exc)
         except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
@@ -536,16 +560,26 @@ class SealedBatchJob:
         as the gateway says them, unsigned and unchecked (``summary`` is
         None), and its receipt, checked, when the job file holds none yet.
         Once it has ended: its signed summary, checked, whose status is the
-        one returned. The answers are neither read nor checked here."""
+        one returned. The read of a finished job brings every answer with it.
+        They are not opened here, and whether they are all there and verify is
+        for ``results`` (one alone may be verified, as evidence that the batch
+        was accepted). ``timeout`` bounds when a read may start, as for
+        ``wait``."""
         return self._driver.run(engine.refresh(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
             history=self._replacement_history))
 
     def wait(self, *, timeout: float) -> SealedBatchStatus:
-        """``refresh`` until the job has ended, with the pauses the server
-        suggests, for at most ``timeout`` seconds. It ends on a final
-        summary that verifies; whether the answers are all there, and
-        verify, is for ``results``."""
+        """``refresh`` until the job has ended, and return that status: its
+        ``summary`` is the final summary, which has verified. Whether the
+        answers are all there, and verify, is for ``results``.
+
+        ``timeout`` bounds when a read of the job may start: the first is
+        always made, and none starts once that many seconds are over. A read
+        under way is not cut short; it has the HTTP client's own timeouts.
+        Between reads it pauses as the server suggests, for at most 60 seconds
+        at a time. For a job made with ``replaces=``, each read is followed by
+        one of the job it replaces."""
         return self._driver.run(engine.wait(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout,
             history=self._replacement_history))
@@ -565,11 +599,22 @@ class SealedBatchJob:
 
     def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                         ) -> Iterator[SealedBatchResult]:
-        """Compatibility method. The preview serves only complete results:
-        the gateway answers this read as lost, and the first advance raises
-        :class:`SealedBatchReadError` with ``outcome == "key_lost"``. The read
-        is made when the iterator is first advanced, not when this is called,
-        and each answer it brings is verified on its own, in index order."""
+        """Compatibility method. The preview serves complete results only, and
+        answers this read as any other read of the job, so the first advance
+        raises, and what it raises depends on the job:
+
+        - it is running: :class:`SealedFormatError`, ``reason ==
+          "read_answer"`` (an ordinary status, which holds no partial results);
+        - it has ended: :class:`SealedBatchReadError`, ``reason ==
+          "not_partial"``; ``results`` gives its answers;
+        - its read window has closed, or its sealing key was lost:
+          :class:`SealedBatchReadError` with ``outcome`` ``"expired"`` or
+          ``"key_lost"``, as from any other read. Nothing else that this
+          method raises says that the key was lost.
+
+        The read is made when the iterator is first advanced, not when this is
+        called. Where a gateway does serve partial results, each answer is
+        verified on its own, in index order."""
         checked = self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -665,7 +710,7 @@ class Batches:
         preview's gateway refuses a sealed create with a pool
         (``SealedCreateError``, ``sealed_pool_unavailable``).
 
-        Prepares what can wait (the body file, the randomness, the result key
+        Prepares what can wait (the body file, the seal ID, the result key
         and the serialized requests), gets and checks the sealing key, then
         decides on it once more at a fresh reading of the clock and
         encapsulates to the epoch's key in one hold of a lock, reading the
@@ -675,10 +720,13 @@ class Batches:
         It then seals, writes the job file and the sealed body (``job_file``,
         and its ``.body`` beside it), sends the create, checks the receipt,
         marks the job file accepted and removes the stored body. A create
-        whose outcome is not known is sent again, the same bytes, for up to
-        ``timeout`` seconds. Every attempt goes with the API key the call
-        began with, the one the batch's owner is hashed from; when the
-        client's key has changed, nothing more is sent.
+        whose outcome is not known is sent again, the same bytes. ``timeout``
+        bounds when an attempt may start, counted from the first, which is
+        always made: none starts once that many seconds are over. An attempt
+        under way is not cut short; it has the HTTP client's own timeouts.
+        Every attempt goes with the API key the call began with, the one the
+        batch's owner is hashed from; when the client's key has changed,
+        nothing more is sent.
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 

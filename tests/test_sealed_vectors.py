@@ -31,7 +31,7 @@ import pytest
 
 import trustedrouter.batches as batches
 from trustedrouter import TrustedRouter
-from trustedrouter import _batch_cli as tool
+from trustedrouter import __main__ as cli
 from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
 from trustedrouter import _sealed_custody as custody
@@ -97,10 +97,17 @@ NOT_RUN = {
     "encapsulation randomness; the SDK carries none, and "
     "cryptography's ML-KEM-768 takes no given randomness",
 }
-# Sets of a file that is run, which the SDK's tests do not run: none. (The
-# command-line tool's create --dry-run and results run through the
-# library's own calls, below.)
+# Sets of a file that is run, which the SDK's tests do not run: none.
 NOT_RUN_SETS: dict[str, dict[str, str]] = {}
+# Sets for commands that the command-line tool does not have yet. The library's
+# own calls run each case for the files, the checks and the answers it gives,
+# and that is all: what the command prints, writes and exits with is pending.
+# test_the_tools_pending_commands_are_not_there fails once a command is there;
+# its cases then run through the tool itself and leave this list.
+COMMANDS_PENDING = {
+    ("tool.json", "create_dry_run"): "batch create --dry-run",
+    ("tool.json", "results.cases"): "batch results",
+}
 # Objects of spelling.json that only the gateway reads or writes.
 STORAGE_ONLY_OBJECTS = {"stored receipt", "manifest, v 2", "stored answer", "deletion marker"}
 SCHEMAS = {
@@ -253,8 +260,8 @@ def test_every_case_below_the_top_level_is_run_or_named_with_its_reason() -> Non
         run = TAKEN.get(key, set()) | elsewhere.get(key, set())
         assert run | named.get(key, set()) == set(ids), key
         assert not run & named.get(key, set()), key
-    # The sets the client runs here include the command-line tool's.
-    assert {("tool.json", "create_dry_run"), ("tool.json", "results.cases")} <= TAKEN.keys()
+    # The tool's pending commands are run as far as the library goes.
+    assert COMMANDS_PENDING.keys() <= TAKEN.keys()
 
 
 def test_the_job_file_and_verify_vectors_are_the_ones_run() -> None:
@@ -1550,9 +1557,10 @@ def given_randomness(case: dict[str, Any]) -> Any:
 
 
 @pytest.mark.parametrize("case", DRY_RUNS, ids=lambda c: c["variant"])
-def test_the_tools_dry_run_creates(case: dict[str, Any], tmp_path: Path,
-                                   monkeypatch: pytest.MonkeyPatch,
-                                   capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_library_makes_the_dry_runs_files(case: dict[str, Any], tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """The files and bytes of a dry run, made by ``batches.create``. The
+    command itself is pending (``COMMANDS_PENDING``)."""
     expect = case["expect"]
     args = case["args"]
     # A request's plaintext is its line's exact bytes without the line ending.
@@ -1608,18 +1616,17 @@ def test_the_tools_dry_run_creates(case: dict[str, Any], tmp_path: Path,
     context = crypto.recipient(case["suite"], private, created.seal.enc, job.header)
     assert [context.open(formats.item_aad(i), sealed)
             for i, sealed in enumerate(created.requests)] == lines
-    # The tool's line, as the tool writes it.
+    # What the vectors have the command print says the same of the job.
     suite, result_suite = engine.suites_of(job)
-    tool._write_compact_ascii_json({
+    assert json.loads(expect["stdout"]) == {
         "dry_run": True, "batch_id": job.batch_id, "count": job.count, "suite": suite,
-        "result_suite": result_suite, "job_file": path.name, "body_file": body.name})
-    assert capsys.readouterr().out == expect["stdout"]
-    assert expect["exit_code"] == 0
+        "result_suite": result_suite, "job_file": path.name, "body_file": body.name}
 
 
 @pytest.mark.parametrize("case", RESULT_CASES, ids=lambda c: c["variant"])
-def test_the_tools_results(case: dict[str, Any], tmp_path: Path,
-                           capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_library_reads_the_results_cases(case: dict[str, Any], tmp_path: Path) -> None:
+    """The checks and the answers of the ``results`` cases, by the library.
+    The command itself is pending (``COMMANDS_PENDING``)."""
     expect, args = case["expect"], RESULTS["args"]
     path = tmp_path / args[2]
     path.write_bytes(RESULTS["job_file_json"].encode("utf-8"))
@@ -1634,18 +1641,32 @@ def test_the_tools_results(case: dict[str, Any], tmp_path: Path,
     if expect["exit_code"] != 0:
         with pytest.raises(SealedCheckError) as caught:
             list(job.results())
-        assert tool._verify_check_failure(caught.value) == expect["exit_code"]
-        assert capsys.readouterr().out == expect["stdout"] and expect["answers_jsonl"] is None
+        # The library names the check that the command's line names.
+        assert json.loads(expect["stdout"]) == {
+            "verified": False, "check": caught.value.check}
+        assert expect["answers_jsonl"] is None
         return
     status = job.refresh()
     results = list(job.results())
     assert status.summary is not None and reads == [f"GET {engine.BATCHES_PATH}/{job.id}"] * 2
-    # answers.jsonl: one plaintext a line, in request order, once the whole
-    # set has passed.
-    out = tmp_path / args[args.index("--out") + 1]
-    out.write_bytes(b"".join(result.plaintext + b"\n" for result in results))
-    assert out.read_text("utf-8") == expect["answers_jsonl"]
-    tool._write_compact_ascii_json({
+    # The vectors' answers.jsonl holds one plaintext a line, in request order,
+    # and the command's line says the same of the job.
+    assert b"".join(result.plaintext + b"\n" for result in results) == (
+        expect["answers_jsonl"].encode("utf-8"))
+    assert json.loads(expect["stdout"]) == {
         "verified": True, "batch_id": job.id, "status": status.summary.status,
-        "count": status.summary.count, "written": len(results)})
-    assert capsys.readouterr().out == expect["stdout"]
+        "count": status.summary.count, "written": len(results)}
+
+
+@pytest.mark.parametrize("args", [DRY_RUNS[0]["args"], RESULTS["args"]], ids=lambda a: a[1])
+def test_the_tools_pending_commands_are_not_there(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Once this fails, the tool has the command: run its cases through the tool
+    # and take its set off COMMANDS_PENDING.
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as refused:
+        cli.main(list(args))
+    assert refused.value.code == 2 and capsys.readouterr().out == ""
+    assert list(tmp_path.iterdir()) == []

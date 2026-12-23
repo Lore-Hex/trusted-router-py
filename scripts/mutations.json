@@ -864,9 +864,108 @@
   {
     "name": "sealed-uncertain-time",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if ctx.clock() + wait > deadline:\n            raise SealedCreateUncertainError(",
-    "after": "        if False:\n            raise SealedCreateUncertainError(",
-    "test": "tests/test_sealed_batches.py::test_a_create_that_stays_uncertain_says_the_batch_may_exist"
+    "before": "    if clock() + seconds > deadline:\n        return False\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named[sync]"
+  },
+  {
+    "name": "sealed-pause-that-ended-late",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    yield Pause(seconds)\n    return clock() <= deadline\n",
+    "after": "    yield Pause(seconds)\n    return True\n",
+    "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
+  },
+  {
+    "name": "sealed-late-pause-create",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if not (yield from _paused_within(ctx.clock, deadline, wait)):\n            raise SealedCreateUncertainError(",
+    "after": "        yield Pause(wait)\n        if False:\n            raise SealedCreateUncertainError(",
+    "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
+  },
+  {
+    "name": "sealed-late-pause-read",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if not (yield from _paused_within(clock, deadline, wait)):\n",
+    "after": "        yield Pause(wait)\n        if False:\n",
+    "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
+  },
+  {
+    "name": "sealed-late-pause-wait",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if not (yield from _paused_within(ctx.clock, deadline, delay)):\n",
+    "after": "        yield Pause(delay)\n        if ctx.clock() > deadline + 60:\n",
+    "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
+  },
+  {
+    "name": "sealed-late-pause-delete",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if not (yield from _paused_within(ctx.clock, deadline, wait)):\n            raise SealedBatchReadError(",
+    "after": "        yield Pause(wait)\n        if False:\n            raise SealedBatchReadError(",
+    "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
+  },
+  {
+    "name": "sealed-hook-answer-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-hook-answer-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-unread]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-hook-key-status-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    except httpx.HTTPStatusError as exc:\n        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b\"\", body_read=False)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-hook-key-status-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    except httpx.HTTPStatusError as exc:\n        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b\"\", body_read=False)\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-hook-body-that-was-read",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    try:\n        return _answer(response)\n    except httpx.ResponseNotRead:\n",
+    "after": "    if response is not None:\n",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]"
+  },
+  {
+    "name": "sealed-hook-says-the-body-is-unread",
+    "file": "src/trustedrouter/batches.py",
+    "before": "httpx.Headers(response.headers), b\"\",\n                                 body_read=False)",
+    "after": "httpx.Headers(response.headers), b\"\")",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]"
+  },
+  {
+    "name": "sealed-hook-keeps-the-headers",
+    "file": "src/trustedrouter/batches.py",
+    "before": "        return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers), b\"\",\n",
+    "after": "        return engine.HttpAnswer(response.status_code, httpx.Headers(), b\"\",\n",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]"
+  },
+  {
+    "name": "sealed-hook-why-is-not-known",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if isinstance(reply, HttpAnswer) and not reply.body_read:\n",
+    "after": "    if False:\n",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]"
   },
   {
     "name": "sealed-not-taken",
@@ -2297,21 +2396,21 @@
     "file": "src/trustedrouter/_sealed_jobfile.py",
     "before": "    return json.dumps(document, separators=(\",\", \":\"), ensure_ascii=True,\n",
     "after": "    return json.dumps(document, separators=(\", \", \":\"), ensure_ascii=True,\n",
-    "test": "tests/test_sealed_vectors.py::test_the_tools_dry_run_creates[create_dry_run_x25519]"
+    "test": "tests/test_sealed_vectors.py::test_the_library_makes_the_dry_runs_files[create_dry_run_x25519]"
   },
   {
     "name": "sealed-vector-tool-dry-run-body",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "        write(sealed_request_bytes(context.seal(item_aad(index), plaintext)))\n",
     "after": "        write(sealed_request_bytes(context.seal(item_aad(index + 1), plaintext)))\n",
-    "test": "tests/test_sealed_vectors.py::test_the_tools_dry_run_creates[create_dry_run_x25519]"
+    "test": "tests/test_sealed_vectors.py::test_the_library_makes_the_dry_runs_files[create_dry_run_x25519]"
   },
   {
     "name": "sealed-vector-tool-results-order",
     "file": "src/trustedrouter/batches.py",
     "before": "        for answer in checked.answers:\n            yield _result(answer, checked.view, key, partial=False)\n",
     "after": "        for answer in reversed(checked.answers):\n            yield _result(answer, checked.view, key, partial=False)\n",
-    "test": "tests/test_sealed_vectors.py::test_the_tools_results[valid]",
+    "test": "tests/test_sealed_vectors.py::test_the_library_reads_the_results_cases[valid]",
     "expected_count": 2,
     "occurrence": 0
   },

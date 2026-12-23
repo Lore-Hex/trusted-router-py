@@ -154,7 +154,8 @@ def test_batch_verify_fixture_checksum_and_four_cases() -> None:
     assert hashlib.sha256(raw).hexdigest() == VERIFY_VECTOR_SHA256
     section = _verify_section()
     assert set(section) == {"args", "job_file_json", "cases"}
-    assert {case["variant"] for case in section["cases"]} == set(VERIFY_VARIANTS)
+    # Each name once: the tests below take a case by its name.
+    assert [case["variant"] for case in section["cases"]] == list(VERIFY_VARIANTS)
 
 
 @pytest.mark.parametrize("global_json", [False, True], ids=["plain", "global-json"])

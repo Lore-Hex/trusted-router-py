@@ -136,9 +136,14 @@ class HttpRequest:
 
 @dataclass(frozen=True)
 class HttpAnswer:
+    """The gateway's answer. ``body_read`` is false when only its status and
+    headers are known: a response hook of the caller's HTTP client raised for
+    the status before the body was read."""
+
     status: int
     headers: httpx.Headers
     body: bytes = field(repr=False)
+    body_read: bool = True
 
 
 @dataclass(frozen=True)
@@ -254,6 +259,9 @@ def named_status(value: object) -> str:
 def _describe(reply: HttpAnswer | NoAnswer) -> str:
     if isinstance(reply, NoAnswer):
         return f"no answer ({reply.detail})"
+    if not reply.body_read:
+        return (f"{reply.status}, whose body the SDK could not read because a response hook of "
+                "the HTTP client raised for the status first")
     code = _code(reply)
     if code == UNKNOWN_CODE:
         return f"{reply.status} with a code that the SDK does not name"
@@ -278,10 +286,23 @@ def _retry_after(reply: HttpAnswer | NoAnswer) -> float | None:
 
 
 def _pause_for(hint: float | None, pause: float) -> float:
-    """How long to wait before asking again: the server's ``Retry-After`` is
-    a floor under the client's own pause, as in the SDK's other retries, and
-    never takes the pause away (``Retry-After: 0``)."""
+    """How long to wait before asking again: the server's ``Retry-After``,
+    of which the SDK takes at most 60 seconds (``MAX_RETRY_AFTER_SECONDS``),
+    is a floor under the client's own pause, as in the SDK's other retries,
+    and never takes the pause away (``Retry-After: 0``)."""
     return pause if hint is None else max(pause, hint)
+
+
+def _paused_within(clock: Callable[[], float], deadline: float, seconds: float) -> Flow[bool]:
+    """Pauses before another request, and says whether that request may still
+    be made. It makes no pause that would end after ``deadline``, and it looks
+    at the clock again after the pause: one can end late (an event loop that
+    was busy, a machine that slept), and no request starts after the
+    deadline."""
+    if clock() + seconds > deadline:
+        return False
+    yield Pause(seconds)
+    return clock() <= deadline
 
 
 # --- the job as the client holds it ---------------------------------------------------------------
@@ -947,13 +968,12 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
             raise _stopped(outcome, reply, path)
         wait = _pause_for(outcome.retry_after, pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if ctx.clock() + wait > deadline:
+        if not (yield from _paused_within(ctx.clock, deadline, wait)):
             raise SealedCreateUncertainError(
                 f"the outcome of the create is not known: the last answer was {outcome.detail}, "
                 f"and the time allowed is over. {_MAY_EXIST}",
                 reason=outcome.reason, outcome="uncertain", job_file=path,
                 status_code=reply.status if isinstance(reply, HttpAnswer) else None)
-        yield Pause(wait)
 
 
 def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedCreateError:
@@ -999,7 +1019,11 @@ def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> Sea
         hint = " " + _KEY_LOST
     elif status == 410 and outcome.reason == "batch_expired":
         hint = " " + _BATCH_EXPIRED
-    if status in _SEND_LATER and outcome.reason not in _GONE_CODES:
+    if isinstance(reply, HttpAnswer) and not reply.body_read:
+        again = ("why is not known, and the SDK does not seal again by itself. The job file and "
+                 "the stored body are kept: create(job_file=...) on a client without that hook "
+                 "sends the same bytes again and reads the answer.")
+    elif status in _SEND_LATER and outcome.reason not in _GONE_CODES:
         again = ("sending the same body again now would not help, and the SDK does not seal "
                  "again by itself. The job file and the stored body are kept: once that is put "
                  "right, create(job_file=...) sends the same bytes again.")
@@ -1163,8 +1187,9 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
                 status_code=404)
         if job.state == "accepted":
             return SealedBatchReadError(
-                "the gateway says it has no such batch, although the job file holds proof, "
-                "signed by the epoch, that the batch was accepted", reason="not_found",
+                "the gateway says it has no such batch. The job file holds proof, signed by the "
+                "epoch, that the batch was accepted: storage may have removed it since",
+                reason="not_found",
                 outcome="not_found", status_code=404, proof_of_acceptance=True)
         return SealedBatchReadError(
             "the gateway says it has no such batch. A 404 is not signed and proves nothing: "
@@ -1190,12 +1215,11 @@ def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
             raise _gone(reply, job)
         wait = _pause_for(_retry_after(reply), pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if clock() + wait > deadline:
+        if not (yield from _paused_within(clock, deadline, wait)):
             raise SealedBatchReadError(
                 f"the read gave no usable answer in the time allowed: {_describe(reply)}",
                 reason="unavailable", outcome="unavailable",
                 status_code=reply.status if isinstance(reply, HttpAnswer) else None)
-        yield Pause(wait)
 
 
 @dataclass
@@ -1363,7 +1387,9 @@ def wait(
     seconds: float,
     history: ReplacementHistory | None = None,
 ) -> Flow[Status]:
-    """``refresh`` until the job has ended, with the pauses the server suggests."""
+    """``refresh`` until the job has ended, with the pauses the server
+    suggests (``_pause_for``). The first read is always made; none starts
+    after the time allowed is over."""
     deadline = ctx.clock() + seconds
     pause = _WAIT_FIRST_PAUSE
     if history is None:
@@ -1380,7 +1406,7 @@ def wait(
             return status
         delay = _pause_for(status.retry_after, pause)
         pause = min(pause * 1.5, _WAIT_LAST_PAUSE)
-        if ctx.clock() + delay > deadline:
+        if not (yield from _paused_within(ctx.clock, deadline, delay)):
             timeout_exc = SealedBatchReadError(
                 f"the job had not ended when the time allowed was over (its status was "
                 f"{named_status(status.status)}, as the gateway said it; not signed)",
@@ -1388,7 +1414,6 @@ def wait(
             if status.replaced is not None:
                 timeout_exc = _with_replaced(timeout_exc, status.replaced, status.state)
             raise timeout_exc
-        yield Pause(delay)
 
 
 @dataclass(frozen=True)
@@ -1525,11 +1550,10 @@ def delete(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[N
                                            status_code=reply.status)
         wait = _pause_for(_retry_after(reply), pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if ctx.clock() + wait > deadline:
+        if not (yield from _paused_within(ctx.clock, deadline, wait)):
             raise SealedBatchReadError(
                 f"the delete gave no usable answer in the time allowed: {_describe(reply)}",
                 reason="unavailable", outcome="unavailable")
-        yield Pause(wait)
 
 
 def unsealed_body(*, endpoint: str, model: str, requests: Iterable[Mapping[str, object]],

@@ -10,24 +10,31 @@
   key's epoch signed for it. `refresh` checks a receipt the job file does not
   hold yet and, once the job has ended, the signed summary; a running job's
   status and counts are the gateway's word, unchecked. `wait` ends on a summary
-  that verifies. `results` yields nothing until the summary and the whole set
-  of answers have passed their checks. In the preview, a finished sealed batch
-  is served for 28 days after its signed summary's `ended_at` and then answered
-  `410 batch_expired`, a sealed create with `pool` is refused
-  (`sealed_pool_unavailable`), as is one for a model that calls several others
-  for each request (`sealed_model_unavailable`), and `partial_results` (whose
-  read is made when it is first iterated) and `delete` both raise
-  `SealedBatchReadError`. After
-  `410 sealing_key_lost` the errors say how to ask for a refund. A create whose outcome is not known is sent
-  again byte for byte, always with the API key the call began with; the SDK
-  never seals the same requests twice by itself. `replaces=` names only a job
-  not known to be accepted, checked again before publishing or sending the new job.
+  that verifies, and returns that status. `results` yields nothing until the
+  summary and the whole set of answers have passed their checks. In the
+  preview, a finished sealed batch is served for 28 days after its signed
+  summary's `ended_at`. From then on a read is answered `410 batch_expired`
+  while the gateway still has the summary, and nothing is promised once it has
+  not. A sealed create with `pool` is refused (`sealed_pool_unavailable`), as
+  is one for a model that calls several others for each request
+  (`sealed_model_unavailable`). `partial_results` and `delete` are kept for
+  compatibility and raise: the preview serves complete results only and has no
+  owner deletion. After `410 sealing_key_lost` the errors say how to ask for a
+  refund. A create whose outcome is not known is sent again byte for byte,
+  always with the API key the call began with; the SDK never seals the same
+  requests twice by itself. No attempt starts once the call's `timeout` is
+  over. `replaces=` names only a job not known to be accepted, checked again
+  before publishing or sending the new job.
   `create_unsealed`, `retrieve_unsealed` and `delete_unsealed` keep today's
   unsealed batches.
-- Sealed transport errors omit the original request, response and exception.
-  An unreadable response leaves the outcome unknown. A verified validation
-  error can include private details from the decrypted rejection message.
-  On a 404, `proof_of_acceptance` reports whether the signed receipt is saved.
+- The errors of sealed batches are a family of their own (`SealedBatchError`),
+  not `TrustedRouterError`. Sealed transport errors omit the original request,
+  response and exception. An unreadable response leaves the outcome unknown;
+  when a response hook of the caller's HTTP client raises for a status before
+  the answer is read, the SDK goes by that status and says so. A verified
+  validation error can include private details from the decrypted rejection
+  message. On a 404, `proof_of_acceptance` reports whether the signed receipt
+  is saved.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`
@@ -42,7 +49,7 @@
   against that host's own bundle, under a Sigstore root from sigstore-python's
   TUF update, which is due 12 hours after a refresh that succeeded or 10 minutes
   after one that failed and runs at the next check (the packaged root until a
-  refresh succeeds). It prepares the body file, the randomness and the result
+  refresh succeeds). It prepares the body file, the seal ID and the result
   key before the key's `GET`; once the checks pass, it checks the token's and
   the list's times, the newest list (the newest of those the check kept that is
   within its times then), the Sigstore root and the seal window again at a
@@ -63,10 +70,11 @@
 - The shared sealed batch test vectors of the gateway repository are copied into
   `tests/fixtures/sealed-batches/` by `scripts/sync_sealed_vectors.py` from a
   commit of the gateway repository (never its working tree), and the check fails
-  when the copy is stale. Every case of every set is run, the command-line
-  tool's `create --dry-run` and `results` cases through the library's own
-  calls, except the accumulated ML-KEM-768 vector; the deletion markers and the
-  other objects only the gateway stores are named, not run. A CI job runs the
+  when the copy is stale. Every case of every set is run except the accumulated
+  ML-KEM-768 vector; the deletion markers and the other objects only the gateway
+  stores are named, not run. The command-line tool has no `create --dry-run` or
+  `results` command yet: the library's own calls run those cases, and what the
+  commands print and answer is still to be tested. A CI job runs the
   sealed tests with cryptography 50.0.2, which checks the X-Wing cases of every
   vector file the tests run. Another runs the sealing-key checker's tests on
   Linux, macOS and Windows.

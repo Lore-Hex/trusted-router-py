@@ -4,7 +4,13 @@ Every error carries ``reason``, a short stable word for the rule or the
 answer that stopped the call, and a message in plain words. Neither ever
 holds key material, a request or an answer: a result key's seed, a shared
 secret and an opened answer stay out of every error, as they stay out of
-every log line.
+every log line. One error holds private text of another kind:
+``SealedRequestRejectedError`` carries the rule and the message that the
+gateway sealed to this client about a request that is not valid, and they can
+quote from that request (its ``custom_id``, for one).
+
+The errors of this module are a family of their own, under
+``SealedBatchError``. They are not ``TrustedRouterError``.
 """
 
 from __future__ import annotations
@@ -171,8 +177,8 @@ class SealedBatchReadError(SealedBatchError):
     ``outcome`` is one of ``deleted``, ``expired``, ``key_lost``,
     ``not_found``, ``not_finished``, ``not_deleted``, ``format_old``,
     ``unavailable``, ``timeout`` and ``stopped``. ``proof_of_acceptance`` is
-    true on a 404 when the job file holds the epoch's signed receipt,
-    so a ``not_found`` contradicts what the client can prove. ``replaced``
+    true on a 404 when the job file holds the epoch's signed receipt: the
+    batch was accepted, and storage may have removed it since. ``replaced``
     is, for a job made by sealing again, what a read found of the job it
     replaces.
     """

@@ -2027,6 +2027,11 @@ async def test_the_key_get_carries_none_of_the_clients_query_parameters(
     assert (await created_by(driver, key, jobs / "a.sealed.json")).state == "accepted"
     gets = [request for request in key.api.seen if request.url.path == "/sealing-key"]
     assert [str(request.url) for request in gets] == [f"{ROOT}/sealing-key"]
+    # The batch route's own requests keep them, as every other call of the SDK
+    # does: what is held to the call is the route and the API key.
+    posts = [request for request in key.api.seen if request.method == "POST"]
+    assert [str(request.url) for request in posts] == [
+        f"{ROOT}/api/beta/batches?marker={MARKER}"]
 
 
 def gzip_of_size(data: bytes, size: int) -> bytes:

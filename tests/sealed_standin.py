@@ -216,6 +216,7 @@ class StandIn:
         self.epochs = {name: epoch(name) for name in EPOCHS}
         self.current = self.epochs["epoch"]
         self.envelope = b'{"document":"stand-in"}'
+        self.envelope_status = 200
         self.jobs: dict[str, Job] = {}
         self.seen: list[httpx.Request] = []
         self.create_answers: list[Answer] = []
@@ -445,7 +446,7 @@ class StandIn:
         path = request.url.path
         if request.method == "GET" and path == "/sealing-key":
             assert "authorization" not in request.headers
-            return httpx.Response(200, content=self.envelope)
+            return httpx.Response(self.envelope_status, content=self.envelope)
         if request.method == "POST" and path == "/api/beta/batches":
             if self.on_create is not None:
                 self.on_create(request)
