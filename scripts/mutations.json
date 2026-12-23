@@ -1142,6 +1142,13 @@
     "test": "tests/test_sealed_batches.py::test_a_client_that_sends_again_by_itself_is_promised_nothing[async]"
   },
   {
+    "name": "sealed-stored-body-says-that-it-was-sent",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "This body may have been sent before, without an \"\n",
+    "after": "This body was sent before, without an \"\n",
+    "test": "tests/test_sealed_batches.py::test_a_stored_body_that_an_instance_does_not_take_may_have_been_sent[async]"
+  },
+  {
     "name": "sealed-hook-body-that-was-read",
     "file": "src/trustedrouter/batches.py",
     "before": "    try:\n        return _answer(response)\n    except httpx.ResponseNotRead:\n",

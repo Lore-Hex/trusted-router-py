@@ -514,7 +514,9 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 
 This preview covers managed chat completions. Sealed Pool jobs are outside
 the preview. While the gateway does not take sealed batches from your account,
-`create` says so (`SealedBatchesNotTakenError`).
+`create` says so: `SealedBatchesNotTakenError` on the first attempt of the call
+that seals the body, and `SealedCreateUncertainError` on any later attempt and
+for a stored body, which another instance may have taken before.
 
 Every batch says how it is protected, in its `sealed` field:
 
@@ -790,7 +792,7 @@ new body: that sending created nothing. Keep the job file all the same when anyt
 else may have sent the body (another call with the job file, or a hook or a transport
 that sends a request again): a batch that another instance took is read with that
 file. When another call has recorded meanwhile that the batch was accepted, `create`
-returns it. To a stored body, or after an attempt whose answer was lost, the same
+returns it. To a stored body, or to any later attempt of the call, the same
 answer says only that one instance does not take them, so `create` reports
 `SealedCreateUncertainError`. Both errors leave the two files as they are. The
 gateway's first release of sealed batches takes no sealed create with `pool=`: it

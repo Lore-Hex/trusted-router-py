@@ -64,9 +64,10 @@
   an async create returns only once its worker thread has. It refuses to seal
   (`SealingKeyError`) unless every check passes. Sending a stored body again
   does not fetch or check the key again. Until the gateway accepts sealed
-  creates, it answers one as an unknown field (`SealedBatchesNotTakenError` on
-  a body's first sending; after an attempt whose answer was lost,
-  `SealedCreateUncertainError`, since another instance may have taken it).
+  creates, it answers one as an unknown field: `SealedBatchesNotTakenError` on
+  the first attempt of the call that sealed the body, and
+  `SealedCreateUncertainError` on any later attempt and for a stored body, since
+  an earlier sending may have reached an instance that took it.
 - The job file and the sealed body are written readable by their owner only
   (mode 0600) on Linux and macOS. Windows does not keep that mode: keep them in
   a folder only you can read.

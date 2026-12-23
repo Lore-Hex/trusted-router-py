@@ -3750,6 +3750,36 @@ async def test_a_create_whose_key_changes_before_its_first_send_sends_nothing(
 
 
 @pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_stored_body_that_an_instance_does_not_take_may_have_been_sent(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    # The call that sealed the body stopped before it sent it. The next one
+    # cannot know that: the two files say only that nothing settled it.
+    path = tmp_path / "a.sealed.json"
+    sealing = with_hooks(world, "sync")
+
+    def requests() -> Iterator[dict[str, Any]]:
+        sealing.api_key = ROTATED
+        yield from REQUESTS
+
+    with pytest.raises(SealedCreateError) as stopped:
+        sealing.batches.create(endpoint=ENDPOINT, model=MODEL, requests=requests(), job_file=path)
+    assert stopped.value.reason == "api_key_changed" and world.posts() == []
+    files = path.read_bytes(), body_path(path).read_bytes()
+    world.standin.create_answers.append(unknown_field_seal)
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        made = with_hooks(world, driver).batches.create(job_file=path)
+        await made if driver == "async" else made
+    assert (caught.value.reason, caught.value.outcome, caught.value.status_code) == (
+        "sealed_batches_not_taken", "uncertain", 400)
+    message = str(caught.value)
+    assert "This body may have been sent before" in message and "may exist" in message
+    assert "nothing" not in message and "can be removed" not in message
+    assert world.posts() == [files[1]]
+    assert (path.read_bytes(), body_path(path).read_bytes()) == files
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
 async def test_a_create_whose_key_changes_between_attempts_sends_no_more(
     world: World, tmp_path: Path, driver: str
 ) -> None:

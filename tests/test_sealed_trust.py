@@ -237,7 +237,9 @@ def test_the_binding_is_appendix_a_canonical_of_the_document() -> None:
     "raw,reason",
     [
         (b"[]", "invalid_envelope"),
-        (b"x" * (trust.MAX_ENVELOPE_BYTES + 1), "invalid_envelope"),
+        # Named: pytest puts a test's id into the environment, and Windows takes
+        # no variable of more than 32,767 characters.
+        pytest.param(b"x" * (trust.MAX_ENVELOPE_BYTES + 1), "invalid_envelope", id="too-large"),
         (json.dumps({"document": "AA==", "att": "a.b.c"}).encode(), "invalid_envelope"),
         (
             json.dumps({"document": "AA==", "att": "a.b.c", "att_kind": "other"}).encode(),
