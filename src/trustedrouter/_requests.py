@@ -53,6 +53,11 @@ to the caller's own traffic on a shared client and are left strictly alone.
 """
 
 _CREATE_OWNER = "trustedrouter_create_owner"
+_ATTEMPT = "trustedrouter_attempt"
+"""``Request.extensions`` key under which one attempt of a sealed batch call
+carries a mark of its own, by which an error about its answer is known from
+one about any other request."""
+
 _CREDENTIAL_FREE_MARKER = "trustedrouter_credential_free"
 _CREDENTIAL_HEADERS = frozenset(
     {

@@ -1658,15 +1658,18 @@ def test_the_library_reads_the_results_cases(case: dict[str, Any], tmp_path: Pat
         "count": status.summary.count, "written": len(results)}
 
 
-@pytest.mark.parametrize("args", [DRY_RUNS[0]["args"], RESULTS["args"]], ids=lambda a: a[1])
+@pytest.mark.parametrize(("args", "there"), [
+    (DRY_RUNS[0]["args"], False), (RESULTS["args"], False), (["batch", "verify"], True),
+], ids=lambda value: value[1] if isinstance(value, list) else "")
 def test_the_tools_pending_commands_are_not_there(
-    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str]
+    args: list[str], there: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # A command that the tool has prints its help, whatever else it asks for.
     # Once this fails, the tool has the command: run its cases through the tool
     # and take its set off COMMANDS_PENDING.
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit) as refused:
-        cli.main(list(args))
-    assert refused.value.code == 2 and capsys.readouterr().out == ""
-    assert list(tmp_path.iterdir()) == []
+    with pytest.raises(SystemExit) as ended:
+        cli.main([*args[:2], "--help"])
+    told = capsys.readouterr()
+    assert (ended.value.code == 0) is there and bool(told.out) is there
+    if not there:
+        assert ended.value.code == 2 and f"batch {args[1]}" not in told.err

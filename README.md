@@ -238,9 +238,12 @@ deployment, a test server, a regional pin — is never rewritten. Pass
 
 Every HTTP failure raises a typed subclass of `TrustedRouterError` so callers
 can discriminate without inspecting status codes. The sealed batch calls are
-the exception: their errors are a family of their own, `SealedBatchError` in
-`trustedrouter.batches`, which `except TrustedRouterError` does not catch (see
-[Managed encrypted batches](#managed-encrypted-batches-preview)).
+the exception: what goes wrong with a batch raises an error of a family of its
+own, `SealedBatchError` in `trustedrouter.batches`, which `except
+TrustedRouterError` does not catch (see
+[Managed encrypted batches](#managed-encrypted-batches-preview)). Neither family
+holds `AttestationVerificationError`: a call for a model that needs an
+image-pinned `gateway_policy` raises it when the client has none, sealed or not.
 
 ```python
 import logging
@@ -283,6 +286,10 @@ Disable with `max_retries=0`:
 ```python
 client = TrustedRouter(api_key="...", max_retries=0)   # raise immediately on transient
 ```
+
+The sealed batch calls do not follow these settings: they send again by rules
+of their own, within the `timeout` of the call (see
+[Managed encrypted batches](#managed-encrypted-batches-preview)).
 
 Typed inference and control-plane mutation helpers mint one idempotency key at
 the logical call boundary and reuse it unchanged for every retry. The generic
@@ -574,17 +581,23 @@ What each call checks before it returns anything:
   Neither says that the sealing key was lost; only `outcome == "key_lost"` does.
 
 A create whose outcome is not known (no answer, an answer that cannot be
-read, a `5xx`, an unknown key) is sent again, the same bytes, until `timeout`
-seconds are over; the SDK never seals the same requests a second time by
-itself. A sealed call's `timeout` bounds when an attempt may start: the first
-is always made, and none starts once that time is over. It does not cut short
-an attempt under way, which has your HTTP client's own timeouts. One more read
+read, a `429` or `5xx`, an unknown key) is sent again, the same bytes, while
+another attempt fits in `timeout` seconds; the SDK never seals the same requests
+a second time by itself. A sealed call's `timeout` bounds when an attempt may
+start: the first is always made, and none starts once that time is over. It does
+not cut short an attempt under way, which has your HTTP client's own timeouts.
+A call that has to wait longer for its next attempt than the time left ends at
+once, before its time is over, and says that no further attempt fits. The time
+runs on a clock that setting the machine's time of day does not move. One more read
 can follow the last answer: after a signed refusal, to look for proof that the
 batch was accepted all the same, and for a job made with `replaces=`, to look
 at the job it replaces. A create's time starts when the body is first sent; the
 checks of the sealing key come before that, with limits of their own (below).
-Between attempts the SDK pauses for as long as the gateway's `Retry-After`
-asks, but for at most 60 seconds at a time.
+Between attempts the SDK makes pauses of its own, which grow to 30 seconds (to
+60 between the reads of `wait()`). A `Retry-After` on a `429`, a `5xx` or a
+running job's read makes a pause longer when it asks for more, up to 60 seconds;
+the hint of any other answer is not used. The client's `max_retries` does not
+count these attempts.
 
 Every attempt goes with the API key the call began with, the one the
 batch's owner is hashed from: if the client's key changes during the call,
@@ -608,11 +621,15 @@ message for the rejected request. Treat these details as private. HTTP
 and parser errors omit the original exception, request and response.
 
 A response hook on your HTTP client that raises for a status
-(`response.raise_for_status()`) runs before the SDK can read the answer. The
-SDK then goes by the status alone, and its error says so. The gateway's own
-reason, such as a refused request, a lost sealing key or a closed read window,
-is in the body and is not known. Leave such a hook off the client that you use
-for sealed batches.
+(`response.raise_for_status()`) runs before the SDK can read the answer. Unless
+the answer's body was there already, the SDK then goes by the status alone. The
+gateway's own reason, such as a refused request, a lost sealing key or a closed
+read window, is in the body and is not known; where it would have decided what
+the error says, the error says that the body could not be read. After such an
+error from `create`, the same bytes can be sent from the job file by a client
+without the hook. An error that a hook raises about another request than the
+SDK's own counts as no answer. Leave such hooks off the client that you use for
+sealed batches.
 
 What a read is answered depends on the gateway, and the SDK reports each
 answer as it comes. While the gateway keeps a finished batch, `results()`
@@ -620,7 +637,7 @@ checks and opens its answers. `410 batch_expired` says that the gateway no
 longer serves them (`SealedBatchReadError` with `outcome == "expired"`), and
 `410 batch_deleted` that they were deleted (`"deleted"`). A `404` says that
 the gateway has no such batch, as a read is answered once storage has removed
-it (`"not_found"`). On a 404, `proof_of_acceptance` is true when the file
+it (`"not_found"`). On a read's 404, `proof_of_acceptance` is true when the file
 still holds the epoch's signed receipt. A verified summary or answer can
 also establish acceptance. The file records that state without saving the
 summary or answer. A 404 does not undo acceptance.
@@ -722,8 +739,10 @@ your client's default query parameters, and only its own Accept-Encoding.
 A create's `POST` is looked at once more right before it is sent, after your
 client's own authentication and the request hooks it had when the SDK was
 given it: it goes out only to the batch route's scheme, host, port and path,
-with the one API key of the call. Your client's default query parameters stay
-on it, as on any other call of the SDK.
+with the one API key of the call. When your own HTTP client sends it, that
+client's default query parameters stay on it, as on any other call of the SDK. A
+client with a `gateway_policy` sends its batch requests on the SDK's own verified
+connection instead, where none of your HTTP client's defaults or hooks apply.
 What the HTTP libraries log is yours to set: httpx, for one, logs each
 request's method and URL at the INFO level of the `httpx` logger.
 

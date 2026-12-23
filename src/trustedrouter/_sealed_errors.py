@@ -10,7 +10,11 @@ gateway sealed to this client about a request that is not valid, and they can
 quote from that request (its ``custom_id``, for one).
 
 The errors of this module are a family of their own, under
-``SealedBatchError``. They are not ``TrustedRouterError``.
+``SealedBatchError``. They are not ``TrustedRouterError``. A sealed call can
+also raise what is not about the batch: ``AttestationVerificationError`` for a
+model that needs an image-pinned gateway policy when the client has none,
+``ValueError`` for arguments that do not go together, and ``OSError`` for a
+file that cannot be written.
 """
 
 from __future__ import annotations
@@ -19,7 +23,8 @@ from pathlib import Path
 
 
 class SealedBatchError(Exception):
-    """Base of every error the sealed batch client raises."""
+    """Base of the errors about a sealed batch, its key and its files (see
+    the module for what else a sealed call can raise)."""
 
     def __init__(self, message: str, *, reason: str) -> None:
         super().__init__(message)
@@ -91,8 +96,9 @@ class SealedCreateError(SealedBatchError):
     signature), ``unchecked`` (the gateway said a request was not valid but
     its answer could not be checked), ``not_taken`` (the gateway does not
     take sealed batches yet), ``gone`` (a 410 response, see ``reason``) or
-    ``stopped`` (any other answer after which sending again would not
-    help). ``job_file`` is where the job is kept; it stays.
+    ``stopped`` (any other answer after which the SDK does not send again;
+    the message says whether the same bytes can go later, once something is
+    put right). ``job_file`` is where the job is kept; it stays.
     """
 
     def __init__(
@@ -177,8 +183,8 @@ class SealedBatchReadError(SealedBatchError):
     ``outcome`` is one of ``deleted``, ``expired``, ``key_lost``,
     ``not_found``, ``not_finished``, ``not_deleted``, ``format_old``,
     ``unavailable``, ``timeout`` and ``stopped``. ``proof_of_acceptance`` is
-    true on a 404 when the job file holds the epoch's signed receipt: the
-    batch was accepted, and storage may have removed it since. ``replaced``
+    true on a read's 404 when the job file holds the epoch's signed receipt:
+    the batch was accepted, and storage may have removed it since. ``replaced``
     is, for a job made by sealing again, what a read found of the job it
     replaces.
     """

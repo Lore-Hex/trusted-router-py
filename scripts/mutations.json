@@ -864,49 +864,49 @@
   {
     "name": "sealed-uncertain-time",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    if clock() + seconds > deadline:\n        return False\n",
+    "before": "    if ctx.elapsed() + seconds > deadline:\n        return False\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_the_codes_a_create_meets_during_the_rollout_are_named[sync]"
   },
   {
     "name": "sealed-pause-that-ended-late",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    yield Pause(seconds)\n    return clock() <= deadline\n",
+    "before": "    yield Pause(seconds)\n    return ctx.elapsed() <= deadline\n",
     "after": "    yield Pause(seconds)\n    return True\n",
     "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
   },
   {
     "name": "sealed-late-pause-create",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not (yield from _paused_within(ctx.clock, deadline, wait)):\n            raise SealedCreateUncertainError(",
+    "before": "        if not (yield from _paused_within(ctx, deadline, wait)):\n            raise SealedCreateUncertainError(",
     "after": "        yield Pause(wait)\n        if False:\n            raise SealedCreateUncertainError(",
     "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
   },
   {
     "name": "sealed-late-pause-read",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not (yield from _paused_within(clock, deadline, wait)):\n",
-    "after": "        yield Pause(wait)\n        if False:\n",
+    "before": "        if not (yield from _paused_within(ctx, deadline, wait)):\n            raise SealedBatchReadError(\n                f\"the read gave",
+    "after": "        yield Pause(wait)\n        if False:\n            raise SealedBatchReadError(\n                f\"the read gave",
     "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
   },
   {
     "name": "sealed-late-pause-wait",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not (yield from _paused_within(ctx.clock, deadline, delay)):\n",
-    "after": "        yield Pause(delay)\n        if ctx.clock() > deadline + 60:\n",
+    "before": "        in_time = yield from _paused_within(ctx, deadline, delay)\n        if in_time:\n            # The file is opened again for each read, and that takes time too.\n            job, view = _opened(path, batch_id)\n            in_time = ctx.elapsed() <= deadline\n",
+    "after": "        yield Pause(delay)\n        job, view = _opened(path, batch_id)\n        in_time = ctx.elapsed() <= deadline + 60\n",
     "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
   },
   {
     "name": "sealed-late-pause-delete",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "        if not (yield from _paused_within(ctx.clock, deadline, wait)):\n            raise SealedBatchReadError(",
-    "after": "        yield Pause(wait)\n        if False:\n            raise SealedBatchReadError(",
+    "before": "        if not (yield from _paused_within(ctx, deadline, wait)):\n            raise SealedBatchReadError(\n                f\"the delete gave",
+    "after": "        yield Pause(wait)\n        if False:\n            raise SealedBatchReadError(\n                f\"the delete gave",
     "test": "tests/test_sealed_batches.py::test_no_attempt_starts_after_a_pause_that_ended_late[sync]"
   },
   {
     "name": "sealed-hook-answer-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc)\n",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc, attempt)\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-unread]",
     "expected_count": 2,
@@ -915,7 +915,7 @@
   {
     "name": "sealed-hook-answer-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc)\n",
+    "before": "        except httpx.HTTPStatusError as exc:\n            return _answer_behind(exc, attempt)\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-unread]",
     "expected_count": 2,
@@ -924,7 +924,7 @@
   {
     "name": "sealed-hook-key-status-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "    except httpx.HTTPStatusError as exc:\n        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b\"\", body_read=False)\n",
+    "before": "    except httpx.HTTPStatusError as exc:\n        return _key_answer_behind(exc, attempt)\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
     "expected_count": 2,
@@ -933,11 +933,141 @@
   {
     "name": "sealed-hook-key-status-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "    except httpx.HTTPStatusError as exc:\n        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b\"\", body_read=False)\n",
+    "before": "    except httpx.HTTPStatusError as exc:\n        return _key_answer_behind(exc, attempt)\n",
     "after": "",
     "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
     "expected_count": 2,
     "occurrence": 1
+  },
+  {
+    "name": "sealed-hook-status-of-another-request",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if response.is_success or any(mark is not attempt for mark in marks):\n",
+    "after": "    if response.is_success:\n",
+    "test": "tests/test_sealed_batches.py::test_the_status_of_another_request_is_no_answer[sync-response]"
+  },
+  {
+    "name": "sealed-hook-error-about-another-request",
+    "file": "src/trustedrouter/batches.py",
+    "before": "for request in (error.request, response.request)]\n",
+    "after": "for request in (response.request,)]\n",
+    "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[sync-another]"
+  },
+  {
+    "name": "sealed-hook-response-of-another-request",
+    "file": "src/trustedrouter/batches.py",
+    "before": "for request in (error.request, response.request)]\n",
+    "after": "for request in (error.request,)]\n",
+    "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[sync-answer]"
+  },
+  {
+    "name": "sealed-hook-error-without-a-request",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    except RuntimeError:  # httpx's word for an error or a response without its request\n",
+    "after": "    except ZeroDivisionError:\n",
+    "test": "tests/test_sealed_batches.py::test_an_error_that_is_not_all_about_this_request_is_no_answer[async-none]"
+  },
+  {
+    "name": "sealed-hook-raised-for-a-success",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    if response.is_success or any(mark is not attempt for mark in marks):\n",
+    "after": "    if any(mark is not attempt for mark in marks):\n",
+    "test": "tests/test_sealed_batches.py::test_an_error_raised_for_a_success_is_no_answer[sync-unread]"
+  },
+  {
+    "name": "sealed-attempt-mark-key-sync",
+    "file": "src/trustedrouter/batches.py",
+    "before": "extensions={_ATTEMPT: attempt})\n",
+    "after": "extensions={})\n",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[sync-read]",
+    "expected_count": 2,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-attempt-mark-key-async",
+    "file": "src/trustedrouter/batches.py",
+    "before": "extensions={_ATTEMPT: attempt})\n",
+    "after": "extensions={})\n",
+    "test": "tests/test_sealed_batches.py::test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_answer[async-read]",
+    "expected_count": 2,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-one-deadline-wait-opens",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            in_time = ctx.elapsed() <= deadline\n",
+    "after": "            in_time = True\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[sync]"
+  },
+  {
+    "name": "sealed-one-deadline-wait",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    after the time allowed is over, by one deadline for the whole call.\"\"\"\n    deadline = ctx.elapsed() + seconds\n    pause = _WAIT_FIRST_PAUSE\n    if history is None:\n        history = ReplacementHistory()\n    job, view = _opened(path, batch_id)\n",
+    "after": "    after the time allowed is over, by one deadline for the whole call.\"\"\"\n    pause = _WAIT_FIRST_PAUSE\n    if history is None:\n        history = ReplacementHistory()\n    job, view = _opened(path, batch_id)\n    deadline = ctx.elapsed() + seconds\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[async]"
+  },
+  {
+    "name": "sealed-one-deadline-refresh",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    of a job that has ended, checked.\"\"\"\n    deadline = ctx.elapsed() + seconds\n    job, view = _opened(path, batch_id)\n",
+    "after": "    of a job that has ended, checked.\"\"\"\n    job, view = _opened(path, batch_id)\n    deadline = ctx.elapsed() + seconds\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[sync]"
+  },
+  {
+    "name": "sealed-one-deadline-results",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    over the whole set. Nothing is opened here.\"\"\"\n    deadline = ctx.elapsed() + seconds\n    job, view = _opened(path, batch_id)\n",
+    "after": "    over the whole set. Nothing is opened here.\"\"\"\n    job, view = _opened(path, batch_id)\n    deadline = ctx.elapsed() + seconds\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[sync]"
+  },
+  {
+    "name": "sealed-one-deadline-partial",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    verified on its own. Not the whole job.\"\"\"\n    deadline = ctx.elapsed() + seconds\n    job, view = _opened(path, batch_id)\n",
+    "after": "    verified on its own. Not the whole job.\"\"\"\n    job, view = _opened(path, batch_id)\n    deadline = ctx.elapsed() + seconds\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[sync]"
+  },
+  {
+    "name": "sealed-one-deadline-delete",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"\"\"Deletes a finished job's answers on the gateway's side. The job file stays.\"\"\"\n    deadline = ctx.elapsed() + seconds\n    _, view = _opened(path, batch_id)\n",
+    "after": "    \"\"\"Deletes a finished job's answers on the gateway's side. The job file stays.\"\"\"\n    _, view = _opened(path, batch_id)\n    deadline = ctx.elapsed() + seconds\n",
+    "test": "tests/test_sealed_batches.py::test_one_deadline_holds_for_a_call_whatever_its_time_went_to[sync]"
+  },
+  {
+    "name": "sealed-budget-clock-before-a-pause",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if ctx.elapsed() + seconds > deadline:\n",
+    "after": "    if ctx.clock() + seconds > deadline:\n",
+    "test": "tests/test_sealed_batches.py::test_setting_the_time_of_day_moves_no_deadline[sync--6.0]"
+  },
+  {
+    "name": "sealed-budget-clock-after-a-pause",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    return ctx.elapsed() <= deadline\n",
+    "after": "    return ctx.clock() <= deadline\n",
+    "test": "tests/test_sealed_batches.py::test_setting_the_time_of_day_moves_no_deadline[sync--6.0]"
+  },
+  {
+    "name": "sealed-budget-clock-is-the-time-of-day",
+    "file": "src/trustedrouter/batches.py",
+    "before": "    return time.monotonic()\n",
+    "after": "    return time.time()\n",
+    "test": "tests/test_sealed_batches.py::test_the_client_reads_the_wall_clock_and_a_clock_that_nobody_sets"
+  },
+  {
+    "name": "sealed-budget-clock-of-a-client",
+    "file": "src/trustedrouter/batches.py",
+    "before": "clock=_clock, elapsed=_elapsed,",
+    "after": "clock=_clock, elapsed=_clock,",
+    "test": "tests/test_sealed_batches.py::test_setting_the_time_of_day_moves_no_deadline[async--6.0]"
+  },
+  {
+    "name": "sealed-hint-of-a-conflict",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        if code == \"sealing_key_unknown\" or code is None:\n            return _Outcome(\"uncertain\", code or \"conflict\", _describe(reply))\n",
+    "after": "        if code == \"sealing_key_unknown\" or code is None:\n            return _Outcome(\"uncertain\", code or \"conflict\", _describe(reply),\n                            retry_after=_retry_after(reply))\n",
+    "test": "tests/test_sealed_batches.py::test_the_clients_max_retries_does_not_count_a_sealed_calls_attempts"
   },
   {
     "name": "sealed-hook-body-that-was-read",
@@ -998,8 +1128,8 @@
   {
     "name": "sealed-files-before-send",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        # The body goes only when its job file did not get its name (another\n        # file took it, say). After an interrupt once the job file has its name,\n        # the two stay: they are a job that create(job_file=...) sends later.\n        if not _holds(job_file, encoded):\n            _remove_body(body_path, job, original)\n        raise\n    try:\n        body, info = _owned_body(body_path, job, digest.digest())\n    except FileNotFoundError:\n        raise SealedJobFileError(\"the body just sealed is gone\", reason=\"body_missing\",\n                                 path=body_path) from None\n    if not os.path.samestat(original, info):\n        raise SealedJobFileError(\"the body just sealed was replaced\", reason=\"body_changed\",\n                                 path=body_path)\n    if not _holds(job_file, encoded):\n        raise SealedJobFileError(\"the job file changed before the first send\",\n                                 reason=\"job_file_changed\", path=job_file)\n    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                            external=external, fresh=True))",
-    "after": "    body, _ = _owned_body(body_path, job, digest.digest())\n    result = yield from send(ctx, job_file, job, body, ctx.clock() + seconds,\n                             external=external, fresh=True)\n    write_new_file(job_file, encoded)\n    return result",
+    "before": "    try:\n        write_new_file(job_file, encoded)\n    except BaseException:\n        # The body goes only when its job file did not get its name (another\n        # file took it, say). After an interrupt once the job file has its name,\n        # the two stay: they are a job that create(job_file=...) sends later.\n        if not _holds(job_file, encoded):\n            _remove_body(body_path, job, original)\n        raise\n    try:\n        body, info = _owned_body(body_path, job, digest.digest())\n    except FileNotFoundError:\n        raise SealedJobFileError(\"the body just sealed is gone\", reason=\"body_missing\",\n                                 path=body_path) from None\n    if not os.path.samestat(original, info):\n        raise SealedJobFileError(\"the body just sealed was replaced\", reason=\"body_changed\",\n                                 path=body_path)\n    if not _holds(job_file, encoded):\n        raise SealedJobFileError(\"the job file changed before the first send\",\n                                 reason=\"job_file_changed\", path=job_file)\n    return (yield from send(ctx, job_file, job, body, ctx.elapsed() + seconds,\n                            external=external, fresh=True))",
+    "after": "    body, _ = _owned_body(body_path, job, digest.digest())\n    result = yield from send(ctx, job_file, job, body, ctx.elapsed() + seconds,\n                             external=external, fresh=True)\n    write_new_file(job_file, encoded)\n    return result",
     "test": "tests/test_sealed_batches.py::test_create_writes_the_job_and_its_body_before_it_sends"
   },
   {
@@ -1485,13 +1615,11 @@
     "test": "tests/test_sealed_batches.py::test_a_replacement_during_acceptance_is_never_removed[cleanup]"
   },
   {
-    "name": "sealed-opened-job-delete",
+    "name": "sealed-opened-job-id",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "    job = read_job_file(path, expected_id=batch_id)",
     "after": "    job = read_job_file(path)",
-    "test": "tests/test_sealed_batches.py::test_opened_handles_never_follow_a_different_job",
-    "expected_count": 4,
-    "occurrence": 3
+    "test": "tests/test_sealed_batches.py::test_opened_handles_never_follow_a_different_job"
   },
   {
     "name": "sealed-replaced-job-id",
@@ -2092,15 +2220,15 @@
   {
     "name": "sealed-key-get-codings-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True, headers=_KEY_HEADERS)\n",
-    "after": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True)\n",
+    "before": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True, headers=_KEY_HEADERS,\n",
+    "after": "        response = _credential_free_request(client, \"GET\", url, stream=True,\n                                            own_query_only=True,\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[sync]"
   },
   {
     "name": "sealed-key-get-codings-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True, headers=_KEY_HEADERS)\n",
-    "after": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True)\n",
+    "before": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True, headers=_KEY_HEADERS,\n",
+    "after": "        response = await _acredential_free_request(client, \"GET\", url, stream=True,\n                                                   own_query_only=True,\n",
     "test": "tests/test_sealed_checker.py::test_the_key_get_asks_only_for_the_codings_check_1_reads[async]"
   },
   {
@@ -2253,8 +2381,8 @@
   {
     "name": "sealed-key-get-own-query-sync",
     "file": "src/trustedrouter/batches.py",
-    "before": "own_query_only=True, headers=_KEY_HEADERS)",
-    "after": "headers=_KEY_HEADERS)",
+    "before": "own_query_only=True, headers=_KEY_HEADERS,",
+    "after": "headers=_KEY_HEADERS,",
     "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[sync]",
     "expected_count": 2,
     "occurrence": 0
@@ -2262,8 +2390,8 @@
   {
     "name": "sealed-key-get-own-query-async",
     "file": "src/trustedrouter/batches.py",
-    "before": "own_query_only=True, headers=_KEY_HEADERS)",
-    "after": "headers=_KEY_HEADERS)",
+    "before": "own_query_only=True, headers=_KEY_HEADERS,",
+    "after": "headers=_KEY_HEADERS,",
     "test": "tests/test_sealed_checker.py::test_the_key_get_carries_none_of_the_clients_query_parameters[async]",
     "expected_count": 2,
     "occurrence": 1
@@ -2317,8 +2445,8 @@
   {
     "name": "sealed-engine-unknown-status-timeout",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "f\"{named_status(status.status)}, as the gateway said it; not signed)\"",
-    "after": "f\"{status.status}, as the gateway said it; not signed)\"",
+    "before": "f\"status was {named_status(status.status)}, as the gateway said it; not signed)\"",
+    "after": "f\"status was {status.status}, as the gateway said it; not signed)\"",
     "test": "tests/test_sealed_batches.py::test_a_code_or_status_the_sdk_does_not_name_reaches_no_error"
   },
   {

@@ -196,11 +196,15 @@ class Context:
     client's API key as the call found it when it began, taken once: a
     create hashes it into the owner and sends with it, every attempt.
     ``api_key_now`` reads the client's key as it is now, for a create to see
-    that it is still the same before each send. ``repr`` leaves both out."""
+    that it is still the same before each send. ``repr`` leaves both out.
+    ``clock`` is the time of day, for the dates of the evidence; ``elapsed``
+    is the clock that a call's time is counted on, which setting the time of
+    day does not move."""
 
     api_key: str | None = field(repr=False)
     checker: SealingKeyChecker
     clock: Callable[[], float]
+    elapsed: Callable[[], float]
     api_key_now: Callable[[], str | None] | None = field(default=None, repr=False)
 
 
@@ -293,16 +297,16 @@ def _pause_for(hint: float | None, pause: float) -> float:
     return pause if hint is None else max(pause, hint)
 
 
-def _paused_within(clock: Callable[[], float], deadline: float, seconds: float) -> Flow[bool]:
+def _paused_within(ctx: Context, deadline: float, seconds: float) -> Flow[bool]:
     """Pauses before another request, and says whether that request may still
-    be made. It makes no pause that would end after ``deadline``, and it looks
-    at the clock again after the pause: one can end late (an event loop that
-    was busy, a machine that slept), and no request starts after the
-    deadline."""
-    if clock() + seconds > deadline:
+    be made. It makes no pause that would end after ``deadline`` (on
+    ``ctx.elapsed``), and it looks at the clock again after the pause: one can
+    end late (an event loop that was busy, say), and no request starts after
+    the deadline."""
+    if ctx.elapsed() + seconds > deadline:
         return False
     yield Pause(seconds)
-    return clock() <= deadline
+    return ctx.elapsed() <= deadline
 
 
 # --- the job as the client holds it ---------------------------------------------------------------
@@ -737,7 +741,7 @@ def create(ctx: Context, *, endpoint: str, model: str,
     if not _holds(job_file, encoded):
         raise SealedJobFileError("the job file changed before the first send",
                                  reason="job_file_changed", path=job_file)
-    return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
+    return (yield from send(ctx, job_file, job, body, ctx.elapsed() + seconds,
                             external=external, fresh=True))
 
 
@@ -797,7 +801,7 @@ def resend(ctx: Context, *, job_file: Path, seconds: float,
         except FileNotFoundError:
             pass
         else:
-            return (yield from send(ctx, job_file, job, body, ctx.clock() + seconds,
+            return (yield from send(ctx, job_file, job, body, ctx.elapsed() + seconds,
                                     external=external, fresh=False))
     found = yield from _create_evidence(ctx, job_file, view_of(job), body_missing=True)
     if found is not None:
@@ -968,10 +972,10 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
             raise _stopped(outcome, reply, path)
         wait = _pause_for(outcome.retry_after, pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if not (yield from _paused_within(ctx.clock, deadline, wait)):
+        if not (yield from _paused_within(ctx, deadline, wait)):
             raise SealedCreateUncertainError(
                 f"the outcome of the create is not known: the last answer was {outcome.detail}, "
-                f"and the time allowed is over. {_MAY_EXIST}",
+                f"and no further attempt fits in the time allowed. {_MAY_EXIST}",
                 reason=outcome.reason, outcome="uncertain", job_file=path,
                 status_code=reply.status if isinstance(reply, HttpAnswer) else None)
 
@@ -1200,12 +1204,12 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
                                 status_code=reply.status)
 
 
-def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
-                    clock: Callable[[], float], *, partial: bool = False
-                    ) -> Flow[tuple[HttpAnswer, object]]:
+def _read_answering(ctx: Context, view: checks.BatchView, job: JobFile, deadline: float, *,
+                    partial: bool = False) -> Flow[tuple[HttpAnswer, object]]:
     """One read of the batch, read again on ``503 batch_format_newer`` or
-    ``503 sealing_key_unavailable`` (another instance answers better), within
-    the time allowed. Anything but a 200 ends it with an error."""
+    ``503 sealing_key_unavailable`` (another instance answers better) while
+    the next read would start by ``deadline``. The first one is made in any
+    case. Anything but a 200 ends it with an error."""
     pause = _FIRST_PAUSE
     while True:
         reply = yield from _read(view, partial=partial)
@@ -1215,9 +1219,10 @@ def _read_answering(view: checks.BatchView, job: JobFile, deadline: float,
             raise _gone(reply, job)
         wait = _pause_for(_retry_after(reply), pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if not (yield from _paused_within(clock, deadline, wait)):
+        if not (yield from _paused_within(ctx, deadline, wait)):
             raise SealedBatchReadError(
-                f"the read gave no usable answer in the time allowed: {_describe(reply)}",
+                f"the read gave no usable answer, and no further one fits in the time allowed: "
+                f"{_describe(reply)}",
                 reason="unavailable", outcome="unavailable",
                 status_code=reply.status if isinstance(reply, HttpAnswer) else None)
 
@@ -1242,15 +1247,27 @@ def refresh(
     """Reads the job with its two headers: status and counts of a running job
     (and its receipt, checked, when the job file holds none yet); the summary
     of a job that has ended, checked."""
+    deadline = ctx.elapsed() + seconds
+    job, view = _opened(path, batch_id)
+    return (yield from _refreshed(ctx, path, job, view, deadline, history))
+
+
+def _opened(path: Path, batch_id: str) -> tuple[JobFile, checks.BatchView]:
+    """The job file, and what a read of its batch needs of it."""
     job = read_job_file(path, expected_id=batch_id)
-    view = view_of(job)
+    return job, view_of(job)
+
+
+def _refreshed(ctx: Context, path: Path, job: JobFile, view: checks.BatchView, deadline: float,
+               history: ReplacementHistory | None) -> Flow[Status]:
+    """``refresh`` once the job file is open: the first read starts at once."""
     if history is None:
         history = ReplacementHistory()
     if history.original is None:
         history.original = job.replaces
     replaces = history.original
     try:
-        reply, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
+        reply, document = yield from _read_answering(ctx, view, job, deadline)
     except SealedBatchReadError as exc:
         if replaces is None:
             raise
@@ -1389,27 +1406,27 @@ def wait(
 ) -> Flow[Status]:
     """``refresh`` until the job has ended, with the pauses the server
     suggests (``_pause_for``). The first read is always made; none starts
-    after the time allowed is over."""
-    deadline = ctx.clock() + seconds
+    after the time allowed is over, by one deadline for the whole call."""
+    deadline = ctx.elapsed() + seconds
     pause = _WAIT_FIRST_PAUSE
     if history is None:
         history = ReplacementHistory()
+    job, view = _opened(path, batch_id)
     while True:
-        status = yield from refresh(
-            ctx,
-            path,
-            batch_id=batch_id,
-            seconds=max(0.0, deadline - ctx.clock()),
-            history=history,
-        )
+        status = yield from _refreshed(ctx, path, job, view, deadline, history)
         if status.ended:
             return status
         delay = _pause_for(status.retry_after, pause)
         pause = min(pause * 1.5, _WAIT_LAST_PAUSE)
-        if not (yield from _paused_within(ctx.clock, deadline, delay)):
+        in_time = yield from _paused_within(ctx, deadline, delay)
+        if in_time:
+            # The file is opened again for each read, and that takes time too.
+            job, view = _opened(path, batch_id)
+            in_time = ctx.elapsed() <= deadline
+        if not in_time:
             timeout_exc = SealedBatchReadError(
-                f"the job had not ended when the time allowed was over (its status was "
-                f"{named_status(status.status)}, as the gateway said it; not signed)",
+                f"the job had not ended, and no further read fits in the time allowed (its "
+                f"status was {named_status(status.status)}, as the gateway said it; not signed)",
                 reason="timeout", outcome="timeout")
             if status.replaced is not None:
                 timeout_exc = _with_replaced(timeout_exc, status.replaced, status.state)
@@ -1442,9 +1459,9 @@ def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
                      ) -> Flow[CheckedSet]:
     """The finished job's summary and every answer, with checks 1 to 3 made
     over the whole set. Nothing is opened here."""
-    job = read_job_file(path, expected_id=batch_id)
-    view = view_of(job)
-    _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock)
+    deadline = ctx.elapsed() + seconds
+    job, view = _opened(path, batch_id)
+    _, document = yield from _read_answering(ctx, view, job, deadline)
     if not isinstance(document, dict) or "final" not in document:
         named = named_status(document.get("status") if isinstance(document, dict) else None)
         raise SealedBatchReadError(
@@ -1470,10 +1487,9 @@ def finished_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float
 def partial_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[CheckedSet]:
     """For a job given up before it ended: the answers that exist, each
     verified on its own. Not the whole job."""
-    job = read_job_file(path, expected_id=batch_id)
-    view = view_of(job)
-    _, document = yield from _read_answering(view, job, ctx.clock() + seconds, ctx.clock,
-                                             partial=True)
+    deadline = ctx.elapsed() + seconds
+    job, view = _opened(path, batch_id)
+    _, document = yield from _read_answering(ctx, view, job, deadline, partial=True)
     if not isinstance(document, dict):
         raise SealedFormatError("read_answer", "not a read of a batch")
     if document.get("sealed") is not True:
@@ -1520,9 +1536,8 @@ def partial_answers(ctx: Context, path: Path, *, batch_id: str, seconds: float) 
 
 def delete(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[None]:
     """Deletes a finished job's answers on the gateway's side. The job file stays."""
-    job = read_job_file(path, expected_id=batch_id)
-    view = view_of(job)
-    deadline = ctx.clock() + seconds
+    deadline = ctx.elapsed() + seconds
+    _, view = _opened(path, batch_id)
     pause = _FIRST_PAUSE
     while True:
         reply = _answer((yield HttpRequest("DELETE", f"{BATCHES_PATH}/{view.batch_id}",
@@ -1550,9 +1565,10 @@ def delete(ctx: Context, path: Path, *, batch_id: str, seconds: float) -> Flow[N
                                            status_code=reply.status)
         wait = _pause_for(_retry_after(reply), pause)
         pause = min(pause * 2, _LAST_PAUSE)
-        if not (yield from _paused_within(ctx.clock, deadline, wait)):
+        if not (yield from _paused_within(ctx, deadline, wait)):
             raise SealedBatchReadError(
-                f"the delete gave no usable answer in the time allowed: {_describe(reply)}",
+                f"the delete gave no usable answer, and no further one fits in the time allowed: "
+                f"{_describe(reply)}",
                 reason="unavailable", outcome="unavailable")
 
 

@@ -23,18 +23,21 @@
   refund. A create whose outcome is not known is sent again byte for byte,
   always with the API key the call began with; the SDK never seals the same
   requests twice by itself. No attempt starts once the call's `timeout` is
-  over. `replaces=` names only a job not known to be accepted, checked again
+  over, and a call ends early when its next attempt would start later than
+  that. `replaces=` names only a job not known to be accepted, checked again
   before publishing or sending the new job.
   `create_unsealed`, `retrieve_unsealed` and `delete_unsealed` keep today's
   unsealed batches.
-- The errors of sealed batches are a family of their own (`SealedBatchError`),
-  not `TrustedRouterError`. Sealed transport errors omit the original request,
-  response and exception. An unreadable response leaves the outcome unknown;
-  when a response hook of the caller's HTTP client raises for a status before
-  the answer is read, the SDK goes by that status and says so. A verified
-  validation error can include private details from the decrypted rejection
-  message. On a 404, `proof_of_acceptance` reports whether the signed receipt
-  is saved.
+- What goes wrong with a sealed batch raises an error of a family of its own
+  (`SealedBatchError`), not `TrustedRouterError`. (`AttestationVerificationError`,
+  for a model that needs an image-pinned `gateway_policy`, is in neither.) Sealed
+  transport errors omit the original request, response and exception. An
+  unreadable response leaves the outcome unknown. When a response hook of the
+  caller's HTTP client raises for the status of the SDK's own request before the
+  answer is read, the SDK goes by that status; an error about any other request
+  is no answer. A verified validation error can include private details from the
+  decrypted rejection message. On a read's 404, `proof_of_acceptance` reports
+  whether the signed receipt is saved.
 - Sealed batches need the `cryptography` package; the X-Wing suite needs a
   `cryptography` with ML-KEM-768, and X25519 is used otherwise.
 - Added the optional `trustedrouter[sealed]` extra with `cryptography>=47.0.0`

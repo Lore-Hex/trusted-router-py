@@ -92,6 +92,7 @@ from trustedrouter import _sealed_trust as trust
 from trustedrouter import _transport
 from trustedrouter._errors import InternalError, _json_or_raise
 from trustedrouter._requests import (
+    _ATTEMPT,
     _CREATE_OWNER,
     _acredential_free_request,
     _create_binding,
@@ -160,7 +161,15 @@ _DEFAULT_READ_SECONDS = engine.DEFAULT_READ_SECONDS
 
 
 def _clock() -> float:
+    """The time of day, which the dates of the sealing key's evidence are
+    held against."""
     return time.time()
+
+
+def _elapsed() -> float:
+    """The clock that the ``timeout`` of a call is counted on: setting the
+    machine's time of day does not move it."""
+    return time.monotonic()
 
 
 @dataclass(frozen=True)
@@ -227,8 +236,8 @@ def _host_root(client: TrustedRouter | AsyncTrustedRouter) -> str:
     return client.base_url.rsplit("/v1", 1)[0]
 
 
-def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.HttpRequest
-                    ) -> dict[str, Any]:
+def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.HttpRequest,
+                    attempt: object = None) -> dict[str, Any]:
     headers = httpx.Headers(client._default_headers)
     for name, value in step.headers:
         headers[name] = value
@@ -239,14 +248,14 @@ def _request_kwargs(client: TrustedRouter | AsyncTrustedRouter, step: engine.Htt
     api_key = step.api_key if step.api_key is not None else client.api_key
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
-    kwargs: dict[str, Any] = {"headers": headers}
+    kwargs: dict[str, Any] = {"headers": headers, "extensions": {_ATTEMPT: attempt}}
     if step.api_key is not None:
         # A caller's default HTTP auth must not replace this call's owner.
         target = httpx.URL(_host_root(client) + step.path)
         if target.userinfo:
             raise httpx.InvalidURL("sealed creates require a URL without user information")
         kwargs["auth"] = httpx.Auth()
-        kwargs["extensions"] = {_CREATE_OWNER: _create_binding(target, headers["authorization"])}
+        kwargs["extensions"][_CREATE_OWNER] = _create_binding(target, headers["authorization"])
     if step.content is not None:
         # Sealed creates send the stored bytes, so the ordinary JSON check
         # cannot see the model. Use the header bound to these bytes on every
@@ -266,18 +275,41 @@ def _answer(response: httpx.Response) -> engine.HttpAnswer:
                              response.content)
 
 
-def _answer_behind(error: httpx.HTTPStatusError) -> engine.HttpAnswer:
-    """The gateway's answer when a response hook of the caller's client raised
-    for its status (``response.raise_for_status()``). httpx runs those hooks
-    before it reads the body, and closes the response when one raises: the
-    status and headers are there, and the body only when the transport had it
-    whole already. Nothing else of the error goes on."""
+def _answer_behind(error: httpx.HTTPStatusError, attempt: object
+                   ) -> engine.HttpAnswer | engine.NoAnswer:
+    """The gateway's answer to ``attempt`` when a response hook of the
+    caller's client raised for its status (``response.raise_for_status()``).
+    httpx runs those hooks before it reads the body, and closes the response
+    when one raises: the status and headers are there, and the body only when
+    the transport had it whole already. Nothing else of the error goes on.
+
+    The error is about this attempt when its request and its response's
+    request carry the attempt's mark. A status that another request was
+    answered (one that a hook or the client's authentication made, or the
+    fetch of Google's key set before a request on a verified connection) says
+    nothing of this one, which then has no answer. Nor has it one when the
+    error was raised for a success, whose body is all that counts."""
     response = error.response
+    try:
+        marks = [request.extensions.get(_ATTEMPT) for request in (error.request, response.request)]
+    except RuntimeError:  # httpx's word for an error or a response without its request
+        marks = [None]
+    if response.is_success or any(mark is not attempt for mark in marks):
+        return engine.NoAnswer(type(error).__name__)
     try:
         return _answer(response)
     except httpx.ResponseNotRead:
         return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers), b"",
                                  body_read=False)
+
+
+def _key_answer_behind(error: httpx.HTTPStatusError, attempt: object
+                       ) -> engine.HttpAnswer | engine.NoAnswer:
+    """``_answer_behind`` for ``GET /sealing-key``: the status alone."""
+    answer = _answer_behind(error, attempt)
+    if isinstance(answer, engine.NoAnswer):
+        return answer
+    return engine.HttpAnswer(answer.status, httpx.Headers(), b"", body_read=False)
 
 
 # What sending a request of a sealed call and reading its answer can raise: a
@@ -286,9 +318,9 @@ def _answer_behind(error: httpx.HTTPStatusError) -> engine.HttpAnswer:
 # not decode, say; httpx builds the next request of a redirect even when it
 # follows none). Each is no answer, named by its type alone: nothing of the
 # exception (its request, with the API key in its headers, or its response)
-# goes on. An ``HTTPStatusError`` is not one of them, although it is an
-# ``HTTPError``: it is a response hook's word about an answer that did come
-# (``_answer_behind``), and is caught before them.
+# goes on. An ``HTTPStatusError``, although it is an ``HTTPError``, is caught
+# before them: it can be a response hook's word about an answer that did come
+# (``_answer_behind``).
 _UNREAD = (InternalError, httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, UnicodeError,
            OSError, EOFError, httpcore.TimeoutException, httpcore.NetworkError,
            httpcore.ProtocolError)
@@ -321,11 +353,13 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
     (``trust.EnvelopeReader``), which refuses it at the first chunk past a
     limit and closes it. What cannot be read, a transport failure among it,
     is no answer, which check 1 refuses."""
+    attempt = object()
     try:
         if httpx.URL(url).userinfo:
             raise httpx.InvalidURL("sealed creates require a URL without user information")
         response = _credential_free_request(client, "GET", url, stream=True,
-                                            own_query_only=True, headers=_KEY_HEADERS)
+                                            own_query_only=True, headers=_KEY_HEADERS,
+                                            extensions={_ATTEMPT: attempt})
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -341,7 +375,7 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
         finally:
             response.close()
     except httpx.HTTPStatusError as exc:
-        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b"", body_read=False)
+        return _key_answer_behind(exc, attempt)
     except _UNREAD as exc:
         return engine.NoAnswer(type(exc).__name__)
 
@@ -349,11 +383,13 @@ def _sealing_key(client: httpx.Client, url: str) -> engine.HttpAnswer | engine.N
 async def _asealing_key(client: httpx.AsyncClient, url: str
                         ) -> engine.HttpAnswer | engine.NoAnswer:
     """``_sealing_key`` for the async client."""
+    attempt = object()
     try:
         if httpx.URL(url).userinfo:
             raise httpx.InvalidURL("sealed creates require a URL without user information")
         response = await _acredential_free_request(client, "GET", url, stream=True,
-                                                   own_query_only=True, headers=_KEY_HEADERS)
+                                                   own_query_only=True, headers=_KEY_HEADERS,
+                                                   extensions={_ATTEMPT: attempt})
         try:
             if response.status_code != 200:
                 return engine.HttpAnswer(response.status_code, httpx.Headers(response.headers),
@@ -369,7 +405,7 @@ async def _asealing_key(client: httpx.AsyncClient, url: str
         finally:
             await response.aclose()
     except httpx.HTTPStatusError as exc:
-        return engine.HttpAnswer(exc.response.status_code, httpx.Headers(), b"", body_read=False)
+        return _key_answer_behind(exc, attempt)
     except _UNREAD as exc:
         return engine.NoAnswer(type(exc).__name__)
 
@@ -454,13 +490,14 @@ class _SyncDriver:
         root = _host_root(self._client)
         if step.path == trust.SEALING_KEY_PATH:
             return _sealing_key(self._client._client, root + step.path)
+        attempt = object()
         try:
             controller = RetryController(lambda: [root], max_retries=0, regional_failover=False)
             response = _transport.request_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
-                step.path, _request_kwargs(self._client, step))
+                step.path, _request_kwargs(self._client, step, attempt))
         except httpx.HTTPStatusError as exc:
-            return _answer_behind(exc)
+            return _answer_behind(exc, attempt)
         except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
@@ -493,13 +530,14 @@ class _AsyncDriver:
         root = _host_root(self._client)
         if step.path == trust.SEALING_KEY_PATH:
             return await _asealing_key(self._client._client, root + step.path)
+        attempt = object()
         try:
             controller = RetryController(lambda: [root], max_retries=0, regional_failover=False)
             response = await _transport.arequest_with_retry(
                 self._client._verified or self._client._client, controller, step.method,
-                step.path, _request_kwargs(self._client, step))
+                step.path, _request_kwargs(self._client, step, attempt))
         except httpx.HTTPStatusError as exc:
-            return _answer_behind(exc)
+            return _answer_behind(exc, attempt)
         except _unread_errors(self._client) as exc:
             return engine.NoAnswer(type(exc).__name__)
         return _answer(response)
@@ -530,7 +568,7 @@ def _context(client: TrustedRouter | AsyncTrustedRouter) -> engine.Context:
     """The call's context: the client's API key taken once, as the call
     finds it, and a way to read it as it is later (``engine.Context``)."""
     return engine.Context(api_key=client.api_key, checker=trust.production_checker(),
-                          clock=_clock, api_key_now=lambda: client.api_key)
+                          clock=_clock, elapsed=_elapsed, api_key_now=lambda: client.api_key)
 
 
 class SealedBatchJob:
@@ -575,8 +613,9 @@ class SealedBatchJob:
         answers are all there, and verify, is for ``results``.
 
         ``timeout`` bounds when a read of the job may start: the first is
-        always made, and none starts once that many seconds are over. A read
-        under way is not cut short; it has the HTTP client's own timeouts.
+        always made, and none starts once that many seconds are over (when
+        the next one would, the call ends at once). A read under way is not
+        cut short; it has the HTTP client's own timeouts.
         Between reads it pauses as the server suggests, for at most 60 seconds
         at a time. For a job made with ``replaces=``, each read is followed by
         one of the job it replaces."""
@@ -722,11 +761,11 @@ class Batches:
         marks the job file accepted and removes the stored body. A create
         whose outcome is not known is sent again, the same bytes. ``timeout``
         bounds when an attempt may start, counted from the first, which is
-        always made: none starts once that many seconds are over. An attempt
-        under way is not cut short; it has the HTTP client's own timeouts.
-        Every attempt goes with the API key the call began with, the one the
-        batch's owner is hashed from; when the client's key has changed,
-        nothing more is sent.
+        always made: none starts once that many seconds are over (when the
+        next one would, the call ends at once). An attempt under way is not
+        cut short; it has the HTTP client's own timeouts. Every attempt goes
+        with the API key the call began with, the one the batch's owner is
+        hashed from; when the client's key has changed, nothing more is sent.
         Private models require an image-pinned gateway policy even when
         sealed. Without one the SDK keeps both files and sends no create.
 

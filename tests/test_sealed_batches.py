@@ -124,7 +124,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     checker = Checker(standin)
     state = World(standin, checker, {"now": float(NOW)})
     monkeypatch.setattr(_sealed_trust, "production_checker", lambda: checker)
-    monkeypatch.setattr(batches_module, "_clock", lambda: state.clock["now"])
+    # The time of day, which a test can set by hand ("set"), and the clock that
+    # a call's time is counted on, which starts anywhere and only runs.
+    monkeypatch.setattr(batches_module, "_clock",
+                        lambda: state.clock["now"] + state.clock.get("set", 0.0))
+    monkeypatch.setattr(batches_module, "_elapsed", lambda: state.clock["now"] - NOW)
 
     def pause(seconds: float) -> None:
         state.pauses.append(seconds)
@@ -1632,11 +1636,12 @@ def test_the_workspace_rides_every_batch_request(world: World, tmp_path: Path) -
     )
 
 
-def test_the_client_reads_the_wall_clock() -> None:
+def test_the_client_reads_the_wall_clock_and_a_clock_that_nobody_sets() -> None:
     import time
 
-    before = time.time()
+    before, began = time.time(), time.monotonic()
     assert before <= batches_module._clock() <= time.time()
+    assert began <= batches_module._elapsed() <= time.monotonic()
 
 
 def test_an_answer_lost_after_the_gateway_stored_the_batch(world: World, tmp_path: Path) -> None:
@@ -2125,7 +2130,8 @@ async def test_no_attempt_starts_after_a_pause_that_ended_late(
     standin.create_answers.append(unavailable)
     with pytest.raises(SealedCreateUncertainError) as uncertain:
         await created_with(world, driver, path, timeout=2)
-    assert uncertain.value.status_code == 503 and "time allowed is over" in str(uncertain.value)
+    assert uncertain.value.status_code == 503
+    assert "no further attempt fits in the time allowed" in str(uncertain.value)
     assert len(world.posts()) == 1 and world.pauses == [1.0] and standin.create_answers == []
     standin.create_answers.append(unavailable)
     assert (await created_with(world, driver, tmp_path / "b.sealed.json", timeout=4)).state == (
@@ -2151,6 +2157,146 @@ async def test_no_attempt_starts_after_a_pause_that_ended_late(
         await deleted(world, driver, path, timeout=2)
     assert undeleted.value.outcome == "unavailable"
     assert sum(1 for r in standin.seen if r.method == "DELETE") == 1
+
+
+def opened_late(world: World, monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """Each opening of a job file by a read takes as long as the returned
+    dictionary's "seconds" say, once: a slow disk, say."""
+    slow = {"seconds": 0.0}
+
+    def read(path: Path, *, expected_id: str | None = None) -> _sealed_jobfile.JobFile:
+        world.clock["now"] += slow.pop("seconds", 0.0)
+        return read_job_file(path, expected_id=expected_id)
+
+    monkeypatch.setattr(_sealed_engine, "read_job_file", read)
+    return slow
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_one_deadline_holds_for_a_call_whatever_its_time_went_to(
+    world: World, tmp_path: Path, driver: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standin, path = world.standin, tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    slow = opened_late(world, monkeypatch)
+    unavailable = functools.partial(_unavailable_with, {})
+
+    def reads() -> int:
+        return sum(1 for r in standin.seen if r.method == "GET" and r.url.path != "/sealing-key")
+
+    # A wait of three seconds: the job runs, and the pause ends at second two.
+    # The file is then opened until second four, so nothing more is read.
+    pause = _transport.pause
+
+    def then_slow(seconds: float) -> None:
+        pause(seconds)
+        slow["seconds"] = 2.0
+
+    async def athen_slow(seconds: float) -> None:
+        then_slow(seconds)
+
+    before = reads()
+    with monkeypatch.context() as patched:
+        patched.setattr(_transport, "pause", then_slow)
+        patched.setattr(_transport, "apause", athen_slow)
+        with pytest.raises(SealedBatchReadError) as late:
+            await waited(world, driver, path, timeout=3)
+    assert (late.value.outcome, late.value.reason) == ("timeout", "timeout")
+    assert "no further read fits in the time allowed" in str(late.value)
+    assert reads() == before + 1 and world.pauses == [2.0] and chain(late.value) == [late.value]
+    # Half a second of a call goes to opening the file. The read it then makes
+    # is answered 503, and the next would start at second 1.5 of 1.25: the
+    # same for each call that reads, and for a delete.
+    calls: list[Callable[[], Any]] = [
+        lambda: waited(world, driver, path, timeout=1.25),
+        lambda: refreshed(world, driver, path, timeout=1.25),
+        lambda: all_results(world, driver, path, timeout=1.25),
+        lambda: partial_results(world, driver, path, timeout=1.25),
+    ]
+    world.pauses.clear()
+    for call in calls:
+        before, slow["seconds"] = reads(), 0.5
+        standin.read_answers.append(unavailable)
+        with pytest.raises(SealedBatchReadError) as unread:
+            await call()
+        assert unread.value.outcome == "unavailable" and reads() == before + 1
+        assert "no further one fits in the time allowed" in str(unread.value)
+    slow["seconds"] = 0.5
+    standin.delete_answers.append(unavailable)
+    with pytest.raises(SealedBatchReadError) as undeleted:
+        await deleted(world, driver, path, timeout=1.25)
+    assert undeleted.value.outcome == "unavailable" and world.pauses == []
+    assert "no further one fits in the time allowed" in str(undeleted.value)
+    # With the quarter of a second that was missing, each goes on.
+    slow["seconds"] = 0.5
+    standin.read_answers.append(unavailable)
+    assert (await refreshed(world, driver, path, timeout=1.5)).status == "in_progress"
+
+
+@pytest.mark.parametrize("step", [-6.0, 6.0])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_setting_the_time_of_day_moves_no_deadline(
+    world: World, tmp_path: Path, driver: str, step: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    late = {"seconds": 0.0}
+
+    def pause(seconds: float) -> None:
+        world.pauses.append(seconds)
+        world.clock["now"] += seconds + late["seconds"]
+        world.clock["set"] = world.clock.get("set", 0.0) + step
+
+    async def apause(seconds: float) -> None:
+        pause(seconds)
+
+    monkeypatch.setattr(_transport, "pause", pause)
+    monkeypatch.setattr(_transport, "apause", apause)
+    standin, unavailable = world.standin, functools.partial(_unavailable_with, {})
+    path = tmp_path / "a.sealed.json"
+
+    def sent(method: str) -> int:
+        return sum(1 for r in standin.seen if r.method == method and r.url.path != "/sealing-key")
+
+    # A pause of a second that ends on time: the next attempt fits in two.
+    standin.create_answers.append(unavailable)
+    assert (await created_with(world, driver, path, timeout=2)).state == "accepted"
+    standin.read_answers.append(unavailable)
+    assert (await refreshed(world, driver, path, timeout=2)).status == "in_progress"
+    assert (sent("POST"), sent("GET")) == (2, 2)
+    # One that ends at second four: it does not, whatever the time of day.
+    late["seconds"] = 3.0
+    standin.create_answers.append(unavailable)
+    with pytest.raises(SealedCreateUncertainError):
+        await created_with(world, driver, tmp_path / "b.sealed.json", timeout=2)
+    standin.read_answers.append(unavailable)
+    with pytest.raises(SealedBatchReadError):
+        await refreshed(world, driver, path, timeout=2)
+    assert (sent("POST"), sent("GET")) == (3, 3)
+    with pytest.raises(SealedBatchReadError):
+        await waited(world, driver, path, timeout=3)
+    standin.delete_answers.append(unavailable)
+    with pytest.raises(SealedBatchReadError):
+        await deleted(world, driver, path, timeout=2)
+    assert (sent("GET"), sent("DELETE")) == (4, 1)
+
+
+def test_the_clients_max_retries_does_not_count_a_sealed_calls_attempts(
+    world: World, tmp_path: Path
+) -> None:
+    client = TrustedRouter(
+        api_key=API_KEY, base_url=f"{ROOT}/v1", telemetry=False, max_retries=0,
+        client=httpx.Client(transport=httpx.MockTransport(world.standin.handler)))
+    world.standin.create_answers.extend(
+        [functools.partial(_unavailable_with, {"retry-after": "7"})] * 9)
+    with pytest.raises(SealedCreateUncertainError):
+        client.batches.create(endpoint=ENDPOINT, model=MODEL, requests=REQUESTS,
+                              job_file=tmp_path / "a.sealed.json", timeout=21)
+    assert len(world.posts()) == 4 and world.pauses == [7.0] * 3
+    # The hint of an answer that is no 429 and no 5xx is not used.
+    world.standin.create_answers[:] = [
+        lambda r: error(409, "sealing_key_unknown", headers={"retry-after": "15"})]
+    world.pauses.clear()
+    assert create(world, tmp_path / "b.sealed.json").state == "accepted"
+    assert world.pauses == [1.0]
 
 
 def test_retry_after_is_a_floor_and_never_takes_the_pause_away(
@@ -2371,7 +2517,8 @@ def test_keep_custom_ids_keeps_them_unless_false(world: World, tmp_path: Path) -
 
 def test_a_context_leaves_the_api_key_out_of_its_repr() -> None:
     context = _sealed_engine.Context(
-        api_key=API_KEY, checker=Checker(StandIn()), clock=lambda: float(NOW)
+        api_key=API_KEY, checker=Checker(StandIn()), clock=lambda: float(NOW),
+        elapsed=lambda: 0.0,
     )
     assert API_KEY not in repr(context) and "Context(" in repr(context)
 
@@ -2875,16 +3022,17 @@ async def deleted(world: World, driver: str, path: Path, **kwargs: Any) -> None:
         await world.async_client().batches.open(path).delete(**kwargs)
 
 
-async def partial_results(world: World, driver: str, path: Path) -> list[Any]:
+async def partial_results(world: World, driver: str, path: Path, **kwargs: Any) -> list[Any]:
     if driver == "sync":
-        return list(world.client().batches.open(path).partial_results())
-    return [r async for r in world.async_client().batches.open(path).partial_results()]
+        return list(world.client().batches.open(path).partial_results(**kwargs))
+    job = world.async_client().batches.open(path)
+    return [r async for r in job.partial_results(**kwargs)]
 
 
-async def all_results(world: World, driver: str, path: Path) -> list[Any]:
+async def all_results(world: World, driver: str, path: Path, **kwargs: Any) -> list[Any]:
     if driver == "sync":
-        return list(world.client().batches.open(path).results())
-    return [r async for r in world.async_client().batches.open(path).results()]
+        return list(world.client().batches.open(path).results(**kwargs))
+    return [r async for r in world.async_client().batches.open(path).results(**kwargs)]
 
 
 def undecodable(request: httpx.Request) -> httpx.Response:
@@ -3039,6 +3187,206 @@ async def test_a_response_hook_that_raises_for_a_status_leaves_the_answer_an_ans
     assert chain(unavailable.value) == [unavailable.value]
 
 
+def with_hooks(world: World, driver: str, **hooks: Callable[[Any], None]) -> Any:
+    """A client over the stand-in whose own hooks run ``request`` on each
+    request and ``response`` on each answer."""
+
+    def awaited(run: Callable[[Any], None]) -> Callable[[Any], Any]:
+        async def hook(given: Any) -> None:
+            run(given)
+        return hook
+
+    given: dict[str, Any] = {"api_key": API_KEY, "base_url": f"{ROOT}/v1", "telemetry": False}
+    transport = httpx.MockTransport(world.standin.handler)
+    if driver == "sync":
+        return TrustedRouter(client=httpx.Client(transport=transport, event_hooks={
+            name: [run] for name, run in hooks.items()}), **given)
+    return AsyncTrustedRouter(client=httpx.AsyncClient(transport=transport, event_hooks={
+        name: [awaited(run)] for name, run in hooks.items()}), **given)
+
+
+def of_another_request(answer: httpx.Response) -> None:
+    """What ``raise_for_status`` raises for the answer to a request that is
+    not the SDK's."""
+    answer.request = httpx.Request("GET", "https://elsewhere.example/")
+    answer.raise_for_status()
+
+
+async def on(client: Any, driver: str, call: str, path: Path, **kwargs: Any) -> Any:
+    """One batch call on a client of either kind."""
+    if call == "create":
+        made = client.batches.create(endpoint=ENDPOINT, model=MODEL, requests=REQUESTS,
+                                     job_file=path, **kwargs)
+    else:
+        made = getattr(client.batches.open(path), call)(**kwargs)
+    return await made if driver == "async" else made
+
+
+@pytest.mark.parametrize("when", ["request", "response"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_the_status_of_another_request_is_no_answer(
+    world: World, tmp_path: Path, driver: str, when: str
+) -> None:
+    # A hook that makes a request of its own raises for that one's status.
+    # Each status would settle the batch's call, were it the call's answer.
+    raised: dict[str, Any] = {"for": "", "answer": None}
+
+    def hook(given: httpx.Request | httpx.Response) -> None:
+        request = given if isinstance(given, httpx.Request) else given.request
+        if raised["for"] == f"{request.method} {request.url.path.split('/batch_')[0]}":
+            of_another_request(raised["answer"]())
+
+    client = with_hooks(world, driver, **{when: hook})
+    path = tmp_path / "a.sealed.json"
+    nothing_known = "no answer (HTTPStatusError)"
+    for place, answer in enumerate((
+            lambda: unknown_field_seal(httpx.Request("POST", ROOT)),
+            lambda: error(401, "invalid_api_key"), lambda: error(410, "sealing_key_lost"),
+            lambda: error(503, "batch_creates_closed", headers={"retry-after": "60"}))):
+        raised.update({"for": "POST /api/beta/batches", "answer": answer})
+        before = len(world.posts())
+        with pytest.raises(SealedCreateUncertainError) as uncertain:
+            await on(client, driver, "create", tmp_path / f"{place}.sealed.json", timeout=5)
+        assert (uncertain.value.reason, uncertain.value.status_code) == ("no_answer", None)
+        assert nothing_known in str(uncertain.value) and "The batch may exist" in (
+            str(uncertain.value))
+        assert chain(uncertain.value) == [uncertain.value]
+        # The gateway has the batch, when the hook ran on its answer.
+        assert len(world.posts()) - before == (3 if when == "response" else 0)
+        assert len(world.standin.jobs) == (place + 1 if when == "response" else 0)
+        assert world.pauses == [1.0, 2.0]
+        world.pauses.clear()
+    raised["for"] = ""
+    await on(client, driver, "create", path)
+    for answer in (lambda: error(410, "sealing_key_lost"), lambda: error(404, "not_found"),
+                   lambda: error(410, "batch_expired")):
+        raised.update({"for": "GET /api/beta/batches", "answer": answer})
+        with pytest.raises(SealedBatchReadError) as unread:
+            await on(client, driver, "refresh", path, timeout=2)
+        assert (unread.value.outcome, unread.value.status_code) == ("unavailable", None)
+        assert nothing_known in str(unread.value) and not unread.value.proof_of_acceptance
+        assert "refund" not in str(unread.value)
+    raised.update({"for": "GET /sealing-key", "answer": lambda: error(401, "invalid_api_key")})
+    with pytest.raises(SealingKeyError) as unavailable:
+        await on(client, driver, "create", tmp_path / "k.sealed.json")
+    assert nothing_known in str(unavailable.value) and "401" not in str(unavailable.value)
+    assert chain(unavailable.value) == [unavailable.value]
+
+
+@pytest.mark.parametrize("what", ["none", "another", "answer"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_an_error_that_is_not_all_about_this_request_is_no_answer(
+    world: World, tmp_path: Path, driver: str, what: str
+) -> None:
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    elsewhere = httpx.Request("GET", "https://elsewhere.example/")
+
+    def hook(response: httpx.Response) -> None:
+        # The answer is the call's own, and the error names no request or
+        # another one; or the error names the call's, and the answer is another's.
+        named: Any = {"none": None, "another": elsewhere, "answer": response.request}[what]
+        if what == "answer":
+            response = httpx.Response(response.status_code, content=response.content,
+                                      request=elsewhere)
+        raise httpx.HTTPStatusError("no", request=named, response=response)
+
+    world.standin.read_answers.append(functools.partial(_refused_with, 410, "sealing_key_lost"))
+    with pytest.raises(SealedBatchReadError) as unread:
+        await on(with_hooks(world, driver, response=hook), driver, "refresh", path, timeout=0.5)
+    assert unread.value.outcome == "unavailable" and unread.value.status_code is None
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_status_met_before_a_verified_request_is_no_answer(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    # A verified connection gets Google's key set first, and raises for its
+    # status. The batch request was not sent.
+    from trustedrouter._verified_transport import AsyncVerifiedClient, VerifiedClient
+
+    class Setup(httpx.BaseTransport, httpx.AsyncBaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            of_another_request(error(404, "not_found"))
+            raise AssertionError("not reached")
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return self.handle_request(request)
+
+    path = tmp_path / "a.sealed.json"
+    await created_with(world, driver, path)
+    seen = len(world.standin.seen)
+    client: Any = world.client() if driver == "sync" else world.async_client()
+    client._verified = (VerifiedClient if driver == "sync" else AsyncVerifiedClient)(
+        transport=Setup())
+    with pytest.raises(SealedBatchReadError) as unread:
+        await on(client, driver, "refresh", path, timeout=2)
+    assert (unread.value.outcome, unread.value.status_code) == ("unavailable", None)
+    assert not unread.value.proof_of_acceptance and len(world.standin.seen) == seen
+
+
+@pytest.mark.parametrize("body", ["read", "unread"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_an_error_raised_for_a_success_is_no_answer(
+    world: World, tmp_path: Path, driver: str, body: str
+) -> None:
+    # httpx raises for no success; a hook of the caller's own can. What the
+    # body would have said is not made up from its absence.
+    armed = {"for": ""}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = world.standin.handler(request)
+        if body == "read":
+            return response
+        return httpx.Response(response.status_code, headers=response.headers,
+                              stream=UnreadBody(response.content))
+
+    def hook(response: httpx.Response) -> None:
+        if response.request.method + response.request.url.path[:5] == armed["for"]:
+            raise httpx.HTTPStatusError("odd", request=response.request, response=response)
+
+    client = with_hooks(world, driver, response=hook)
+    client._client._transport = httpx.MockTransport(handler)
+    path = tmp_path / "a.sealed.json"
+    armed["for"] = "GET/seal"
+    with pytest.raises(SealingKeyError, match=r"no answer \(HTTPStatusError\)"):
+        await on(client, driver, "create", path)
+    armed["for"] = "POST/api/"
+    with pytest.raises(SealedCreateUncertainError) as uncertain:
+        await on(client, driver, "create", path, timeout=2)
+    assert uncertain.value.reason == "no_answer" and len(world.standin.jobs) == 1
+    armed["for"] = "GET/api/"
+    with pytest.raises(SealedBatchReadError) as unread:
+        await on(client, driver, "refresh", path, timeout=2)
+    assert unread.value.outcome == "unavailable"
+    armed["for"] = "DELETE/api/"
+    world.standin.delete_answers.extend([lambda r: json_response(200, {"deleted": True})] * 3)
+    with pytest.raises(SealedBatchReadError) as undeleted:
+        await on(client, driver, "delete", path, timeout=2)
+    assert undeleted.value.outcome == "unavailable"
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_verified_connection_takes_nothing_of_the_callers_http_client(driver: str) -> None:
+    from trustedrouter.attestation import AttestationPolicy
+
+    def hook(response: httpx.Response) -> None:
+        raise AssertionError("the caller's hook ran")
+
+    policy = AttestationPolicy(expected_image_digest="sha256:" + "a" * 64)
+    given: dict[str, Any] = {"params": {"locale": "en"}, "headers": {"x-mine": "1"},
+                             "event_hooks": {"response": [hook], "request": [hook]}}
+    client: Any = (
+        TrustedRouter(api_key=API_KEY, telemetry=False, gateway_policy=policy,
+                      client=httpx.Client(**given)) if driver == "sync" else
+        AsyncTrustedRouter(api_key=API_KEY, telemetry=False, gateway_policy=policy,
+                           client=httpx.AsyncClient(**given)))
+    verified = client._verified
+    assert dict(verified.params) == {} and "x-mine" not in verified.headers
+    assert hook not in verified.event_hooks["request"] + verified.event_hooks["response"]
+    assert dict(client._client.params) == {"locale": "en"}
+
+
 @pytest.mark.parametrize("driver", ["sync", "async"])
 async def test_what_partial_results_raises_for_each_state_of_a_job(
     world: World, tmp_path: Path, driver: str
@@ -3124,7 +3472,8 @@ async def test_the_codes_a_create_meets_during_the_rollout_are_named(
             await created_with(world, driver, tmp_path / f"{name}.sealed.json", **given)
         world.standin.create_answers.clear()
         assert closed.value.reason == "batch_creates_closed"
-        assert "503 batch_creates_closed" in str(closed.value)
+        assert "503 batch_creates_closed, and no further attempt fits in the time allowed" in (
+            str(closed.value))
         assert len(world.posts()) - before == attempts
         assert world.pauses == [60.0] * (attempts - 1)
 

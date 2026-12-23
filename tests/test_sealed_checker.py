@@ -2939,7 +2939,8 @@ def test_a_compressed_answer_that_decodes_to_little_is_not_read_past_2_mib(
 
 def test_the_key_step_names_the_status_of_a_reply_and_nothing_in_it() -> None:
     # The engine on its own (the drivers do not read such a body at all).
-    ctx = engine.Context(api_key=None, checker=TrustHosts().checker(), clock=time.time)
+    ctx = engine.Context(api_key=None, checker=TrustHosts().checker(), clock=time.time,
+                         elapsed=time.monotonic)
     flow = engine._checked_key(ctx, (SUITE_X25519,))
     assert next(flow) == engine.HttpRequest("GET", "/sealing-key")
     body = json.dumps({"error": {"code": f"https://example.invalid/{MARKER}",
