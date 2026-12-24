@@ -879,10 +879,10 @@ request:
   charged. In rare cases a request ran and was charged, and its answer was lost: a
   charge can then be given back (below).
 - `failed`: the gateway recorded a refusal. With too little credit, which `create` does
-  not check, the error is `pool_insufficient_balance` for every request. A key with a
-  spend cap ends the job the same way, with another code. If the gateway first records
-  that the time to place the order is over (one hour from the create, or `finish_within`
-  if that is shorter), the job ends as `expired`. Neither costs anything.
+  not check, the error is `pool_insufficient_balance` for every request. Any other
+  refusal, of a key with a spend cap for example, has its own code there. If the gateway
+  first records that the time to place the order is over (one hour from the create, or
+  `finish_within` if that is shorter), the job ends as `expired`. Neither costs anything.
 
 An order runs for at most `finish_within` and 25 hours, counted from the create. The
 summary normally comes right after the order's end, and later if the gateway was
@@ -894,7 +894,8 @@ job file. What was charged already can be charged again.
 The worst case at your `max_price` is held from your credits when the order is
 placed. You are charged for the tokens that ran, at the price of the round that ran
 them, and the rest of the hold is released when the order is final. Disabling the
-API key does not cancel an order, and reading its results can then fail.
+API key does not cancel an order, but `refresh()`, `wait()` and `results()` can then
+fail.
 
 [What stays visible](https://trustedrouter.com/docs/batch#sealed-batches) to
 TrustedRouter is as for every sealed batch. Besides that, the exchange, which matches

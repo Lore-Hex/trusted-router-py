@@ -4296,7 +4296,7 @@ async def test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_den
 
     def refused(request: httpx.Request) -> httpx.Response:
         # Another instance refuses the order that the lost sending made, and the
-        # read after that refusal gets no answer.
+        # read after that refusal shows nothing signed.
         [order] = standin.jobs.values()
         standin.read_answers.append(lambda r: error(503, "sealing_key_unavailable"))
         return json_response(409, {"error": {
