@@ -14,6 +14,8 @@ import inspect
 import json
 import logging
 import os
+import re
+import runpy
 import stat
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Generator, Iterator, Mapping
@@ -4345,3 +4347,38 @@ async def test_a_pool_order_is_followed_to_each_of_its_ends(
             assert result.error == {"code": errors[result.index], "message": "why"}
         else:
             assert result.error is None and result.response["status_code"] == 200
+
+
+def test_the_readmes_pool_order_can_be_run_as_it_stands(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    [example] = [block for block in re.findall(r"^```python\n(.*?)^```", readme, re.M | re.S)
+                 if "def run_a_sealed_pool_order(" in block]
+    script = tmp_path / "example.py"
+    script.write_text(example, encoding="utf-8")
+    names = runpy.run_path(str(script), {"TrustedRouter": TrustedRouter})
+    standin = world.standin
+
+    def late(request: httpx.Request) -> httpx.Response:
+        # As late as such an order can still run: 25 hours after its 4 hours.
+        world.clock["now"] += 29 * 3600
+        [job] = standin.jobs.values()
+        return _order(world, job, "finalizing")
+
+    def ended(request: httpx.Request) -> httpx.Response:
+        return standin.finished_read(*standin.jobs.values())
+
+    standin.read_answers.extend([late, ended, ended])
+    monkeypatch.chdir(tmp_path)
+    names["run_a_sealed_pool_order"](world.client())
+    # The stand-in took the create as it was sent, with the README's terms.
+    [job] = standin.jobs.values()
+    assert (job.parsed.model, job.parsed.endpoint) == (GRADE, ENDPOINT)
+    assert job.parsed.pool == PoolTerms("85%", "4h", "cancel", "confidential")
+    assert json.loads(world.posts()[0])["pool"] == POOL
+    assert read_job_file(tmp_path / "summary.sealed.json").state == "accepted"
+    assert len(world.pauses) == 1 and standin.read_answers == []
+    first, answer = capsys.readouterr().out.splitlines()
+    assert first == "completed 30" and answer.startswith("a {") and answer.endswith("} None")

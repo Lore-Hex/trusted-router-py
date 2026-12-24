@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.14.0 (unreleased)
+
+- Sealed Pool orders are part of the preview: `client.batches.create(pool=...)`,
+  on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with a grade as
+  the model. For now a sealed order takes a `finish_within` from 60 seconds to
+  three days, `"on_deadline": "cancel"`, which has to be given, and confidential
+  providers only. The README says how such an order ends, what it costs and what
+  stays visible. What is sealed has not changed.
+- When the gateway does not take a term, `create` names it: in the message, which
+  says what a sealed order may have there, and in the new
+  `SealedCreateError.param` (`pool.on_deadline`, say).
+- When the gateway takes no sealed Pool orders from the account
+  (`sealed_pool_unavailable`, `param` is `pool`), the message says that the same
+  bytes can go later. For a body that may have been sent before, that answer now
+  raises `SealedCreateUncertainError`: an order that was taken goes on, and
+  `refresh()` finds it. Before, it said that sending the body again would not help.
+- After `410 batch_expired`, the errors about a Pool order say that its results could
+  be read for 25 days. They said 28, which is right for the other sealed batches.
+
 ## 0.13.0
 
 - `client.batches` (sync and async): batches, sealed by default, as a preview,
