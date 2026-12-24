@@ -4289,6 +4289,30 @@ def _order(world: World, job: Job, status: str) -> httpx.Response:
         "sealed": True, "seal": world.standin.seal_object(job)})
 
 
+@pytest.mark.parametrize("status", ["validating", "in_progress", "failed"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_repeated_create_of_a_pool_order_is_answered_with_the_order_as_it_is(
+    world: World, tmp_path: Path, driver: str, status: str
+) -> None:
+    # A new order is answered 202, and one that is there 200, however far it is.
+    path = tmp_path / "a.sealed.json"
+
+    def taken_then_lost(request: httpx.Request) -> httpx.Response:
+        world.standin.open_create(request)
+        raise httpx.ReadTimeout("the answer was lost", request=request)
+
+    def there(request: httpx.Request) -> httpx.Response:
+        [order] = world.standin.jobs.values()
+        return _order(world, order, status)
+
+    world.standin.create_answers.extend([taken_then_lost, there])
+    job = await created_with(world, driver, path, model=GRADE, pool=POOL)
+    assert job.state == "accepted" and list(world.standin.jobs) == [job.id]
+    assert len(world.posts()) == 2 and len(set(world.posts())) == 1
+    kept = read_job_file(path)
+    assert kept.state == "accepted" and kept.receipt is not None and not body_path(path).exists()
+
+
 @pytest.mark.parametrize(("end", "kept", "errors", "cost"), [
     # Two portions; one more portion, and a request that none of them had; and
     # an order that was refused, when nothing runs.

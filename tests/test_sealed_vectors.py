@@ -76,7 +76,7 @@ RUN = {
     "tool.json": {"set", "about", "create_dry_run", "results", "verify"},
     "answers.json": {"set", "about", "cases", "run_names", "reads_as_received", "partial_read"},
     "spelling.json": {"set", "about", "objects"},
-    # Made by the gateway's own code; the others by a generator and a reference client.
+    # Two jobs that the gateway's own code made, from the create to the last read.
     "gateway/pool-job.json": {"set", "about", "cases"},
     "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
     "primitives/hpke-pq.json": {"source", "randomness", "vectors"},

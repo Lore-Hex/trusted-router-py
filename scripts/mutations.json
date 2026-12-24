@@ -3021,5 +3021,12 @@
     "before": "            runs = tuple(kept_runs_by_index([e for e in kept if isinstance(e, dict)], count))\n",
     "after": "            runs = tuple(kept_runs_by_index([e for e in kept if isinstance(e, dict)], count))\n            runs = runs[:1] * count\n",
     "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-x25519-expired-TrustedRouter]"
+  },
+  {
+    "name": "sealed-pool-repeated-create-is-answered-200",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    if status in (200, 202):\n",
+    "after": "    if status == 202:\n",
+    "test": "tests/test_sealed_batches.py::test_a_repeated_create_of_a_pool_order_is_answered_with_the_order_as_it_is[sync-in_progress]"
   }
 ]
