@@ -1354,15 +1354,15 @@
   {
     "name": "sealed-not-taken-first-attempt-only",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)",
-    "after": "raise _not_taken(outcome, path, first_sending=fresh)",
+    "before": "            first = fresh and attempts == 1\n",
+    "after": "            first = fresh\n",
     "test": "tests/test_sealed_batches.py::test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist"
   },
   {
     "name": "sealed-not-taken-fresh-body-only",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)",
-    "after": "raise _not_taken(outcome, path, first_sending=attempts == 1)",
+    "before": "            first = fresh and attempts == 1\n",
+    "after": "            first = attempts == 1\n",
     "test": "tests/test_sealed_batches.py::test_after_a_lost_answer_an_unknown_field_answer_says_the_batch_may_exist"
   },
   {
@@ -2847,5 +2847,165 @@
     "before": ", body_missing=True)",
     "after": ")",
     "test": "tests/test_sealed_batches.py::test_create_evidence_stays_with_the_original_owner"
+  },
+  {
+    "name": "sealed-pool-refused-term-in-message",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "said = _describe(reply) + (\"\" if param is None else f\", param {param}\")",
+    "after": "said = _describe(reply)",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[max-price-sync]"
+  },
+  {
+    "name": "sealed-pool-refused-term-advice",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    elif outcome.param is not None and outcome.param.startswith(\"pool.\"):\n",
+    "after": "    elif False:\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[max-price-async]"
+  },
+  {
+    "name": "sealed-pool-refused-term-rule",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "_POOL_TERMS.get(outcome.param, \"\") + _NEW_TERMS",
+    "after": "_NEW_TERMS",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[no-on-deadline-sync]"
+  },
+  {
+    "name": "sealed-pool-refused-term-is-final",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        kind = (\"pool_not_taken\" if code == \"sealed_pool_unavailable\" and param == \"pool\"\n                else \"stopped\")\n",
+    "after": "        kind = (\"pool_not_taken\" if code == \"sealed_pool_unavailable\" and param is not None\n                else \"stopped\")\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[too-long-sync]"
+  },
+  {
+    "name": "sealed-pool-param-names-closed",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    return param if param in NAMED_PARAMS else None\n",
+    "after": "    return param\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
+  },
+  {
+    "name": "sealed-pool-param-names-the-model",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "frozenset({\"model\", \"pool\", *(",
+    "after": "frozenset({\"pool\", *(",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
+  },
+  {
+    "name": "sealed-pool-param-is-a-string",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "    return param if isinstance(param, str) else None\n",
+    "after": "    return param  # type: ignore[return-value]\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
+  },
+  {
+    "name": "sealed-pool-form-is-not-the-switch",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        kind = (\"pool_not_taken\" if code == \"sealed_pool_unavailable\" and param == \"pool\"\n                else \"stopped\")\n",
+    "after": "        kind = (\"pool_not_taken\" if param == \"pool\"\n                else \"stopped\")\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
+  },
+  {
+    "name": "sealed-pool-switch-off-may-exist",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        kind = (\"pool_not_taken\" if code == \"sealed_pool_unavailable\" and param == \"pool\"\n                else \"stopped\")\n",
+    "after": "        kind = \"stopped\"\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call]"
+  },
+  {
+    "name": "sealed-pool-switch-off-first-attempt-only",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            first = fresh and attempts == 1\n",
+    "after": "            first = fresh\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call]"
+  },
+  {
+    "name": "sealed-pool-switch-off-fresh-body-only",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            first = fresh and attempts == 1\n",
+    "after": "            first = attempts == 1\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call]"
+  },
+  {
+    "name": "sealed-pool-switch-off-rereads-the-job-file",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            if current.state == \"accepted\":\n                return current  # another call's sending of this body was accepted\n",
+    "after": "            if current.state == \"accepted\" and outcome.kind == \"not_taken\":\n                return current  # another call's sending of this body was accepted\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_made_meanwhile_is_returned[sync]"
+  },
+  {
+    "name": "sealed-pool-param-when-not-taken",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "param=outcome.param)",
+    "after": "param=None)",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_is_not_taken_now_can_be_sent_later[sync]",
+    "expected_count": 3,
+    "occurrence": 0
+  },
+  {
+    "name": "sealed-pool-param-when-uncertain",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "param=outcome.param)",
+    "after": "param=None)",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-this call]",
+    "expected_count": 3,
+    "occurrence": 1
+  },
+  {
+    "name": "sealed-pool-param-when-refused",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "param=outcome.param)",
+    "after": "param=None)",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[open-sync]",
+    "expected_count": 3,
+    "occurrence": 2
+  },
+  {
+    "name": "sealed-create-error-keeps-param",
+    "file": "src/trustedrouter/_sealed_errors.py",
+    "before": "        self.param = param\n",
+    "after": "        self.param = None\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[too-short-sync]"
+  },
+  {
+    "name": "sealed-read-window-of-a-pool-order",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "days = 25 if is_pool_batch(batch_id) else 28",
+    "after": "days = 28",
+    "test": "tests/test_sealed_batches.py::test_a_closed_read_window_is_told_by_the_kind_of_batch[sync-pool]"
+  },
+  {
+    "name": "sealed-read-window-of-a-managed-batch",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "days = 25 if is_pool_batch(batch_id) else 28",
+    "after": "days = 25",
+    "test": "tests/test_sealed_batches.py::test_a_closed_read_window_is_told_by_the_kind_of_batch[sync-managed]"
+  },
+  {
+    "name": "sealed-pool-readme-example-waits-long-enough",
+    "file": "README.md",
+    "before": "job.wait(timeout=30 * 3600)",
+    "after": "job.wait(timeout=26 * 3600)",
+    "test": "tests/test_sealed_batches.py::test_the_readmes_pool_order_can_be_run_as_it_stands"
+  },
+  {
+    "name": "sealed-pool-readme-example-says-cancel",
+    "file": "README.md",
+    "before": "pool={\"max_price\": \"85%\", \"finish_within\": \"4h\", \"on_deadline\": \"cancel\"},",
+    "after": "pool={\"max_price\": \"85%\", \"finish_within\": \"4h\"},",
+    "test": "tests/test_sealed_batches.py::test_the_readmes_pool_order_can_be_run_as_it_stands"
+  },
+  {
+    "name": "sealed-gateway-job-privacy-left-out",
+    "file": "src/trustedrouter/_sealed_formats.py",
+    "before": "{\"on_deadline\": \"spot\", \"min_privacy\": \"confidential\"}",
+    "after": "{\"on_deadline\": \"spot\", \"min_privacy\": \"open\"}",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-x25519-expired-TrustedRouter]"
+  },
+  {
+    "name": "sealed-gateway-job-answers-of-several-runs",
+    "file": "src/trustedrouter/_sealed_checks.py",
+    "before": "            runs = tuple(kept_runs_by_index([e for e in kept if isinstance(e, dict)], count))\n",
+    "after": "            runs = tuple(kept_runs_by_index([e for e in kept if isinstance(e, dict)], count))\n            runs = runs[:1] * count\n",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-x25519-expired-TrustedRouter]"
   }
 ]

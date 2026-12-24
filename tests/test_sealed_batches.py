@@ -4154,6 +4154,10 @@ async def test_an_answer_is_said_to_be_about_what_the_caller_gave_alone(
     model = await refused("model.sealed.json", "bad_request", "model")
     assert model.param == "model" and "(400 bad_request, param model);" in str(model)
     assert "terms" not in str(model)
+    # The form of the pool: whether such orders are taken is another matter.
+    form = await refused("form.sealed.json", "bad_request", "pool")
+    assert form.param == "pool" and "(400 bad_request, param pool);" in str(form)
+    assert "Pool orders" not in str(form) and "terms" not in str(form)
     # Nothing else that an answer names is repeated.
     others: list[object] = [UNNAMED, f"pool.{UNNAMED}", "pool.", "seal.suite", "", None, 7,
                             ["pool"], {"pool": "pool"}]
