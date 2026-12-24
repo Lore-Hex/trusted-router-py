@@ -1,8 +1,8 @@
 {
   "source": "Lore-Hex/quill-cloud-proxy testdata/sealed-batches",
-  "commit": "c64de5db2f9e133529b16ae8ad6db83843adae79",
+  "commit": "7afe4ade94133ee265bcf0441a69c2a4f8c8d008",
   "files": {
-    "README.md": "a4949a7acfac7332590db846aa53e1202006f5dcca6ded249c28ce290b81176d",
+    "README.md": "4f3cbe698b6166868547214ebd072e488fdc3e5b37bb582a4e0547804a49fd28",
     "answers.json": "53eee3c85bf453ead49e831198ad0c7a75267d14e28ab1609adc08e408c5cb49",
     "deletion-marker.json": "b492093a58d6c24b1a10545fa42b8f3f55d469e9ba04dce204f10a594667bffb",
     "epochs.json": "58390696fb52fe8e1d10eed46a499bca89d66357f827abf0c16576dacd8211e5",
