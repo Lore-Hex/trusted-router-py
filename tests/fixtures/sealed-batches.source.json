@@ -1,11 +1,12 @@
 {
   "source": "Lore-Hex/quill-cloud-proxy testdata/sealed-batches",
-  "commit": "3e9a68bc6caa221559c4658563a9b5fb7738326d",
+  "commit": "7afe4ade94133ee265bcf0441a69c2a4f8c8d008",
   "files": {
-    "README.md": "7610e46994e81f74e848f6a7a979c1831cfabfa67588701d44037badb889c68d",
+    "README.md": "4f3cbe698b6166868547214ebd072e488fdc3e5b37bb582a4e0547804a49fd28",
     "answers.json": "53eee3c85bf453ead49e831198ad0c7a75267d14e28ab1609adc08e408c5cb49",
     "deletion-marker.json": "b492093a58d6c24b1a10545fa42b8f3f55d469e9ba04dce204f10a594667bffb",
     "epochs.json": "58390696fb52fe8e1d10eed46a499bca89d66357f827abf0c16576dacd8211e5",
+    "gateway/pool-job.json": "dc62b00d49f3fe368421e51bccbf26d4df726668731e9c883ecdfb9521b4a65f",
     "header-and-id.json": "1e4a71a4b933b074629373ae44c27ecbfce33859fd4ca27dc5a437c0d31bc8ff",
     "job-file.json": "3c64ce8173d1b80d617983ce66e8d6ba87c6c815f8874139f4b1e16a91da5e27",
     "primitives/hpke-pq.json": "50d8c47466ff47c7500abaffbe2eb3b780783b5bfb8910bec20265e1db0cc841",

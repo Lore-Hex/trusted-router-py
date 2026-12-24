@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.14.0 (unreleased)
+
+- Sealed Pool orders are part of the preview: `client.batches.create(pool=...)`,
+  on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with a grade as
+  the model. For now a sealed order takes a `finish_within` from 60 seconds to
+  three days, `"on_deadline": "cancel"`, which has to be given, and confidential
+  providers only. The README says how such an order ends, what it costs and what
+  stays visible. What is sealed has not changed.
+- When the gateway does not take a term, `create` names it: in the message, which
+  says what a sealed order may have there, and in the new
+  `SealedCreateError.param` (`pool.on_deadline`, say). For a model that is no grade
+  it says which grades there are.
+- When the gateway takes no sealed Pool orders from the account
+  (`sealed_pool_unavailable`, `param` is `pool`), `create` returns the job if its job
+  file already has an acceptance. Otherwise the error says that the same bytes can go
+  later, as long as no acceptance is known. If the client knows that the body may have
+  been sent before, it is a `SealedCreateUncertainError`: the earlier sending may have
+  been accepted, so `refresh()` the job first, once no other call is working on its job
+  file. Before, the error said that sending the body again would not help.
+- The errors that report `410 batch_expired` for a Pool order say that reading ends 25
+  days after `ended_at`. They said 28, which is right for the other sealed batches.
+
 ## 0.13.1
 
 - Support the `verified` privacy floor with data collection denied. The existing `confidential` spelling remains available.

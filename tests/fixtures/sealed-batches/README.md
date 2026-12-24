@@ -24,6 +24,21 @@ client's checks should conclude from the files: it holds its own table of
 which check refuses each case of `answers.json`, and the generator refuses
 to write a case that its own client accepts when it should not.
 
+`gateway/pool-job.json` is the one file that the gateway's own code made. A
+Go test sends two creates to the gateway's create, lets its worker run the
+jobs and reads them, all with stand-ins for the store, the Pool's book and
+the provider. In `enclave-go`:
+
+    go test ./internal/batch -run '^TestSharedPoolJobs$'                    # check the file
+    go test ./internal/batch -run '^TestSharedPoolJobs$' -update-pool-job   # make new creates and rewrite it
+
+The gateway seals its answers with new randomness each time, so a rewritten
+file never has the same bytes. The check reads the file as a client does,
+sends the file's creates to the gateway once more, and compares what comes
+back with what the file has: every byte but the sealing of the answers and
+the signatures over it, the names of the runs, which come from the store, and
+the time at which a gateway came to finish the job.
+
 Beyond their own tests, the vectors were checked outside this repository's
 CI with Go 1.26.12's standard library: `crypto/hpke` derived the same key
 pairs, opened every sealed request, answer and validation detail, and
@@ -101,6 +116,7 @@ not verify).
 | `job-file.json` | Job file | For each result suite: a job file in each state, one with `external` and one with `replaces`, each with the key pair from its seed and an answer that opens under it, and one whose seed does not give its public key; then a file in another spelling, one whose custom ids need escapes, a member given twice whose last value counts (accepted, and refused by the rule a wrong last value breaks), and files that break one rule each (not JSON, an unknown or missing member, `null` for an absent member, both `private_seed` and `external`, a newer `v` (refused as newer) and another, a batch id, model or result key that does not fit, an epoch the document does not name or whose signing key or times are not the document's, a header whose sealing key the epoch does not hold, a body or a refusal in an accepted file, a receipt or a refusal in a sealed file, a refused file without its refusal, a receipt or refusal that does not verify, custom ids of another count, a file that replaces itself or names a batch whose id is not its header's and enc's hash); for each file the bytes every writer makes of it |
 | `tool.json` | Tool | `create --dry-run` for each suite, for an X-Wing create with an X25519 result key, and with job files whose names hold `&` and characters outside ASCII (printed as the job file spells text: `&` as it is, the others as `\u` escapes), with given randomness (its requests.jsonl, one of them spelled as a person may write it, with CR LF and no line ending after the last line; the plaintexts, each a line's exact bytes; what it prints, the job file and body file it writes), and `results` and `verify` on a read that holds, a summary changed after signing, an answer with a changed byte and a shortened set (what each prints on stdout, its exit code, and the answers.jsonl that `results` writes; a refusal prints `verified` false and the check's number only, and says why on stderr, which is not pinned) |
 | `spelling.json` | (Appendix B) | For each JSON object of Appendix C's table, its valid bytes and the variants a reader refuses: white space, a trailing new line, an unknown, duplicate or missing field, fields out of order, upper-case hex, base64 without its padding or not canonical, an integer with a leading zero, above 2^53, negative or with a fraction or exponent (on the first integer that is not a constant), an escape, a byte that is not ASCII |
+| `gateway/pool-job.json` | | Two Pool jobs from their create to what the client reads, one for each suite: what the client knows from its create, under the names that `answers.json` has, with the API key and the custom ids; the create's body (`create_body_json`) and the `202` to it (`create_response_json`); a read while the job runs (`running_response_json`) and the read of the finished job (`read_response_json`); `runs_in_store`, for each request the runs whose answers the gateway's store had at the end, which no client sees; and `expect`, what the client has to find: the summary's status, counts and times, the three sums of its usage (which also has `is_byok`, false here), each request's run and the text its answer opens to, and the status and counts of the running read. In `pool-x25519-expired` the order was filled for two of three requests, request 1 was run twice, and the summary names its second run; in `pool-xwing-refused` the account had too little credit for the order |
 | `primitives/hpke-rfc9180.json` | | Published: RFC 9180's vector for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, in the accumulated form of Go 1.26.12's `src/crypto/hpke/testdata/rfc9180.json`, with the accumulation written out |
 | `primitives/hpke-pq.json` | | Published: draft-ietf-hpke-pq's vectors for ML-KEM-768 (KEM 0x0041) and for MLKEM768-X25519, that is X-Wing (KEM 0x647a), with HKDF-SHA256, as Go 1.26.12 carries them in `src/crypto/hpke/testdata/hpke-pq.json` |
 | `primitives/mlkem768-accumulated.json` | | Published: C2SP CCTV's accumulated vectors for ML-KEM-768 (100 and 10,000 iterations), with the values Go 1.26.12 checks in `src/crypto/mlkem/mlkem_test.go` |

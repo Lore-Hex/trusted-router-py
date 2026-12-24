@@ -55,6 +55,7 @@ from trustedrouter._sealed_formats import (
     MAX_REFUSAL_ANSWER_BYTES,
     MAX_REJECTED_ANSWER_BYTES,
     MAX_REQUESTS,
+    POOL_FIELDS,
     RETURNED_ANSWER,
     FinishedRead,
     Header,
@@ -67,7 +68,9 @@ from trustedrouter._sealed_formats import (
     detail_from_answer,
     encode_seal_block,
     error_code,
+    error_param,
     finished_read_parts,
+    is_pool_batch,
     item_aad,
     owner_hash,
     parse_sealed_create,
@@ -230,7 +233,7 @@ def _sealing(reply: Reply) -> Sealing:
 # The codes of the gateway's answers that the SDK names: those of the batch
 # routes in step 3's and step 4's tables, those that the gateway's rollout of
 # sealed batches answers a create with (creates closed for a while, a sealed
-# create with a pool where none is taken, one for a model that calls several
+# create with a pool that it does not take, one for a model that calls several
 # others), those of today's create that a sealed one keeps (a body or an input
 # over its limit, an endpoint without batches), and those of any route the SDK's
 # sealed calls can meet (a 400, a 401, a 404). What an answer says goes into an
@@ -247,6 +250,9 @@ NAMED_CODES: Final = frozenset({
     "unsupported_endpoint",
 })
 UNKNOWN_CODE: Final = "unknown_code"
+# What the caller gave a create that an answer's ``error.param`` can be about:
+# the model, the pool, or one of its terms. The SDK names no other.
+NAMED_PARAMS: Final = frozenset({"model", "pool", *(f"pool.{name}" for name in POOL_FIELDS)})
 # The statuses of a batch that the SDK names, as the gateway's batch object
 # says them; any other is reported as "unknown".
 NAMED_STATUSES: Final = frozenset({
@@ -284,6 +290,15 @@ def _code(reply: HttpAnswer, limit: int | None = 64 * 1024) -> str | None:
     if code is None:
         return None
     return code if code in NAMED_CODES else UNKNOWN_CODE
+
+
+def _param(reply: HttpAnswer) -> str | None:
+    """The answer's ``error.param``, when it is one of ``NAMED_PARAMS``."""
+    try:
+        param = error_param(read_api_answer(reply.body, limit=64 * 1024, what="answer"))
+    except SealedFormatError:
+        return None
+    return param if param in NAMED_PARAMS else None
 
 
 def _retry_after(reply: HttpAnswer | NoAnswer) -> float | None:
@@ -809,7 +824,8 @@ def resend(ctx: Context, *, job_file: Path, seconds: float,
         return _accept(job_file, job, found.receipt)
     raise SealedCreateUncertainError(
         "the stored body is gone, so the create cannot be sent again; a read of the batch "
-        "by its id found nothing that the epoch signed. The batch may exist all the same",
+        "by its id found nothing that the epoch signed. The batch may exist all the same: "
+        "refresh() the job to see what the gateway says of it",
         reason="body_missing", outcome="uncertain", job_file=job_file)
 
 
@@ -840,6 +856,7 @@ class _Outcome:
     receipt: bytes | None = field(default=None, repr=False)
     refusal: bytes | None = field(default=None, repr=False)
     retry_after: float | None = None
+    param: str | None = None
 
 
 def _unknown_field_seal(reply: HttpAnswer) -> bool:
@@ -888,7 +905,11 @@ def classify_create(reply: HttpAnswer | NoAnswer, view: checks.BatchView) -> _Ou
             return _Outcome("rejected", code)
         if code != "sealed_request_invalid" and _unknown_field_seal(reply):
             return _Outcome("not_taken", "sealed_batches_not_taken")
-        return _Outcome("stopped", code or "bad_request", _describe(reply))
+        param = _param(reply)
+        said = _describe(reply) + ("" if param is None else f", param {param}")
+        kind = ("pool_not_taken" if code == "sealed_pool_unavailable" and param == "pool"
+                else "stopped")
+        return _Outcome(kind, code or "bad_request", said, param=param)
     if status == 410:
         return _Outcome("gone", _code(reply) or "gone", _describe(reply))
     if status == 429 or status >= 500:
@@ -967,13 +988,18 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
                 refusal_reason=outcome.reason, job_file=path, status_code=409)
         if outcome.kind == "rejected" and isinstance(reply, HttpAnswer):
             raise _rejected(reply, view, job, path, external)
-        if outcome.kind == "not_taken":
+        if outcome.kind in ("not_taken", "pool_not_taken"):
             current = _current(path, job)
             if current.state == "accepted":
                 return current  # another call's sending of this body was accepted
-            raise _not_taken(outcome, path, first_sending=fresh and attempts == 1)
+            first = fresh and attempts == 1
+            if outcome.kind == "not_taken":
+                raise _not_taken(outcome, path, first_sending=first)
+            # A refusal in the file is another call's: this body was sent before.
+            raise _pool_not_taken(outcome, path,
+                                  first_sending=first and current.state == "sealed")
         if outcome.kind in ("stopped", "gone"):
-            raise _stopped(outcome, reply, path)
+            raise _stopped(outcome, reply, path, view.batch_id)
         wait = _pause_for(outcome.retry_after, pause)
         pause = min(pause * 2, _LAST_PAUSE)
         if not (yield from _paused_within(ctx, deadline, wait)):
@@ -1006,6 +1032,35 @@ def _not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedC
         reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400)
 
 
+def _pool_not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> SealedCreateError:
+    """An instance takes no sealed Pool orders from this account now. It says
+    so to a repeated create too, also when the batch exists, since the gateway
+    can stop taking such creates while it goes on with the orders it has. So
+    after an earlier sending nothing is settled, and a read may tell more: how
+    the order stands, or that the time for reading it is over. This call knows its
+    own attempts and what the job file records. Another sending of the body is
+    recorded there only once something signed has come back for it."""
+    if first_sending:
+        return SealedCreateError(
+            f"the gateway takes no sealed Pool orders from this account now ({outcome.detail}). It "
+            "did not take this sending of the body, and the SDK does not seal again by itself. If "
+            "anything else may have sent the same body (another call with this job file, or a hook "
+            "or a transport of your HTTP client that sends a request again), an order may exist: "
+            "refresh() the job first, once no other call is working on its job file. The job file "
+            "and the stored body are kept. As long as no acceptance is known, create(job_file=...) "
+            "can send the same bytes again once the gateway takes sealed Pool orders. The answer "
+            "is not signed, so it proves nothing about the batch.",
+            reason=outcome.reason, outcome="stopped", job_file=path, status_code=400,
+            param=outcome.param)
+    return SealedCreateUncertainError(
+        f"an instance of the gateway takes no sealed Pool orders from this account now "
+        f"({outcome.detail}). This body may have been sent before, and an earlier sending may "
+        "have been accepted: refresh() the job first, once no other call is working on its job "
+        f"file. {_MAY_EXIST}",
+        reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400,
+        param=outcome.param)
+
+
 # Answers after which the same bytes may go through later, once the cause is
 # put right (a key, an access, a route or a size limit on the way).
 _SEND_LATER: Final = (401, 403, 404, 413)
@@ -1018,19 +1073,41 @@ _KEY_LOST: Final = (
     "after confirming the loss, submit a new batch with a new job file. "
     "The SDK will not resubmit automatically."
 )
-_BATCH_EXPIRED: Final = (
-    "The 28-day read window from ended_at has closed. The gateway no longer serves "
-    "the results. Keep the job file and any results you saved."
-)
+# What the model and the terms of a sealed Pool order may be, for the answer that
+# refuses one.
+_POOL_TAKES: Final = {
+    "model": 'A Pool order takes a grade as its model: "advanced", "professional" or '
+             '"efficient". ',
+    "pool.max_price": 'A Pool order takes as max_price a percentage in quotes from "0.01%" to '
+                      '"10000%", with at most two decimal places ("85%", say). ',
+    "pool.finish_within": 'A sealed Pool order takes a finish_within from 60 seconds to three '
+                          'days, as a whole number with s, m, h or d ("4h", say), and not '
+                          '"instant". ',
+    "pool.on_deadline": 'A sealed Pool order needs "on_deadline": "cancel". Left out, it means '
+                        '"spot", which a sealed order cannot have. ',
+    "pool.min_privacy": 'A sealed Pool order takes "confidential" as min_privacy, or none. ',
+}
+_POOL_SEALED: Final = ("The model and the terms are part of what was sealed: to change one, create "
+                       "a new batch with a new job file.")
 
 
-def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> SealedCreateError:
+def _batch_expired(batch_id: str) -> str:
+    """What ``410 batch_expired`` says of this batch, by its kind."""
+    days = 25 if is_pool_batch(batch_id) else 28
+    return (f"The {days}-day read window from ended_at has closed. The gateway no longer serves "
+            "the results. Keep the job file and any results you saved.")
+
+
+def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path,
+             batch_id: str) -> SealedCreateError:
     status = reply.status if isinstance(reply, HttpAnswer) else None
     hint = ""
     if status == 410 and outcome.reason == "sealing_key_lost":
         hint = " " + _KEY_LOST
     elif status == 410 and outcome.reason == "batch_expired":
-        hint = " " + _BATCH_EXPIRED
+        hint = " " + _batch_expired(batch_id)
+    elif outcome.param is not None and outcome.param != "pool" and is_pool_batch(batch_id):
+        hint = " " + _POOL_TAKES.get(outcome.param, "") + _POOL_SEALED
     if isinstance(reply, HttpAnswer) and not reply.body_read:
         again = ("why is not known, and the SDK does not seal again by itself. The job file and "
                  "the stored body are kept: create(job_file=...) on a client without that hook "
@@ -1045,7 +1122,8 @@ def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path) -> Sea
     return SealedCreateError(
         f"the gateway said no ({outcome.detail}); {again}{hint} The answer is not signed, so "
         f"it proves nothing about the batch.",
-        reason=outcome.reason, outcome=outcome.kind, job_file=path, status_code=status)
+        reason=outcome.reason, outcome=outcome.kind, job_file=path, status_code=status,
+        param=outcome.param)
 
 
 def _rejected(reply: HttpAnswer, view: checks.BatchView, job: JobFile, path: Path,
@@ -1188,7 +1266,8 @@ def _gone(reply: HttpAnswer, job: JobFile) -> SealedBatchReadError:
         return SealedBatchReadError("the batch was deleted; its answers are gone",
                                     reason=code, outcome="deleted", status_code=410)
     if reply.status == 410 and code == "batch_expired":
-        return SealedBatchReadError(_BATCH_EXPIRED, reason=code, outcome="expired", status_code=410)
+        return SealedBatchReadError(_batch_expired(job.batch_id), reason=code, outcome="expired",
+                                    status_code=410)
     if reply.status == 410 and code == "sealing_key_lost":
         return SealedBatchReadError(_KEY_LOST, reason=code, outcome="key_lost", status_code=410)
     if reply.status == 404:

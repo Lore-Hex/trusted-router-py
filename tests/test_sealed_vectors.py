@@ -30,7 +30,7 @@ import httpx
 import pytest
 
 import trustedrouter.batches as batches
-from trustedrouter import TrustedRouter
+from trustedrouter import AsyncTrustedRouter, TrustedRouter, _transport
 from trustedrouter import __main__ as cli
 from trustedrouter import _sealed_checks as checks
 from trustedrouter import _sealed_crypto as crypto
@@ -51,7 +51,7 @@ from trustedrouter._sealed_trust import CheckedSealingKey, EpochKey, KeyEvidence
 
 pytest.importorskip("cryptography")
 
-from sealed_standin import API_KEY, ROOT, unknown_field_seal
+from sealed_standin import API_KEY, ROOT, StandIn, unknown_field_seal
 from sealed_xwing import XWING_REQUIRED, xwing_here
 
 VECTORS = Path(__file__).parent / "fixtures" / "sealed-batches"
@@ -76,6 +76,8 @@ RUN = {
     "tool.json": {"set", "about", "create_dry_run", "results", "verify"},
     "answers.json": {"set", "about", "cases", "run_names", "reads_as_received", "partial_read"},
     "spelling.json": {"set", "about", "objects"},
+    # Two jobs that the gateway's own code made, from the create to the last read.
+    "gateway/pool-job.json": {"set", "about", "cases"},
     "primitives/hpke-rfc9180.json": {"source", "accumulation", "vectors"},
     "primitives/hpke-pq.json": {"source", "randomness", "vectors"},
     "sealing-document.json": {
@@ -357,6 +359,16 @@ def test_the_sync_script_copies_a_commit_and_finds_a_stale_copy(
     document = json.loads(record.read_bytes())
     assert document["commit"] == commit
     assert document["files"] == {n: hashlib.sha256(d).hexdigest() for n, d in source.items()}
+    assert sync(write=False) == 0
+    # A directory that the gateway's vectors get later is found, and copied too.
+    (vectors_dir / "gateway").mkdir()
+    (vectors_dir / "gateway" / "d.json").write_bytes(b"4")
+    _git(gateway, "add", "testdata/sealed-batches/gateway")
+    _git(gateway, "commit", "-q", "-m", "a directory more")
+    assert sync(write=False) == 1
+    assert sync(write=True) == 0
+    assert script["files"](copy) == {**source, "gateway/d.json": b"4"}
+    assert json.loads(record.read_bytes())["files"].keys() == {*source, "gateway/d.json"}
     assert sync(write=False) == 0
     (copy / "a.json").write_bytes(b"9")
     assert sync(write=False) == 1
@@ -1673,3 +1685,146 @@ def test_the_tools_pending_commands_are_not_there(
     assert (ended.value.code == 0) is there and bool(told.out) is there
     if not there:
         assert ended.value.code == 2 and f"batch {args[1]}" not in told.err
+
+
+# --- Pool jobs that the gateway's own code made, read the public way --------------
+
+GATEWAY_JOBS = taken("gateway/pool-job.json", "cases")
+
+
+def test_the_gateways_jobs_have_the_members_that_the_test_below_reads() -> None:
+    assert [(case["name"], case["result_key"]["suite"]) for case in GATEWAY_JOBS] == [
+        ("pool-x25519-expired", formats.SUITE_X25519), ("pool-xwing-refused", formats.SUITE_XWING)]
+    for case in GATEWAY_JOBS:
+        assert case.keys() == {
+            "name", "kind", "batch_id", "count", "header_b64", "header_hash_hex", "enc_b64",
+            "epoch", "signing_key", "result_key", "api_key_preimage", "custom_ids",
+            "create_body_json", "create_response_json", "running_response_json",
+            "read_response_json", "runs_in_store", "expect"}
+        assert case["expect"].keys() == {
+            "running", "status", "completed", "failed", "usage", "created_at", "finalized_at",
+            "ended_at", "answers"}
+
+
+def gateway_job(case: dict[str, Any], path: Path, *, kept_elsewhere: bool) -> None:
+    """The two files that a create leaves before it sends the case's body:
+    what the case's client knows, and sealing-document.json's evidence for the
+    epoch's key. With ``kept_elsewhere`` the job file only names the result
+    key, as for one that the caller passed in."""
+    header, key, record = b64(case["header_b64"]), case["result_key"], EPOCHS["epoch"]["record"]
+    parsed, valid = formats.parse_header(header), KEY_DOCUMENT["valid"]
+    envelope = json.loads(valid["answer_json"])
+    path.write_bytes(jobfile.job_file_bytes(jobfile.JobFile(
+        batch_id=case["batch_id"], endpoint=parsed.endpoint, model=parsed.model,
+        count=case["count"], header=header, enc=b64(case["enc_b64"]),
+        result_key=jobfile.ResultKeyRecord(
+            key["suite"], b64(key["public_b64"]),
+            None if kept_elsewhere else bytes.fromhex(key["seed_hex"]),
+            "kept elsewhere" if kept_elsewhere else None),
+        epoch=jobfile.EpochRef(case["epoch"], SIGNING[case["signing_key"]],
+                               record["seal_not_after"], record["open_not_after"]),
+        key_evidence=KeyEvidence(b64(envelope["document"]), envelope["att"],
+                                 valid["custody_list_json"].encode(),
+                                 valid["custody_bundle_json"].encode()),
+        body=jobfile.body_file_name(path), custom_ids=tuple(case["custom_ids"]))))
+    (path.parent / jobfile.body_file_name(path)).write_bytes(case["create_body_json"].encode())
+
+
+async def _come(given: Any) -> Any:
+    """What a call of either client comes to; of its results, all of them."""
+    if hasattr(given, "__aiter__"):
+        return [item async for item in given]
+    if hasattr(given, "__await__"):
+        return await given
+    return list(given) if hasattr(given, "__next__") else given
+
+
+@pytest.mark.parametrize("client_type", [TrustedRouter, AsyncTrustedRouter])
+@pytest.mark.parametrize("case", GATEWAY_JOBS, ids=lambda c: c["name"])
+async def test_a_client_reads_the_pool_jobs_that_the_gateway_made(
+    case: dict[str, Any], client_type: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expect, path, standin = case["expect"], tmp_path / "order.sealed.json", StandIn()
+    pauses: list[float] = []
+
+    async def apause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr(_transport, "pause", pauses.append)
+    monkeypatch.setattr(_transport, "apause", apause)
+
+    def says(status: int, member: str) -> Callable[[httpx.Request], httpx.Response]:
+        return lambda request: httpx.Response(status, content=case[member].encode(),
+                                              headers={"content-type": "application/json"})
+
+    def open_job() -> Any:
+        """The job from its file alone, on a client of its own."""
+        transport = httpx.MockTransport(standin.handler)
+        http = (httpx.Client if client_type is TrustedRouter else httpx.AsyncClient)
+        client = client_type(api_key=case["api_key_preimage"], base_url=f"{ROOT}/v1",
+                             telemetry=False, client=http(transport=transport))
+        return client.batches.open(path), client
+
+    def reads() -> list[tuple[str, str, str]]:
+        """What each read so far named: the batch in its path, and both of its
+        sealed headers, by the names that the gateway knows."""
+        return [(r.url.path, r.headers["tr-sealed-header"], r.headers["tr-sealed-enc"])
+                for r in standin.seen if r.method == "GET"]
+
+    named = (f"/api/beta/batches/{case['batch_id']}", case["header_b64"], case["enc_b64"])
+    opens = not needs_xwing(case["result_key"]["suite"])
+    gateway_job(case, path, kept_elsewhere=not opens)
+    if not opens:
+        # Without ML-KEM-768 the SDK takes no job file with this key's seed. With
+        # the key kept elsewhere it takes every step but the opening of the answers.
+        refused_by_name(lambda: gateway_job(case, path, kept_elsewhere=False))
+
+    # The create goes as the gateway got it, for the header that the gateway
+    # made of it, and its answer is one that the SDK accepts.
+    job, client = open_job()
+    assert (job.id, job.state) == (case["batch_id"], "sealed")
+    standin.create_answers.append(says(202, "create_response_json"))
+    created = await _come(client.batches.create(job_file=path))
+    assert (created.id, created.state) == (case["batch_id"], "accepted")
+    assert [(r.method, r.content) for r in standin.seen] == [
+        ("POST", case["create_body_json"].encode())]
+    kept = jobfile.read_job_file(path)
+    seal = json.loads(case["create_response_json"])["seal"]
+    assert kept.receipt == b64(seal["receipt"]) and seal["header_hash"] == case["header_hash_hex"]
+    assert [p.name for p in tmp_path.glob("order.*")] == [path.name]
+
+    # A read while it runs: the gateway's status and counts, no summary.
+    standin.read_answers.append(says(200, "running_response_json"))
+    running = await _come(open_job()[0].refresh())
+    counts = expect["running"]
+    assert (running.status, running.ended, running.summary) == (counts["status"], False, None)
+    assert running.receipt_verified and reads() == [named]
+    assert running.request_counts == {"total": case["count"], "completed": counts["completed"],
+                                      "failed": counts["failed"]}
+
+    # wait() goes on past such a read, and ends on the signed summary.
+    standin.read_answers.extend([says(200, "running_response_json"),
+                                 says(200, "read_response_json")])
+    ended = await _come(open_job()[0].wait(timeout=3600))
+    assert len(pauses) == 1 and (ended.status, ended.ended) == (expect["status"], True)
+    summary = ended.summary
+    said = ("status", "completed", "failed", "created_at", "finalized_at", "ended_at")
+    assert {name: getattr(summary, name) for name in said} == {name: expect[name] for name in said}
+    assert summary.count == case["count"]
+    assert {name: summary.usage[name] for name in expect["usage"]} == expect["usage"]
+    assert reads() == [named] * 3
+    if not opens:
+        return
+
+    # One answer for each request, from the run that the summary names for it.
+    standin.read_answers.append(says(200, "read_response_json"))
+    results = await _come(open_job()[0].results())
+    assert [(r.index, r.custom_id, r.run, r.plaintext.decode()) for r in results] == [
+        (a["index"], a["custom_id"], a["run"], a["plaintext"]) for a in expect["answers"]]
+    assert [r.custom_id for r in results] == case["custom_ids"]
+    for result, runs in zip(results, case["runs_in_store"], strict=True):
+        text = json.loads(result.plaintext)
+        assert (result.response, result.error) == (text["response"], text["error"])
+        assert (result.response is None) != (result.error is None) and result.run in runs
+    assert sum(r.error is not None for r in results) == expect["failed"]
+    assert reads() == [named] * 4 and standin.create_answers == standin.read_answers == []
