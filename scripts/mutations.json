@@ -2944,7 +2944,7 @@
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "            if current.state == \"accepted\":\n                return current  # another call's sending of this body was accepted\n",
     "after": "            if current.state == \"accepted\" and outcome.kind == \"not_taken\":\n                return current  # another call's sending of this body was accepted\n",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_made_meanwhile_is_returned[sync]"
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_denied[sync-accepted]"
   },
   {
     "name": "sealed-pool-param-when-not-taken",
@@ -3028,5 +3028,61 @@
     "before": "    if status in (200, 202):\n",
     "after": "    if status == 202:\n",
     "test": "tests/test_sealed_batches.py::test_a_repeated_create_of_a_pool_order_is_answered_with_the_order_as_it_is[sync-in_progress]"
+  },
+  {
+    "name": "sealed-pool-switch-off-recorded-refusal-is-a-sending",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "first_sending=first and current.state == \"sealed\")",
+    "after": "first_sending=first)",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_denied[sync-refused]"
+  },
+  {
+    "name": "sealed-pool-switch-off-first-sending-says-refresh",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            \"refresh() the job first. The job file and the stored body are kept: once the gateway \"\n",
+    "after": "            \"The job file and the stored body are kept: once the gateway \"\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_denied[async-nothing]"
+  },
+  {
+    "name": "sealed-pool-switch-off-promises-no-results",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "This body may have been sent before, and an earlier sending may \"\n        f\"have been accepted: refresh() the job first, to find out. {_MAY_EXIST}\",\n",
+    "after": "This body may have been sent before. An order that was \"\n        f\"taken then goes on and can be read, so refresh() the job first. {_MAY_EXIST}\",\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call]"
+  },
+  {
+    "name": "sealed-pool-switch-off-warns-of-a-second-charge",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "refresh() the job first, to find out. {_MAY_EXIST}\",",
+    "after": "refresh() the job first, to find out. \",",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-another call]"
+  },
+  {
+    "name": "sealed-pool-refused-price-rule",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"pool.max_price\": 'A Pool order takes as max_price a percentage in quotes from \"0.01%\" to '\n                      '\"10000%\", with at most two decimal places (\"85%\", say). ',\n",
+    "after": "",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[max-price-sync]"
+  },
+  {
+    "name": "sealed-pool-refused-finish-within-form",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "'days, as a whole number with s, m, h or d (\"4h\", say), and not '\n                          '\"instant\". ',\n",
+    "after": "'days, and not \"instant\". ',\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[too-short-async]"
+  },
+  {
+    "name": "sealed-pool-every-name-has-its-rule",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    \"pool.max_price\": ",
+    "after": "    \"pool.price\": ",
+    "test": "tests/test_sealed_batches.py::test_whatever_an_error_names_has_its_rule"
+  },
+  {
+    "name": "sealed-create-without-its-body-points-to-refresh",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "The batch may exist all the same: \"\n        \"refresh() the job to see what the gateway says of it\",\n",
+    "after": "The batch may exist all the same\",\n",
+    "test": "tests/test_sealed_batches.py::test_with_the_body_gone_a_refresh_says_what_the_gateway_answers[sync]"
   }
 ]

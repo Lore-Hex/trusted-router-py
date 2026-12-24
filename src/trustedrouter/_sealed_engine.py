@@ -824,7 +824,8 @@ def resend(ctx: Context, *, job_file: Path, seconds: float,
         return _accept(job_file, job, found.receipt)
     raise SealedCreateUncertainError(
         "the stored body is gone, so the create cannot be sent again; a read of the batch "
-        "by its id found nothing that the epoch signed. The batch may exist all the same",
+        "by its id found nothing that the epoch signed. The batch may exist all the same: "
+        "refresh() the job to see what the gateway says of it",
         reason="body_missing", outcome="uncertain", job_file=job_file)
 
 
@@ -994,7 +995,9 @@ def send(ctx: Context, path: Path, job: JobFile, body: bytes, deadline: float, *
             first = fresh and attempts == 1
             if outcome.kind == "not_taken":
                 raise _not_taken(outcome, path, first_sending=first)
-            raise _pool_not_taken(outcome, path, first_sending=first)
+            # A refusal in the file is another call's: this body was sent before.
+            raise _pool_not_taken(outcome, path,
+                                  first_sending=first and current.state == "sealed")
         if outcome.kind in ("stopped", "gone"):
             raise _stopped(outcome, reply, path, view.batch_id)
         wait = _pause_for(outcome.retry_after, pause)
@@ -1033,20 +1036,25 @@ def _pool_not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> Se
     """An instance takes no sealed Pool orders from this account now. It says
     so to a repeated create too, also when the batch exists, since the gateway
     can stop taking such creates while it goes on with the orders it has. So
-    after an earlier sending nothing is settled, and a read tells more."""
+    after an earlier sending nothing is settled, and a read tells more: how the
+    order stands, or that the time for reading it is over. This call knows its
+    own attempts and what the job file records. Another sending of the body is
+    recorded there only once something signed has come back for it."""
     if first_sending:
         return SealedCreateError(
-            f"the gateway takes no sealed Pool orders from this account now ({outcome.detail}), "
-            "and the SDK does not seal again by itself. The job file and the stored body are "
-            "kept: once the gateway takes them, create(job_file=...) sends the same bytes again. "
-            "The answer is not signed, so it proves nothing about the batch.",
+            f"the gateway takes no sealed Pool orders from this account now ({outcome.detail}). It "
+            "did not take this sending of the body, and the SDK does not seal again by itself. If "
+            "anything else may have sent the same body (another call with this job file, or a hook "
+            "or a transport of your HTTP client that sends a request again), an order may exist: "
+            "refresh() the job first. The job file and the stored body are kept: once the gateway "
+            "takes sealed Pool orders, create(job_file=...) sends the same bytes again. The answer "
+            "is not signed, so it proves nothing about the batch.",
             reason=outcome.reason, outcome="stopped", job_file=path, status_code=400,
             param=outcome.param)
     return SealedCreateUncertainError(
         f"an instance of the gateway takes no sealed Pool orders from this account now "
-        f"({outcome.detail}). This body may have been sent before, without an answer that "
-        "settled it. An order that was taken then goes on and can be read, so refresh the job "
-        f"first. {_MAY_EXIST}",
+        f"({outcome.detail}). This body may have been sent before, and an earlier sending may "
+        f"have been accepted: refresh() the job first, to find out. {_MAY_EXIST}",
         reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400,
         param=outcome.param)
 
@@ -1068,8 +1076,11 @@ _KEY_LOST: Final = (
 _POOL_TAKES: Final = {
     "model": 'A Pool order takes a grade as its model: "advanced", "professional" or '
              '"efficient". ',
+    "pool.max_price": 'A Pool order takes as max_price a percentage in quotes from "0.01%" to '
+                      '"10000%", with at most two decimal places ("85%", say). ',
     "pool.finish_within": 'A sealed Pool order takes a finish_within from 60 seconds to three '
-                          'days, and not "instant". ',
+                          'days, as a whole number with s, m, h or d ("4h", say), and not '
+                          '"instant". ',
     "pool.on_deadline": 'A sealed Pool order needs "on_deadline": "cancel". Left out, it means '
                         '"spot", which a sealed order cannot have. ',
     "pool.min_privacy": 'A sealed Pool order takes "confidential" as min_privacy, or none. ',

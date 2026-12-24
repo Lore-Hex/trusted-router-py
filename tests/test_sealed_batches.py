@@ -3002,11 +3002,11 @@ async def created_with(world: World, driver: str, path: Path, **kwargs: Any) -> 
     return await world.async_client().batches.create(**arguments)
 
 
-async def resent(world: World, driver: str, path: Path) -> Any:
+async def resent(world: World, driver: str, path: Path, **kwargs: Any) -> Any:
     """``create`` from the job file alone, on a client of the stand-in's own."""
     if driver == "sync":
-        return world.client().batches.create(job_file=path)
-    return await world.async_client().batches.create(job_file=path)
+        return world.client().batches.create(job_file=path, **kwargs)
+    return await world.async_client().batches.create(job_file=path, **kwargs)
 
 
 async def refreshed(world: World, driver: str, path: Path, **kwargs: Any) -> Any:
@@ -4092,23 +4092,25 @@ POOL = {"max_price": "85%", "finish_within": "4h", "on_deadline": "cancel"}
 
 SEALED_TERMS = ("The model and the terms are part of what was sealed: to change one, create a new "
                 "batch with a new job file.")
+FINISH_WITHIN = ('A sealed Pool order takes a finish_within from 60 seconds to three days, as a '
+                 'whole number with s, m, h or d ("4h", say), and not "instant". ')
 
 
 @pytest.mark.parametrize("driver", ["sync", "async"])
 @pytest.mark.parametrize(("given", "answer", "code", "param", "says"), [
     ({"finish_within": "4d"}, pool_refused("pool.finish_within"), "sealed_pool_unavailable",
-     "pool.finish_within",
-     'takes a finish_within from 60 seconds to three days, and not "instant". '),
+     "pool.finish_within", FINISH_WITHIN),
     ({"finish_within": "30s"}, lambda r: error(400, "bad_request", param="pool.finish_within"),
-     "bad_request", "pool.finish_within",
-     'takes a finish_within from 60 seconds to three days, and not "instant". '),
+     "bad_request", "pool.finish_within", FINISH_WITHIN),
     ({"on_deadline": None}, pool_refused("pool.on_deadline"), "sealed_pool_unavailable",
-     "pool.on_deadline", 'needs "on_deadline": "cancel". Left out, it means "spot", which a '
-                         "sealed order cannot have. "),
+     "pool.on_deadline", 'A sealed Pool order needs "on_deadline": "cancel". Left out, it means '
+                         '"spot", which a sealed order cannot have. '),
     ({"min_privacy": "open"}, pool_refused("pool.min_privacy"), "sealed_pool_unavailable",
-     "pool.min_privacy", 'takes "confidential" as min_privacy, or none. '),
+     "pool.min_privacy", 'A sealed Pool order takes "confidential" as min_privacy, or none. '),
     ({"max_price": "85"}, lambda r: error(400, "bad_request", param="pool.max_price"),
-     "bad_request", "pool.max_price", ""),
+     "bad_request", "pool.max_price",
+     'A Pool order takes as max_price a percentage in quotes from "0.01%" to "10000%", with at '
+     'most two decimal places ("85%", say). '),
 ], ids=["too-long", "too-short", "no-on-deadline", "open", "max-price"])
 async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
     world: World, tmp_path: Path, driver: str, given: dict[str, str | None], answer: Answer,
@@ -4125,7 +4127,7 @@ async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
     # Which term it was, what a sealed order may say there, and what to do. The
     # gateway's own words are not signed, and are not in it.
     assert f"the gateway said no (400 {code}, param {param}); sending the same body" in message
-    assert f"by itself. {says and 'A sealed Pool order '}{says}{SEALED_TERMS} " in message
+    assert f"by itself. {says}{SEALED_TERMS} " in message
     assert not any(words in message for words in POOL_REFUSALS.values())
     # The terms went as they were given: the SDK adds none. Both files stay.
     assert [json.loads(post)["pool"] for post in world.posts()] == [pool]
@@ -4136,6 +4138,27 @@ async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
     assert again.state == "accepted" and len(world.posts()) == 2
     assert world.standin.jobs[again.id].parsed.pool == PoolTerms(
         "85%", "4h", "cancel", "confidential")
+
+
+def test_whatever_an_error_names_has_its_rule() -> None:
+    # The model and each term. "pool" is the block, or the switch.
+    assert _sealed_engine._POOL_TAKES.keys() == _sealed_engine.NAMED_PARAMS - {"pool"}
+
+
+@pytest.mark.parametrize(("pool", "reason"), [
+    ({**POOL, "max_price": ""}, "invalid_value"),
+    ({**POOL, "max_price": 85}, "invalid_value"),
+    ({"finish_within": "4h", "on_deadline": "cancel"}, "invalid_fields"),
+    ({**POOL, "price": "85%"}, "invalid_fields"),
+], ids=["empty", "no-string", "left-out", "unknown"])
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_a_pool_without_its_form_is_refused_before_anything_is_sealed_or_sent(
+    world: World, tmp_path: Path, driver: str, pool: dict[str, Any], reason: str
+) -> None:
+    with pytest.raises(SealedFormatError) as caught:
+        await created_with(world, driver, tmp_path / "a.sealed.json", model=GRADE, pool=pool)
+    assert caught.value.reason == reason and "pool" in str(caught.value)
+    assert world.standin.seen == [] and list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("driver", ["sync", "async"])
@@ -4188,6 +4211,10 @@ async def test_a_pool_order_that_is_not_taken_now_can_be_sent_later(
         "sealed_pool_unavailable", "stopped", 400, "pool")
     assert "takes no sealed Pool orders from this account now (400 sealed_pool" in message
     assert "proves nothing about the batch" in message and refused.job_file == path
+    # It speaks of this call alone, which cannot see what else sent the body.
+    assert "It did not take this sending of the body" in message
+    assert ("(another call with this job file, or a hook or a transport of your HTTP client that "
+            "sends a request again), an order may exist: refresh() the job first.") in message
     assert read_job_file(path).state == "sealed" and len(world.posts()) == 1
     # Once the gateway takes them, the same bytes go again, as the message says.
     assert "create(job_file=...) sends the same bytes again" in message
@@ -4227,28 +4254,130 @@ async def test_a_pool_order_that_may_have_been_taken_before_is_not_denied(
     assert len(world.posts()) == 2 and len(set(world.posts())) == 1
     assert read_job_file(path).state == "sealed"
     assert body_path(path).read_bytes() == world.posts()[0]
-    # A read is let in all the same, and finds the batch, as the message says.
-    assert "so refresh the job first" in message
+    # What became of that sending is for a read, which is let in all the same.
+    # The message promises nothing: the order may have ended long ago.
+    assert ("an earlier sending may have been accepted: refresh() the job first, to find out. "
+            in message)
+    assert "goes on" not in message and "can be read" not in message
+    assert "then a second batch may run and be charged beside the first" in message
+    world.standin.read_answers.append(functools.partial(_gone_with, "batch_expired"))
+    with pytest.raises(SealedBatchReadError) as closed:
+        await refreshed(world, driver, path)
+    assert (closed.value.outcome, closed.value.status_code) == ("expired", 410)
+    assert read_job_file(path).state == "sealed" and body_path(path).exists()
     status = await refreshed(world, driver, path)
     assert (status.status, status.state, status.receipt_verified) == (
         "in_progress", "accepted", True)
     assert not body_path(path).exists()
 
 
+@pytest.mark.parametrize("recorded", ["accepted", "refused", "nothing"])
 @pytest.mark.parametrize("driver", ["sync", "async"])
-async def test_a_pool_order_that_another_call_made_meanwhile_is_returned(
-    world: World, tmp_path: Path, driver: str
+async def test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_denied(
+    world: World, tmp_path: Path, driver: str, recorded: str
 ) -> None:
-    path = tmp_path / "a.sealed.json"
+    # While a create's one POST is under way, another call sends the same body
+    # from the job file, and the order is taken. The first call then meets an
+    # instance that takes no such orders. What it can know is what the other
+    # one recorded in the job file.
+    path, standin = tmp_path / "a.sealed.json", world.standin
+
+    def taken(request: httpx.Request) -> httpx.Response:
+        order = standin.open_create(request)
+        if recorded == "nothing":
+            raise httpx.ReadTimeout("the answer was lost", request=request)
+        # One instance took it, another one refuses it, and the read after
+        # that refusal gets no answer.
+        standin.read_answers.append(lambda r: error(503, "sealing_key_unavailable"))
+        return json_response(409, {"error": {
+            "code": "sealing_key_expired", "refusal": standin.refusal(order)}})
 
     def meanwhile(request: httpx.Request) -> httpx.Response:
-        assert world.client().batches.create(job_file=path).state == "accepted"
+        again = functools.partial(world.client().batches.create, job_file=path, timeout=0.5)
+        if recorded == "accepted":
+            assert again().state == "accepted"
+        else:
+            standin.create_answers.append(taken)
+            with pytest.raises(SealedCreateError) as other:
+                again()
+            assert other.value.outcome == ("refused" if recorded == "refused" else "uncertain")
         return pool_refused("pool")(request)
 
-    world.standin.create_answers.append(meanwhile)
-    job = await created_with(world, driver, path, model=GRADE, pool=POOL)
-    assert job.state == "accepted" and job.id in world.standin.jobs
-    assert read_job_file(path).receipt is not None and len(set(world.posts())) == 1
+    standin.create_answers.append(meanwhile)
+    if recorded == "accepted":
+        job = await created_with(world, driver, path, model=GRADE, pool=POOL)
+        assert job.state == "accepted" and read_job_file(path).receipt is not None
+    else:
+        with pytest.raises(SealedCreateError) as caught:
+            await created_with(world, driver, path, model=GRADE, pool=POOL)
+        # A recorded refusal shows that the body was sent before. A file that
+        # nothing was recorded in shows nothing, and the message says so.
+        unsure, message = recorded == "refused", str(caught.value)
+        assert isinstance(caught.value, SealedCreateUncertainError) is unsure
+        assert (caught.value.outcome, caught.value.reason, caught.value.param) == (
+            "uncertain" if unsure else "stopped", "sealed_pool_unavailable", "pool")
+        assert ("This body may have been sent before" in message) is unsure
+        assert "refresh() the job first" in message and "may exist" in message
+        assert read_job_file(path).state == ("refused" if unsure else "sealed")
+        assert body_path(path).read_bytes() == world.posts()[0]
+    assert len(world.posts()) == 2 and len(set(world.posts())) == 1 and len(standin.jobs) == 1
+    status = await refreshed(world, driver, path)
+    assert (status.status, status.state, status.receipt_verified) == (
+        "in_progress", "accepted", True)
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_the_request_that_a_pool_order_may_not_contain_is_named_with_the_result_key(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    held, path = _HeldKey(), tmp_path / "a.sealed.json"
+
+    def rejected(request: httpx.Request) -> httpx.Response:
+        detail = world.standin.detail(world.standin.open_create(request),
+                                      b'{"index":1,"rule":"pool_request","message":"why"}')
+        return json_response(400, {"error": {"code": "sealed_request_rejected", "detail": detail}})
+
+    order: dict[str, Any] = {"model": GRADE, "pool": POOL, "result_key": held, "timeout": 0.5}
+    world.standin.create_answers.append(lambda r: error(503, "sealing_key_unavailable"))
+    with pytest.raises(SealedCreateUncertainError):
+        await created_with(world, driver, path, **order)
+    # The stored body, sent again: the detail opens only for a caller that
+    # passes the key that the job file does not hold.
+    world.standin.create_answers.extend([rejected, rejected])
+    with pytest.raises(SealedCreateError) as unread:
+        await resent(world, driver, path)
+    assert unread.value.outcome == "unchecked" and "(result_key_missing)" in str(unread.value)
+    assert not isinstance(unread.value, SealedRequestRejectedError)
+    with pytest.raises(SealedRequestRejectedError) as named:
+        await resent(world, driver, path, result_key=held)
+    assert (named.value.index, named.value.outcome) == (1, "rejected")
+
+
+@pytest.mark.parametrize("driver", ["sync", "async"])
+async def test_with_the_body_gone_a_refresh_says_what_the_gateway_answers(
+    world: World, tmp_path: Path, driver: str
+) -> None:
+    # Without the stored body a create reads the batch, and takes only what the
+    # epoch signed. That the time for reading is over is no such thing.
+    path = tmp_path / "a.sealed.json"
+
+    def taken_then_lost(request: httpx.Request) -> httpx.Response:
+        world.standin.open_create(request)
+        raise httpx.ReadTimeout("the answer was lost", request=request)
+
+    world.standin.create_answers.append(taken_then_lost)
+    with pytest.raises(SealedCreateUncertainError):
+        await created_with(world, driver, path, model=GRADE, pool=POOL, timeout=0.5)
+    body_path(path).unlink()
+    world.standin.read_answers.extend([functools.partial(_gone_with, "batch_expired")] * 2)
+    with pytest.raises(SealedCreateUncertainError) as caught:
+        await resent(world, driver, path)
+    assert (caught.value.reason, caught.value.outcome) == ("body_missing", "uncertain")
+    assert "may exist all the same: refresh() the job" in str(caught.value)
+    with pytest.raises(SealedBatchReadError) as closed:
+        await refreshed(world, driver, path)
+    assert closed.value.outcome == "expired" and "The 25-day read window" in str(closed.value)
+    assert len(world.posts()) == 1 and read_job_file(path).state == "sealed"
 
 
 @pytest.mark.parametrize(("order", "days"), [({}, 28), ({"model": GRADE, "pool": POOL}, 25)],
