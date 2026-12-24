@@ -813,10 +813,11 @@ class Batches:
         raises ``SealedFormatError`` before anything is sealed or sent. A term
         that the gateway does not take ends the call with
         ``SealedCreateError``, whose ``param`` names it. The create does not
-        check the credit for the order: with too little, nothing runs and
-        nothing is charged. The job then ends as ``failed``, or as ``expired``
-        when the time to place the order (an hour from the create, or
-        ``finish_within`` if that is shorter) was over first.
+        check the credit for the order. If the gateway records a refusal for
+        too little credit, the job ends as ``failed``. If it first records
+        that the time to place the order is over (one hour from the create, or
+        ``finish_within`` if that is shorter), the job ends as ``expired``.
+        Neither costs anything.
 
         Prepares what can wait (the body file, the seal ID, the result key
         and the serialized requests), gets and checks the sealing key, then

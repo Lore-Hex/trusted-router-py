@@ -851,9 +851,9 @@ For now the gateway takes these terms. The SDK sends them as you give them:
   `"instant"`. It counts from when the order is placed, which can be up to an hour
   after the create.
 - `on_deadline` has to be given, as `"cancel"`. Left out, it means `"spot"`, which a
-  sealed order cannot have. At the deadline the order is cancelled, and nothing runs at
-  the ordinary price. What was matched before the order was closed still runs and is
-  charged.
+  sealed order cannot have. At the deadline the gateway asks for the order to be
+  cancelled, and nothing runs at the ordinary price. What was matched before the order
+  closed can still run and be charged.
 - `min_privacy` is `"confidential"`, or left out.
 
 A `pool` without a valid form (no `max_price`, an unknown term or an empty value, say)
@@ -862,31 +862,33 @@ does not take raises `SealedCreateError`, whose `param` names it (`pool.on_deadl
 say). The terms are part of what was sealed: to change one, create a new batch with a
 new job file.
 
-When `reason` is `sealed_pool_unavailable` and `param` is `pool`, the gateway takes no
-sealed Pool orders from your account now. If the SDK knows that the body may have been
-sent before, that is a `SealedCreateUncertainError`: the earlier sending may have been
-accepted, so `refresh()` the job to find out. (When `reason` is `bad_request`, `pool` is
-about the form of the block.)
+When `reason` is `sealed_pool_unavailable` and `param` is `pool`, the gateway instance
+that answered takes no sealed Pool orders from your account now. If the job file already
+has an acceptance, `create` returns the job instead. If the SDK knows that the body may
+have been sent before, the error is a `SealedCreateUncertainError`: the earlier sending
+may have been accepted, so `refresh()` the job first, once no other call is working on
+its job file. (When `reason` is `bad_request`, `pool` is about the form of the block.)
 
 `wait()` returns whichever way the order ends, and `results()` has a signed answer
 for every request:
 
 - `completed`: every request has its answer, which can still be an error.
-- `expired`: not every request has one. The others get the error `batch_item_not_run`.
-  A request that was never matched is not charged. In rare cases a request ran and was
-  charged, and its answer was lost: a charge can then be given back (below).
-- `failed`: the order was refused. Nothing ran and nothing is charged. Every answer
-  gives the reason: `pool_insufficient_balance` for too little credit, which `create`
-  does not check, or another code for an API key with a spend cap. When the time to
-  place the order (an hour from the create, or `finish_within` if that is shorter) was
-  over first, it ends as `expired`, and costs nothing either.
+- `expired`: when the job was ended, at least one request had no kept answer. Each of
+  these gets the error `batch_item_not_run`. A request that was never matched is not
+  charged. In rare cases a request ran and was charged, and its answer was lost: a
+  charge can then be given back (below).
+- `failed`: the gateway recorded a refusal. With too little credit, which `create` does
+  not check, the error is `pool_insufficient_balance` for every request. A key with a
+  spend cap ends the job the same way, with another code. If the gateway first records
+  that the time to place the order is over (one hour from the create, or `finish_within`
+  if that is shorter), the job ends as `expired`. Neither costs anything.
 
 An order runs for at most `finish_within` and 25 hours, counted from the create. The
 summary normally comes right after the order's end, and later if the gateway was
 interrupted. When `wait()` times out, call it again on the same job.
 
 To try again, seal only the requests that you still need, as a new batch with a new
-job file: a request that has its answer would run and be charged once more.
+job file. What was charged already can be charged again.
 
 The worst case at your `max_price` is held from your credits when the order is
 placed. You are charged for the tokens that ran, at the price of the round that ran

@@ -13,12 +13,13 @@
   `SealedCreateError.param` (`pool.on_deadline`, say). For a model that is no grade
   it says which grades there are.
 - When the gateway takes no sealed Pool orders from the account
-  (`sealed_pool_unavailable`, `param` is `pool`), the message says that the same
-  bytes can go later. If the client knows that the body may have been sent before,
-  that answer now raises `SealedCreateUncertainError`: the earlier sending may have
-  been accepted, so `refresh()` the job to find out. Before, it said that sending the
-  body again would not help.
-- After `410 batch_expired`, the errors about a Pool order say that reading ends 25
+  (`sealed_pool_unavailable`, `param` is `pool`), `create` returns the job if its job
+  file already has an acceptance. Otherwise the error says that the same bytes can go
+  later, as long as no acceptance is known. If the client knows that the body may have
+  been sent before, it is a `SealedCreateUncertainError`: the earlier sending may have
+  been accepted, so `refresh()` the job first, once no other call is working on its job
+  file. Before, the error said that sending the body again would not help.
+- The errors that report `410 batch_expired` for a Pool order say that reading ends 25
   days after `ended_at`. They said 28, which is right for the other sealed batches.
 
 ## 0.13.0
