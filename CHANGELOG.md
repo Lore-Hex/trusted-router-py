@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.1
+
+- Support the `verified` privacy floor with data collection denied. The existing `confidential` spelling remains available.
+
 ## 0.13.0
 
 - `client.batches` (sync and async): batches, sealed by default, as a preview,

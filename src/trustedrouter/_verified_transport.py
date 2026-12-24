@@ -24,7 +24,8 @@ from .session import (
 
 
 def private_requested(url: str, body: object) -> bool:
-    if {"trusted", "confidential"}.intersection((urlsplit(url).hostname or "").split(".")):
+    labels = (urlsplit(url).hostname or "").split(".")
+    if {"trusted", "verified", "confidential"}.intersection(labels):
         return True
     if not isinstance(body, Mapping):
         return False
@@ -32,6 +33,7 @@ def private_requested(url: str, body: object) -> bool:
     floor = provider.get("min_privacy") if isinstance(provider, Mapping) else None
     if isinstance(floor, str) and floor.strip().lower() in {
         "trusted",
+        "verified",
         "confidential",
         "e2e",
         "e2ee",
@@ -44,7 +46,7 @@ def private_requested(url: str, body: object) -> bool:
     return any(
         isinstance(i, str)
         and re.match(
-            r"^(trustedrouter|nyte)/(trusted|confidential|e2e)(:|$)",
+            r"^(trustedrouter|nyte)/(trusted|verified|confidential|e2e)(:|$)",
             i.strip(),
             re.I,
         )
