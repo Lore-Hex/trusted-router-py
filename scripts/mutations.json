@@ -2858,16 +2858,30 @@
   {
     "name": "sealed-pool-refused-term-advice",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "    elif outcome.param is not None and outcome.param.startswith(\"pool.\"):\n",
+    "before": "    elif outcome.param is not None and outcome.param != \"pool\" and is_pool_batch(batch_id):\n",
     "after": "    elif False:\n",
     "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[max-price-async]"
   },
   {
     "name": "sealed-pool-refused-term-rule",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "_POOL_TERMS.get(outcome.param, \"\") + _NEW_TERMS",
-    "after": "_NEW_TERMS",
+    "before": "_POOL_TAKES.get(outcome.param, \"\") + _POOL_SEALED",
+    "after": "_POOL_SEALED",
     "test": "tests/test_sealed_batches.py::test_a_pool_term_that_the_gateway_does_not_take_is_named[no-on-deadline-sync]"
+  },
+  {
+    "name": "sealed-pool-refused-model-is-a-grade",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "_POOL_TAKES.get(outcome.param, \"\") + _POOL_SEALED",
+    "after": "_POOL_SEALED",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
+  },
+  {
+    "name": "sealed-pool-advice-is-for-pool-orders",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    elif outcome.param is not None and outcome.param != \"pool\" and is_pool_batch(batch_id):\n",
+    "after": "    elif outcome.param is not None and outcome.param != \"pool\":\n",
+    "test": "tests/test_sealed_batches.py::test_an_answer_is_said_to_be_about_what_the_caller_gave_alone[sync]"
   },
   {
     "name": "sealed-pool-refused-term-is-final",

@@ -10,7 +10,8 @@
   stays visible. What is sealed has not changed.
 - When the gateway does not take a term, `create` names it: in the message, which
   says what a sealed order may have there, and in the new
-  `SealedCreateError.param` (`pool.on_deadline`, say).
+  `SealedCreateError.param` (`pool.on_deadline`, say). For a model that is no grade
+  it says which grades there are.
 - When the gateway takes no sealed Pool orders from the account
   (`sealed_pool_unavailable`, `param` is `pool`), the message says that the same
   bytes can go later. For a body that may have been sent before, that answer now

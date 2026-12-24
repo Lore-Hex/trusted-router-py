@@ -1063,16 +1063,19 @@ _KEY_LOST: Final = (
     "after confirming the loss, submit a new batch with a new job file. "
     "The SDK will not resubmit automatically."
 )
-# What a term of a sealed Pool order may say, for the answer that refuses it.
-_POOL_TERMS: Final = {
+# What the model and the terms of a sealed Pool order may be, for the answer that
+# refuses one.
+_POOL_TAKES: Final = {
+    "model": 'A Pool order takes a grade as its model: "advanced", "professional" or '
+             '"efficient". ',
     "pool.finish_within": 'A sealed Pool order takes a finish_within from 60 seconds to three '
                           'days, and not "instant". ',
     "pool.on_deadline": 'A sealed Pool order needs "on_deadline": "cancel". Left out, it means '
                         '"spot", which a sealed order cannot have. ',
     "pool.min_privacy": 'A sealed Pool order takes "confidential" as min_privacy, or none. ',
 }
-_NEW_TERMS: Final = ("The terms are part of what was sealed: to change one, create a new batch "
-                     "with a new job file.")
+_POOL_SEALED: Final = ("The model and the terms are part of what was sealed: to change one, create "
+                       "a new batch with a new job file.")
 
 
 def _batch_expired(batch_id: str) -> str:
@@ -1090,8 +1093,8 @@ def _stopped(outcome: _Outcome, reply: HttpAnswer | NoAnswer, path: Path,
         hint = " " + _KEY_LOST
     elif status == 410 and outcome.reason == "batch_expired":
         hint = " " + _batch_expired(batch_id)
-    elif outcome.param is not None and outcome.param.startswith("pool."):
-        hint = " " + _POOL_TERMS.get(outcome.param, "") + _NEW_TERMS
+    elif outcome.param is not None and outcome.param != "pool" and is_pool_batch(batch_id):
+        hint = " " + _POOL_TAKES.get(outcome.param, "") + _POOL_SEALED
     if isinstance(reply, HttpAnswer) and not reply.body_read:
         again = ("why is not known, and the SDK does not seal again by itself. The job file and "
                  "the stored body are kept: create(job_file=...) on a client without that hook "

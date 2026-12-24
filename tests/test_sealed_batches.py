@@ -4090,6 +4090,10 @@ GRADE = "professional"
 POOL = {"max_price": "85%", "finish_within": "4h", "on_deadline": "cancel"}
 
 
+SEALED_TERMS = ("The model and the terms are part of what was sealed: to change one, create a new "
+                "batch with a new job file.")
+
+
 @pytest.mark.parametrize("driver", ["sync", "async"])
 @pytest.mark.parametrize(("given", "answer", "code", "param", "says"), [
     ({"finish_within": "4d"}, pool_refused("pool.finish_within"), "sealed_pool_unavailable",
@@ -4104,11 +4108,11 @@ POOL = {"max_price": "85%", "finish_within": "4h", "on_deadline": "cancel"}
     ({"min_privacy": "open"}, pool_refused("pool.min_privacy"), "sealed_pool_unavailable",
      "pool.min_privacy", 'takes "confidential" as min_privacy, or none. '),
     ({"max_price": "85"}, lambda r: error(400, "bad_request", param="pool.max_price"),
-     "bad_request", "pool.max_price", None),
+     "bad_request", "pool.max_price", ""),
 ], ids=["too-long", "too-short", "no-on-deadline", "open", "max-price"])
 async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
     world: World, tmp_path: Path, driver: str, given: dict[str, str | None], answer: Answer,
-    code: str, param: str, says: str | None
+    code: str, param: str, says: str
 ) -> None:
     path = tmp_path / "a.sealed.json"
     pool = {name: value for name, value in {**POOL, **given}.items() if value is not None}
@@ -4121,10 +4125,7 @@ async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
     # Which term it was, what a sealed order may say there, and what to do. The
     # gateway's own words are not signed, and are not in it.
     assert f"the gateway said no (400 {code}, param {param}); sending the same body" in message
-    advice = ("The terms are part of what was sealed: to change one, create a new batch with a "
-              "new job file. ")
-    assert ("" if says is None else f"A sealed Pool order {says}") + advice in message
-    assert message.count("A sealed Pool order") == (says is not None)
+    assert f"by itself. {says and 'A sealed Pool order '}{says}{SEALED_TERMS} " in message
     assert not any(words in message for words in POOL_REFUSALS.values())
     # The terms went as they were given: the SDK adds none. Both files stay.
     assert [json.loads(post)["pool"] for post in world.posts()] == [pool]
@@ -4141,19 +4142,25 @@ async def test_a_pool_term_that_the_gateway_does_not_take_is_named(
 async def test_an_answer_is_said_to_be_about_what_the_caller_gave_alone(
     world: World, tmp_path: Path, driver: str
 ) -> None:
-    async def refused(name: str, code: str, param: object) -> SealedCreateError:
+    async def refused(name: str, code: str, param: object, **order: Any) -> SealedCreateError:
         world.standin.create_answers.append(lambda r: json_response(400, {
             "error": {"code": code, "message": UNNAMED, "param": param}}))
         with pytest.raises(SealedCreateError) as caught:
-            await created_with(world, driver, tmp_path / name, model=GRADE, pool=POOL)
+            await created_with(world, driver, tmp_path / name,
+                               **{"model": GRADE, "pool": POOL, **order})
         assert (caught.value.reason, caught.value.outcome) == (code, "stopped")
         assert UNNAMED not in carried(caught.value)
         return caught.value
 
-    # A model that is no grade: the answer is about the model, not the terms.
-    model = await refused("model.sealed.json", "bad_request", "model")
+    # A model that is no grade, as a managed batch has: it says what a Pool order takes.
+    model = await refused("model.sealed.json", "bad_request", "model", model=MODEL)
     assert model.param == "model" and "(400 bad_request, param model);" in str(model)
-    assert "terms" not in str(model)
+    assert ('A Pool order takes a grade as its model: "advanced", "professional" or "efficient". '
+            + SEALED_TERMS) in str(model)
+    # The same answer about a managed batch says nothing of grades or terms.
+    managed = await refused("managed.sealed.json", "bad_request", "model", pool=None)
+    assert managed.param == "model" and "(400 bad_request, param model);" in str(managed)
+    assert "grade" not in str(managed) and "terms" not in str(managed)
     # The form of the pool: whether such orders are taken is another matter.
     form = await refused("form.sealed.json", "bad_request", "pool")
     assert form.param == "pool" and "(400 bad_request, param pool);" in str(form)
