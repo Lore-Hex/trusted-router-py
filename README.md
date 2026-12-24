@@ -863,9 +863,10 @@ say). The terms are part of what was sealed: to change one, create a new batch w
 new job file.
 
 When `reason` is `sealed_pool_unavailable` and `param` is `pool`, the gateway takes no
-sealed Pool orders from your account now. For a body that may have been sent before,
-that is a `SealedCreateUncertainError`: the earlier sending may have been accepted, so
-`refresh()` the job to find out.
+sealed Pool orders from your account now. If the SDK knows that the body may have been
+sent before, that is a `SealedCreateUncertainError`: the earlier sending may have been
+accepted, so `refresh()` the job to find out. (When `reason` is `bad_request`, `pool` is
+about the form of the block.)
 
 `wait()` returns whichever way the order ends, and `results()` has a signed answer
 for every request:
