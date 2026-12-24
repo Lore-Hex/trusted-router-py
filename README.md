@@ -869,8 +869,9 @@ have been sent before, the error is a `SealedCreateUncertainError`: the earlier 
 may have been accepted, so `refresh()` the job first, once no other call is working on
 its job file. (When `reason` is `bad_request`, `pool` is about the form of the block.)
 
-`wait()` returns whichever way the order ends, and `results()` has a signed answer
-for every request:
+Unless the sealing key or an answer was lost, or the time for reading is over, `wait()`
+returns whichever way the order ends, and `results()` has a signed answer for every
+request:
 
 - `completed`: every request has its answer, which can still be an error.
 - `expired`: when the job was ended, at least one request had no kept answer. Each of
