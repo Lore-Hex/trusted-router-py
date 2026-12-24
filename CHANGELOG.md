@@ -22,6 +22,10 @@
 - The errors that report `410 batch_expired` for a Pool order say that reading ends 25
   days after `ended_at`. They said 28, which is right for the other sealed batches.
 
+## 0.13.1
+
+- Support the `verified` privacy floor with data collection denied. The existing `confidential` spelling remains available.
+
 ## 0.13.0
 
 - `client.batches` (sync and async): batches, sealed by default, as a preview,

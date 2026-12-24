@@ -211,7 +211,9 @@ def subagent_tool(
 class ProviderPreferences(dict[str, Any]):
     """Typed provider routing preferences accepted by inference endpoints."""
 
-    _PRIVACY: ClassVar[set[str]] = {"any", "no_store", "zdr", "confidential", "e2e", "e2ee"}
+    _PRIVACY: ClassVar[set[str]] = {
+        "any", "no_store", "zdr", "verified", "confidential", "e2e", "e2ee",
+    }
     _SORT: ClassVar[set[str]] = {"price", "latency", "throughput"}
 
     def __init__(
@@ -277,6 +279,10 @@ class ProviderPreferences(dict[str, Any]):
     @classmethod
     def confidential(cls) -> ProviderPreferences:
         return cls(min_privacy="confidential", data_collection="deny")
+
+    @classmethod
+    def verified(cls) -> ProviderPreferences:
+        return cls(min_privacy="verified", data_collection="deny")
 
     @classmethod
     def us_only(cls) -> ProviderPreferences:
