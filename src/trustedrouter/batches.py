@@ -659,8 +659,12 @@ class SealedBatchJob:
         ``summary`` is the final summary, which has verified. Whether the
         answers are all there, and verify, is for ``results``. A job that ended
         as ``expired`` or ``failed`` is returned like one that ``completed``:
-        what became of each request is in its answer. A Pool order can take its
-        ``finish_within`` and up to 25 hours more.
+        what became of each request is in its answer.
+
+        A Pool order runs for at most its ``finish_within`` and 25 hours,
+        counted from the create. The summary normally comes right after the
+        order's end, and later if the gateway was interrupted. When this
+        call's time is over first, call it again on the same job.
 
         ``timeout`` bounds when a read of the job may start: the first is
         always made, and none starts once that many seconds are over (when
@@ -805,10 +809,14 @@ class Batches:
         and not ``"instant"``; its ``on_deadline`` has to be given, as
         ``"cancel"`` (left out, it means ``"spot"``, which a sealed order
         cannot have); its ``min_privacy`` is ``"confidential"``, or left out.
-        The terms are sent as they are given. One that the gateway does not
-        take ends the call with ``SealedCreateError``, whose ``param`` names
-        it. The create does not check the credit for the order: without
-        enough, the job ends as ``failed``.
+        The terms are sent as they are given. A block without a valid form
+        raises ``SealedFormatError`` before anything is sealed or sent. A term
+        that the gateway does not take ends the call with
+        ``SealedCreateError``, whose ``param`` names it. The create does not
+        check the credit for the order: with too little, nothing runs and
+        nothing is charged. The job then ends as ``failed``, or as ``expired``
+        when the time to place the order (an hour from the create, or
+        ``finish_within`` if that is shorter) was over first.
 
         Prepares what can wait (the body file, the seal ID, the result key
         and the serialized requests), gets and checks the sealing key, then

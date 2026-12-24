@@ -824,7 +824,9 @@ With a `pool`, a sealed batch is an order in TrustedRouter's Pool: it waits for
 capacity at your price, and runs on confidential providers only. The
 [Pool page](https://trustedrouter.com/docs/pool#sealed-pool) has all the terms, and
 says what a Pool batch may contain. For a request that it may not contain, `create`
-refuses the whole batch (`SealedRequestRejectedError`, with the request's `index`).
+refuses the whole batch. If the signed detail can be opened, that is a
+`SealedRequestRejectedError` with the request's `index`. An external result key has to
+be passed again for that when a stored body is sent.
 
 ```python
 def run_a_sealed_pool_order(client: TrustedRouter) -> None:
@@ -836,7 +838,7 @@ def run_a_sealed_pool_order(client: TrustedRouter) -> None:
             "messages": [{"role": "user", "content": "hi"}], "max_tokens": 512}}],
         job_file="summary.sealed.json",
     )
-    ended = job.wait(timeout=30 * 3600)  # the 4 hours, up to 25 more, and time to poll
+    ended = job.wait(timeout=30 * 3600)  # it runs for at most 4 + 25 hours
     print(ended.status, ended.summary.usage["cost_microdollars"])
     for result in job.results():  # each has a response or an error
         print(result.custom_id, result.response, result.error)
@@ -844,31 +846,46 @@ def run_a_sealed_pool_order(client: TrustedRouter) -> None:
 
 For now the gateway takes these terms. The SDK sends them as you give them:
 
-- `max_price` is as for every Pool order.
-- `finish_within` is from 60 seconds to three days, and not `"instant"`. It counts
-  from when the order is placed, which can be up to an hour after the create.
-- `on_deadline` has to be given, as `"cancel"`: what was not matched by the deadline
-  is not run. Left out, it means `"spot"`, which a sealed order cannot have.
+- `max_price` is a percentage from `"0.01%"` to `"10000%"`.
+- `finish_within` is from 60 seconds to three days (`"90s"` or `"3d"`, say), and not
+  `"instant"`. It counts from when the order is placed, which can be up to an hour
+  after the create.
+- `on_deadline` has to be given, as `"cancel"`. Left out, it means `"spot"`, which a
+  sealed order cannot have. At the deadline the order is cancelled, and nothing runs at
+  the ordinary price. What was matched before the order was closed still runs and is
+  charged.
 - `min_privacy` is `"confidential"`, or left out.
 
-For any other value `create` raises `SealedCreateError`, and its `param` names the
-term (`pool.on_deadline`, say). The terms are part of what was sealed: to change one,
-create a new batch with a new job file. When `param` is `pool`, the gateway takes no
-sealed Pool orders from your account now. Where the body may have been sent before,
-that is a `SealedCreateUncertainError`: an order that was taken goes on, so
-`refresh()` the job.
+A `pool` without a valid form (no `max_price`, an unknown term or an empty value, say)
+raises `SealedFormatError` before anything is sealed or sent. A term that the gateway
+does not take raises `SealedCreateError`, whose `param` names it (`pool.on_deadline`,
+say). The terms are part of what was sealed: to change one, create a new batch with a
+new job file.
+
+When `reason` is `sealed_pool_unavailable` and `param` is `pool`, the gateway takes no
+sealed Pool orders from your account now. For a body that may have been sent before,
+that is a `SealedCreateUncertainError`: the earlier sending may have been accepted, so
+`refresh()` the job to find out.
 
 `wait()` returns whichever way the order ends, and `results()` has a signed answer
 for every request:
 
 - `completed`: every request has its answer, which can still be an error.
-- `expired`: not every request ran in time. One that did not has the error
-  `batch_item_not_run`, and is not charged.
+- `expired`: not every request has one. The others get the error `batch_item_not_run`.
+  A request that was never matched is not charged. In rare cases a request ran and was
+  charged, and its answer was lost: a charge can then be given back (below).
 - `failed`: the order was refused. Nothing ran and nothing is charged. Every answer
   gives the reason: `pool_insufficient_balance` for too little credit, which `create`
-  does not check, or another code for an API key with a spend cap.
+  does not check, or another code for an API key with a spend cap. When the time to
+  place the order (an hour from the create, or `finish_within` if that is shorter) was
+  over first, it ends as `expired`, and costs nothing either.
 
-To try again, seal the requests again as a new batch.
+An order runs for at most `finish_within` and 25 hours, counted from the create. The
+summary normally comes right after the order's end, and later if the gateway was
+interrupted. When `wait()` times out, call it again on the same job.
+
+To try again, seal only the requests that you still need, as a new batch with a new
+job file: a request that has its answer would run and be charged once more.
 
 The worst case at your `max_price` is held from your credits when the order is
 placed. You are charged for the tokens that ran, at the price of the round that ran
@@ -882,13 +899,17 @@ request the length of its body in bytes and its output cap. It never sees the
 requests. The provider that runs a request sees that request and its answer. Maple
 and Privatemode get none for now.
 
-Save the results early: `ended_at`, from which the 25 days count, can lie before you
-could first read them. Within a year after the create, the workspace's owner can ask
-support to give a charge back as credit. If a request that was charged has an error
-as its answer, send the batch ID and the `index` of each such request. Pool does not
-charge each request by itself, so the amount is agreed with you. If the results could
-not be read in the 25 days, the batch ID is enough, and the whole charge is given
-back. Never send the job file.
+Save the results early. Reading ends 25 days after `ended_at`, and `ended_at` can lie
+before you could first read them.
+
+Within a year after the create, the workspace's owner can ask support to give a charge
+back as credit, which comes once the order is final. If a request that was charged has
+an error as its answer, send the batch ID and the `index` of every request whose answer
+is an error. Pool does not charge each request by itself, so the amount is agreed with
+you. If the results could not be read in the time for reading, because the sealing key
+was lost, an answer is gone for good, or the results came only when that time was over,
+the batch ID is enough, and the whole charge is given back. One read that broke off does
+not show that an answer is gone. Never send the job file, a key or any content.
 
 ## Bring your own httpx client
 

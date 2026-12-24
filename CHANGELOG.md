@@ -15,10 +15,11 @@
 - When the gateway takes no sealed Pool orders from the account
   (`sealed_pool_unavailable`, `param` is `pool`), the message says that the same
   bytes can go later. For a body that may have been sent before, that answer now
-  raises `SealedCreateUncertainError`: an order that was taken goes on, and
-  `refresh()` finds it. Before, it said that sending the body again would not help.
-- After `410 batch_expired`, the errors about a Pool order say that its results could
-  be read for 25 days. They said 28, which is right for the other sealed batches.
+  raises `SealedCreateUncertainError`: the earlier sending may have been accepted, so
+  `refresh()` the job to find out. Before, it said that sending the body again would
+  not help.
+- After `410 batch_expired`, the errors about a Pool order say that reading ends 25
+  days after `ended_at`. They said 28, which is right for the other sealed batches.
 
 ## 0.13.0
 
