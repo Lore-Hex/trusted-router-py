@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.14.0 (unreleased)
+## 0.14.0
 
 - Sealed Pool orders are part of the preview: `client.batches.create(pool=...)`,
   on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, with a grade as

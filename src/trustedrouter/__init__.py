@@ -126,7 +126,7 @@ from trustedrouter.session import (
     verify_gateway_session,
 )
 
-__version__ = "0.13.1"
+__version__ = "0.14.0"
 
 __all__ = [
     "ADVISOR_MODEL",
