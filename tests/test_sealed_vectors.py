@@ -1765,6 +1765,13 @@ async def test_a_client_reads_the_pool_jobs_that_the_gateway_made(
                              telemetry=False, client=http(transport=transport))
         return client.batches.open(path), client
 
+    def reads() -> list[tuple[str, str, str]]:
+        """What each read so far named: the batch in its path, and both of its
+        sealed headers, by the names that the gateway knows."""
+        return [(r.url.path, r.headers["tr-sealed-header"], r.headers["tr-sealed-enc"])
+                for r in standin.seen if r.method == "GET"]
+
+    named = (f"/api/beta/batches/{case['batch_id']}", case["header_b64"], case["enc_b64"])
     opens = not needs_xwing(case["result_key"]["suite"])
     gateway_job(case, path, kept_elsewhere=not opens)
     if not opens:
@@ -1791,6 +1798,7 @@ async def test_a_client_reads_the_pool_jobs_that_the_gateway_made(
     running = await _come(open_job()[0].refresh())
     counts = expect["running"]
     assert (running.status, running.ended, running.summary) == (counts["status"], False, None)
+    assert running.receipt_verified and reads() == [named]
     assert running.request_counts == {"total": case["count"], "completed": counts["completed"],
                                       "failed": counts["failed"]}
 
@@ -1804,6 +1812,7 @@ async def test_a_client_reads_the_pool_jobs_that_the_gateway_made(
     assert {name: getattr(summary, name) for name in said} == {name: expect[name] for name in said}
     assert summary.count == case["count"]
     assert {name: summary.usage[name] for name in expect["usage"]} == expect["usage"]
+    assert reads() == [named] * 3
     if not opens:
         return
 
@@ -1818,4 +1827,4 @@ async def test_a_client_reads_the_pool_jobs_that_the_gateway_made(
         assert (result.response, result.error) == (text["response"], text["error"])
         assert (result.response is None) != (result.error is None) and result.run in runs
     assert sum(r.error is not None for r in results) == expect["failed"]
-    assert standin.create_answers == standin.read_answers == []
+    assert reads() == [named] * 4 and standin.create_answers == standin.read_answers == []

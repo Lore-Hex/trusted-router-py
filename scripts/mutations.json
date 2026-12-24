@@ -3079,6 +3079,34 @@
     "test": "tests/test_sealed_batches.py::test_whatever_an_error_names_has_its_rule"
   },
   {
+    "name": "sealed-gateway-job-read-header",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    return ((HEADER_NAME, b64encode(view.header)), (ENC_NAME, b64encode(view.enc)))\n",
+    "after": "    return ((HEADER_NAME, b64encode(view.enc)), (ENC_NAME, b64encode(view.enc)))\n",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-x25519-expired-TrustedRouter]"
+  },
+  {
+    "name": "sealed-gateway-job-read-enc",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "    return ((HEADER_NAME, b64encode(view.header)), (ENC_NAME, b64encode(view.enc)))\n",
+    "after": "    return ((HEADER_NAME, b64encode(view.header)), (ENC_NAME, b64encode(view.header)))\n",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-x25519-expired-AsyncTrustedRouter]"
+  },
+  {
+    "name": "sealed-gateway-job-read-path",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "        \"GET\", f\"{BATCHES_PATH}/{view.batch_id}\", read_headers(view),\n",
+    "after": "        \"GET\", f\"{BATCHES_PATH}/{view.epoch}\", read_headers(view),\n",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-xwing-refused-TrustedRouter]"
+  },
+  {
+    "name": "sealed-gateway-job-running-receipt",
+    "file": "src/trustedrouter/_sealed_engine.py",
+    "before": "            receipt_verified = True\n",
+    "after": "            receipt_verified = False\n",
+    "test": "tests/test_sealed_vectors.py::test_a_client_reads_the_pool_jobs_that_the_gateway_made[pool-xwing-refused-AsyncTrustedRouter]"
+  },
+  {
     "name": "sealed-create-without-its-body-points-to-refresh",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "The batch may exist all the same: \"\n        \"refresh() the job to see what the gateway says of it\",\n",
