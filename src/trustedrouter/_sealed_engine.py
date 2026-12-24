@@ -1036,8 +1036,8 @@ def _pool_not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> Se
     """An instance takes no sealed Pool orders from this account now. It says
     so to a repeated create too, also when the batch exists, since the gateway
     can stop taking such creates while it goes on with the orders it has. So
-    after an earlier sending nothing is settled, and a read tells more: how the
-    order stands, or that the time for reading it is over. This call knows its
+    after an earlier sending nothing is settled, and a read may tell more: how
+    the order stands, or that the time for reading it is over. This call knows its
     own attempts and what the job file records. Another sending of the body is
     recorded there only once something signed has come back for it."""
     if first_sending:
@@ -1046,15 +1046,17 @@ def _pool_not_taken(outcome: _Outcome, path: Path, *, first_sending: bool) -> Se
             "did not take this sending of the body, and the SDK does not seal again by itself. If "
             "anything else may have sent the same body (another call with this job file, or a hook "
             "or a transport of your HTTP client that sends a request again), an order may exist: "
-            "refresh() the job first. The job file and the stored body are kept: once the gateway "
-            "takes sealed Pool orders, create(job_file=...) sends the same bytes again. The answer "
+            "refresh() the job first, once no other call is working on its job file. The job file "
+            "and the stored body are kept. As long as no acceptance is known, create(job_file=...) "
+            "can send the same bytes again once the gateway takes sealed Pool orders. The answer "
             "is not signed, so it proves nothing about the batch.",
             reason=outcome.reason, outcome="stopped", job_file=path, status_code=400,
             param=outcome.param)
     return SealedCreateUncertainError(
         f"an instance of the gateway takes no sealed Pool orders from this account now "
         f"({outcome.detail}). This body may have been sent before, and an earlier sending may "
-        f"have been accepted: refresh() the job first, to find out. {_MAY_EXIST}",
+        "have been accepted: refresh() the job first, once no other call is working on its job "
+        f"file. {_MAY_EXIST}",
         reason=outcome.reason, outcome="uncertain", job_file=path, status_code=400,
         param=outcome.param)
 

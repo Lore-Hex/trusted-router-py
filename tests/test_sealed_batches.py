@@ -4214,19 +4214,22 @@ async def test_a_pool_order_that_is_not_taken_now_can_be_sent_later(
     # It speaks of this call alone, which cannot see what else sent the body.
     assert "It did not take this sending of the body" in message
     assert ("(another call with this job file, or a hook or a transport of your HTTP client that "
-            "sends a request again), an order may exist: refresh() the job first.") in message
+            "sends a request again), an order may exist: refresh() the job first, once no other "
+            "call is working on its job file. ") in message
     assert read_job_file(path).state == "sealed" and len(world.posts()) == 1
     # Once the gateway takes them, the same bytes go again, as the message says.
-    assert "create(job_file=...) sends the same bytes again" in message
+    assert ("As long as no acceptance is known, create(job_file=...) can send the same bytes "
+            "again once the gateway takes sealed Pool orders. ") in message
     assert (await resent(world, driver, path)).state == "accepted"
     assert len(world.posts()) == 2 and len(set(world.posts())) == 1
     assert not body_path(path).exists()
 
 
+@pytest.mark.parametrize("found", ["running", "expired"])
 @pytest.mark.parametrize("sent_by", ["this call", "another call"])
 @pytest.mark.parametrize("driver", ["sync", "async"])
 async def test_a_pool_order_that_may_have_been_taken_before_is_not_denied(
-    world: World, tmp_path: Path, driver: str, sent_by: str
+    world: World, tmp_path: Path, driver: str, sent_by: str, found: str
 ) -> None:
     # A gateway that stops taking sealed Pool orders goes on with those it has,
     # and refuses a repeated create of one of them like a new one.
@@ -4256,19 +4259,24 @@ async def test_a_pool_order_that_may_have_been_taken_before_is_not_denied(
     assert body_path(path).read_bytes() == world.posts()[0]
     # What became of that sending is for a read, which is let in all the same.
     # The message promises nothing: the order may have ended long ago.
-    assert ("an earlier sending may have been accepted: refresh() the job first, to find out. "
-            in message)
+    assert ("an earlier sending may have been accepted: refresh() the job first, once no other "
+            "call is working on its job file. The batch may exist") in message
     assert "goes on" not in message and "can be read" not in message
     assert "then a second batch may run and be charged beside the first" in message
-    world.standin.read_answers.append(functools.partial(_gone_with, "batch_expired"))
-    with pytest.raises(SealedBatchReadError) as closed:
-        await refreshed(world, driver, path)
-    assert (closed.value.outcome, closed.value.status_code) == ("expired", 410)
-    assert read_job_file(path).state == "sealed" and body_path(path).exists()
-    status = await refreshed(world, driver, path)
-    assert (status.status, status.state, status.receipt_verified) == (
-        "in_progress", "accepted", True)
-    assert not body_path(path).exists()
+    if found == "expired":
+        # The time for reading is over. Nothing that the epoch signed came
+        # back, so both files stay as they are.
+        world.standin.read_answers.append(functools.partial(_gone_with, "batch_expired"))
+        with pytest.raises(SealedBatchReadError) as closed:
+            await refreshed(world, driver, path)
+        assert (closed.value.outcome, closed.value.status_code) == ("expired", 410)
+        assert read_job_file(path).state == "sealed"
+        assert body_path(path).read_bytes() == world.posts()[0]
+    else:
+        status = await refreshed(world, driver, path)
+        assert (status.status, status.state, status.receipt_verified) == (
+            "in_progress", "accepted", True)
+        assert read_job_file(path).receipt is not None and not body_path(path).exists()
 
 
 @pytest.mark.parametrize("recorded", ["accepted", "refused", "nothing"])
@@ -4282,25 +4290,30 @@ async def test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_den
     # one recorded in the job file.
     path, standin = tmp_path / "a.sealed.json", world.standin
 
-    def taken(request: httpx.Request) -> httpx.Response:
-        order = standin.open_create(request)
-        if recorded == "nothing":
-            raise httpx.ReadTimeout("the answer was lost", request=request)
-        # One instance took it, another one refuses it, and the read after
-        # that refusal gets no answer.
+    def taken_then_lost(request: httpx.Request) -> httpx.Response:
+        standin.open_create(request)
+        raise httpx.ReadTimeout("the answer was lost", request=request)
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        # Another instance refuses the order that the lost sending made, and the
+        # read after that refusal gets no answer.
+        [order] = standin.jobs.values()
         standin.read_answers.append(lambda r: error(503, "sealing_key_unavailable"))
         return json_response(409, {"error": {
             "code": "sealing_key_expired", "refusal": standin.refusal(order)}})
 
     def meanwhile(request: httpx.Request) -> httpx.Response:
-        again = functools.partial(world.client().batches.create, job_file=path, timeout=0.5)
+        other = world.client().batches
         if recorded == "accepted":
-            assert again().state == "accepted"
+            assert other.create(job_file=path).state == "accepted"
+        elif recorded == "refused":
+            standin.create_answers.extend([taken_then_lost, refused])
+            with pytest.raises(SealedCreateRefusedError):
+                other.create(job_file=path)
         else:
-            standin.create_answers.append(taken)
-            with pytest.raises(SealedCreateError) as other:
-                again()
-            assert other.value.outcome == ("refused" if recorded == "refused" else "uncertain")
+            standin.create_answers.append(taken_then_lost)
+            with pytest.raises(SealedCreateUncertainError):
+                other.create(job_file=path, timeout=0.5)
         return pool_refused("pool")(request)
 
     standin.create_answers.append(meanwhile)
@@ -4320,7 +4333,8 @@ async def test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_den
         assert "refresh() the job first" in message and "may exist" in message
         assert read_job_file(path).state == ("refused" if unsure else "sealed")
         assert body_path(path).read_bytes() == world.posts()[0]
-    assert len(world.posts()) == 2 and len(set(world.posts())) == 1 and len(standin.jobs) == 1
+    assert len(world.posts()) == (3 if recorded == "refused" else 2)
+    assert len(set(world.posts())) == 1 and len(standin.jobs) == 1
     status = await refreshed(world, driver, path)
     assert (status.status, status.state, status.receipt_verified) == (
         "in_progress", "accepted", True)
@@ -4374,9 +4388,11 @@ async def test_with_the_body_gone_a_refresh_says_what_the_gateway_answers(
         await resent(world, driver, path)
     assert (caught.value.reason, caught.value.outcome) == ("body_missing", "uncertain")
     assert "may exist all the same: refresh() the job" in str(caught.value)
+    assert len(world.standin.read_answers) == 1  # the create has read once
     with pytest.raises(SealedBatchReadError) as closed:
         await refreshed(world, driver, path)
     assert closed.value.outcome == "expired" and "The 25-day read window" in str(closed.value)
+    assert world.standin.read_answers == []
     assert len(world.posts()) == 1 and read_job_file(path).state == "sealed"
 
 

@@ -2923,21 +2923,21 @@
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "        kind = (\"pool_not_taken\" if code == \"sealed_pool_unavailable\" and param == \"pool\"\n                else \"stopped\")\n",
     "after": "        kind = \"stopped\"\n",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call]"
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call-running]"
   },
   {
     "name": "sealed-pool-switch-off-first-attempt-only",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "            first = fresh and attempts == 1\n",
     "after": "            first = fresh\n",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call]"
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-this call-running]"
   },
   {
     "name": "sealed-pool-switch-off-fresh-body-only",
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "            first = fresh and attempts == 1\n",
     "after": "            first = attempts == 1\n",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call]"
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call-running]"
   },
   {
     "name": "sealed-pool-switch-off-rereads-the-job-file",
@@ -2960,7 +2960,7 @@
     "file": "src/trustedrouter/_sealed_engine.py",
     "before": "param=outcome.param)",
     "after": "param=None)",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-this call]",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-this call-running]",
     "expected_count": 3,
     "occurrence": 1
   },
@@ -3039,23 +3039,23 @@
   {
     "name": "sealed-pool-switch-off-first-sending-says-refresh",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "            \"refresh() the job first. The job file and the stored body are kept: once the gateway \"\n",
-    "after": "            \"The job file and the stored body are kept: once the gateway \"\n",
+    "before": "            \"refresh() the job first, once no other call is working on its job file. The job file \"\n",
+    "after": "            \"The job file \"\n",
     "test": "tests/test_sealed_batches.py::test_a_pool_order_that_another_call_may_have_made_meanwhile_is_not_denied[async-nothing]"
   },
   {
     "name": "sealed-pool-switch-off-promises-no-results",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "This body may have been sent before, and an earlier sending may \"\n        f\"have been accepted: refresh() the job first, to find out. {_MAY_EXIST}\",\n",
+    "before": "This body may have been sent before, and an earlier sending may \"\n        \"have been accepted: refresh() the job first, once no other call is working on its job \"\n        f\"file. {_MAY_EXIST}\",\n",
     "after": "This body may have been sent before. An order that was \"\n        f\"taken then goes on and can be read, so refresh() the job first. {_MAY_EXIST}\",\n",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call]"
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[sync-another call-expired]"
   },
   {
     "name": "sealed-pool-switch-off-warns-of-a-second-charge",
     "file": "src/trustedrouter/_sealed_engine.py",
-    "before": "refresh() the job first, to find out. {_MAY_EXIST}\",",
-    "after": "refresh() the job first, to find out. \",",
-    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-another call]"
+    "before": "        f\"file. {_MAY_EXIST}\",\n",
+    "after": "        \"file. \",\n",
+    "test": "tests/test_sealed_batches.py::test_a_pool_order_that_may_have_been_taken_before_is_not_denied[async-another call-running]"
   },
   {
     "name": "sealed-pool-refused-price-rule",
