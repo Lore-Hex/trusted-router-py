@@ -901,8 +901,8 @@ fail.
 TrustedRouter is as for every sealed batch. Besides that, the exchange, which matches
 the orders, sees the grade, your `max_price` and `finish_within`, and for each
 request the length of its body in bytes and its output cap. It never sees the
-requests. The provider that runs a request sees that request and its answer. Maple
-and Privatemode get none for now.
+requests. The provider that runs a request sees that request and its answer.
+Privatemode gets none for now.
 
 Save the results early. Reading ends 25 days after `ended_at`, and `ended_at` can lie
 before you could first read them.
