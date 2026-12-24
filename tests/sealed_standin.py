@@ -482,6 +482,38 @@ class StandIn:
         return error(404, "unknown_route")
 
 
+# What the gateway says of a sealed create's pool that it does not take, by the
+# ``param`` of its answer.
+POOL_REFUSALS = {
+    "pool": "a sealed create cannot carry a pool block",
+    "pool.finish_within": "a sealed pool batch takes a pool.finish_within of 60 seconds to 3 "
+    'days, and not "instant"',
+    "pool.on_deadline": 'a sealed pool batch needs pool.on_deadline "cancel": left out it '
+    'means "spot", which is not available',
+    "pool.min_privacy": 'a sealed pool batch takes only "confidential" as pool.min_privacy',
+}
+
+
+def pool_refused(param: str) -> Answer:
+    """The gateway's answer, byte for byte, to a sealed create whose pool it
+    does not take: ``param`` says which term, or ``pool`` for any."""
+    raw = json.dumps(
+        {
+            "error": {
+                "code": "sealed_pool_unavailable",
+                "message": POOL_REFUSALS[param],
+                "param": param,
+                "source": "router",
+                "type": "invalid_request_error",
+            }
+        },
+        separators=(",", ":"),
+    ).encode()
+    return lambda request: httpx.Response(
+        400, content=raw, headers={"content-type": "application/json"}
+    )
+
+
 def unknown_field_seal(request: httpx.Request) -> httpx.Response:
     """Today's answer, byte for byte, to a create that carries a ``seal`` block."""
     return httpx.Response(

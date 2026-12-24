@@ -99,6 +99,8 @@ class SealedCreateError(SealedBatchError):
     ``reason``) or ``stopped`` (any other answer after which the SDK does not
     send again; the message says whether the same bytes can go later, once
     something is put right). ``job_file`` is where the job is kept; it stays.
+    ``param`` is what the gateway's answer was about, when it named the
+    ``model``, the ``pool`` or one of its terms (``pool.on_deadline``, say).
     """
 
     def __init__(
@@ -109,11 +111,13 @@ class SealedCreateError(SealedBatchError):
         outcome: str,
         job_file: Path | None,
         status_code: int | None = None,
+        param: str | None = None,
     ) -> None:
         super().__init__(message, reason=reason)
         self.outcome = outcome
         self.job_file = job_file
         self.status_code = status_code
+        self.param = param
 
 
 class SealedCreateUncertainError(SealedCreateError):
@@ -175,10 +179,12 @@ class SealedBatchesNotTakenError(SealedCreateError):
 class SealedBatchReadError(SealedBatchError):
     """A sealed batch could not be read or the requested operation failed.
 
-    HTTP 410 with ``batch_expired`` means the 28-day read window from
-    ``ended_at`` has closed. For HTTP 410 with ``sealing_key_lost``, keep
-    the local files private and contact support with the batch ID to request
-    a refund. Deletion outcomes are retained for compatibility.
+    HTTP 410 with ``batch_expired`` means the read window from ``ended_at``
+    has closed: 28 days, or 25 for a Pool order. (A job whose status is
+    ``expired`` is another matter: it ended, and its results can be read.)
+    For HTTP 410 with ``sealing_key_lost``, keep the local files private and
+    contact support with the batch ID to request a refund. Deletion outcomes
+    are retained for compatibility.
 
     ``outcome`` is one of ``deleted``, ``expired``, ``key_lost``,
     ``not_found``, ``not_finished``, ``not_deleted``, ``format_old``,

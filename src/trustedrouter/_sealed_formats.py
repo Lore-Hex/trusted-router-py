@@ -972,6 +972,13 @@ def error_code(document: object) -> str | None:
     return code if isinstance(code, str) else None
 
 
+def error_param(document: object) -> str | None:
+    """``error.param`` of an error answer, when it is a string: the member of
+    the request that the answer is about."""
+    param = _member(_member(document, "error"), "param")
+    return param if isinstance(param, str) else None
+
+
 def refusal_from_answer(raw: bytes) -> bytes:
     """The signed refusal of a ``409 sealing_key_expired`` body, written in its
     one spelling: the bytes a client checks and keeps in the job file."""
