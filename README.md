@@ -782,7 +782,7 @@ try:
         endpoint="/v1/chat/completions",
         model="meta-llama/llama-3.3-70b-instruct",
         requests=[{"custom_id": "a", "body": {"messages": [{"role": "user", "content": "hi"}]}}],
-        job_file="preview.sealed.json",
+        job_file="orders-2027-01.sealed.json",
     )
 except SealingKeyError as exc:
     print(exc.step, exc.reason)  # 4 sigstore_missing when the Sigstore verifier is unavailable
@@ -803,8 +803,8 @@ advisor or Polyphemus (`sealed_model_unavailable`). An item whose body asks for 
 a model or tool, or for web search, fails and is not charged (in a Pool order,
 `create` refuses the batch).
 
-Unsealed batches are today's API, and protected differently: they are
-encrypted at rest using the cloud key service, and their answers are not
+Unsealed batches use the plain batch API, and are protected differently: they
+are encrypted at rest using the cloud key service, and their answers are not
 sealed to you. The `sealed` and `provider_native` fields of a batch object say
 which kind it is (above).
 

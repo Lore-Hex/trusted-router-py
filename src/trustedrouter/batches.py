@@ -891,8 +891,8 @@ class Batches:
     def create_unsealed(self, *, endpoint: str, model: str,
                         requests: Iterable[Mapping[str, Any]],
                         pool: Mapping[str, str] | None = None) -> dict[str, Any]:
-        """An unsealed batch, as today's API has it: no job file, no ``seal``
-        block. Returns the batch object."""
+        """An unsealed batch, as the plain batch API has it: no job file, no
+        ``seal`` block. Returns the batch object."""
         return self._json("POST", engine.BATCHES_PATH, engine.unsealed_body(
             endpoint=endpoint, model=model, requests=requests, pool=pool))
 
