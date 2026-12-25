@@ -1,6 +1,10 @@
-"""Prove consumer release guards fail, without modifying the worktree."""
+"""Prove consumer release guards fail, without modifying the worktree.
+
+--jobs runs that many proofs at once, each worker in a copy of its own.
+"""
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -8,6 +12,8 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from copy_pool import map_in_copies
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = "tests/test_consumer.py::test_installed_cli"
@@ -17,11 +23,15 @@ DOCS = "tests/test_consumer.py::test_documented_examples"
 def pytest(root: Path, target: str, *, failures: bool = False, every: bool = False) -> int:
     env = dict(os.environ, PYTHONPATH=str(root / "src"), PYTHONDONTWRITEBYTECODE="1")
     report = root / "results.xml"
+    # An earlier proof in this copy left its report, which must not answer for this one.
+    report.unlink(missing_ok=True)
     result = subprocess.run(  # noqa: S603 -- Fixed test command, no shell.
         [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--no-cov",
          "--junitxml", str(report), target],
         cwd=root, env=env, capture_output=True, text=True, timeout=600, check=False,
     )
+    if not report.is_file():
+        raise ValueError(f"pytest wrote no report for {target}:\n{result.stdout}\n{result.stderr}")
     # This XML was just emitted by our own pytest subprocess in a private directory.
     cases = ET.parse(report).findall(".//testcase")  # noqa: S314 -- Trusted local report.
     if not failures:
@@ -39,14 +49,51 @@ def pytest(root: Path, target: str, *, failures: bool = False, every: bool = Fal
     return len(failed)
 
 
+def copy_tree(root: Path) -> None:
+    for name in ("src", "tests", "docs"):
+        shutil.copytree(ROOT / name, root / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for name in ("README.md", "LICENSE", "pyproject.toml", ".gitignore"):
+        shutil.copyfile(ROOT / name, root / name)
+
+
+def prove(root: Path, name: str, filename: str, before: str | None, after: str | None,
+          target: str, every: bool) -> None:
+    path = root / filename
+    original = path.read_bytes() if path.exists() else None
+    try:
+        if before is None:
+            if after is None:
+                path.unlink()
+            else:
+                path.write_text(after)
+        else:
+            assert original is not None and after is not None
+            text = original.decode()
+            if text.count(before) != 1:
+                raise ValueError(f"STALE mutation: {name}")
+            path.write_text(text.replace(before, after, 1))
+        count = pytest(root, target, failures=True, every=every)
+        print(f"KILLED {name}: {count} assertion failures", flush=True)
+    finally:
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(original)
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise OSError(f"Failed to restore {path}")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 65), metavar="JOBS")
+    jobs = parser.parse_args().jobs
     with tempfile.TemporaryDirectory(prefix="trustedrouter-consumer-mutations-") as temporary:
-        root = Path(temporary)
-        for name in ("src", "tests", "docs"):
-            shutil.copytree(ROOT / name, root / name,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for name in ("README.md", "LICENSE", "pyproject.toml", ".gitignore"):
-            shutil.copyfile(ROOT / name, root / name)
+        roots = [Path(temporary) / str(worker) for worker in range(jobs)]
+        for each in roots:
+            each.mkdir()
+            copy_tree(each)
+        root = roots[0]
         count = pytest(root, "tests/test_consumer.py")
         print(f"BASELINE {count} consumer checks passed", flush=True)
         mutations = [
@@ -102,31 +149,9 @@ def main() -> None:
              "assert client.chat_completions.__doc__", "assert not client.chat_completions.__doc__",
              "tests/test_consumer.py::test_scratch_consumer", False),
         ])
-        for name, filename, before, after, target, every in mutations:
-            path = root / filename
-            original = path.read_bytes() if path.exists() else None
-            try:
-                if before is None:
-                    if after is None:
-                        path.unlink()
-                    else:
-                        path.write_text(after)
-                else:
-                    assert original is not None
-                    text = original.decode()
-                    if text.count(before) != 1:
-                        raise ValueError(f"STALE mutation: {name}")
-                    path.write_text(text.replace(before, after, 1))
-                print(f"MUTATING {name}", flush=True)
-                count = pytest(root, target, failures=True, every=every)
-                print(f"KILLED {name}: {count} assertion failures", flush=True)
-            finally:
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(original)
-                assert (path.read_bytes() if path.exists() else None) == original
-        print("All consumer mutations killed; all original bytes restored.", flush=True)
+        map_in_copies(roots, lambda copy, entry: prove(copy, *entry), mutations)
+        print(f"All {len(mutations)} consumer mutations killed; all original bytes restored.",
+              flush=True)
 
 
 if __name__ == "__main__":

@@ -1105,8 +1105,8 @@ uv run ruff check .
 uv run python scripts/boundary_check.py
 uv run mypy
 uv run pytest                              # branch-inclusive coverage ≥87%
-uv run python scripts/mutation_check.py
-uv run python scripts/consumer_mutation_check.py
+uv run python scripts/mutation_check.py --jobs 4
+uv run python scripts/consumer_mutation_check.py --jobs 4
 ```
 
 CI runs lint, static checks, tests, and mutation gates on every push to main

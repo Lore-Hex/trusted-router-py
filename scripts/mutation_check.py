@@ -1,8 +1,13 @@
-"""Fail-closed mutation proofs on a temporary copy; stdlib only.
+"""Fail-closed mutation proofs on temporary copies; stdlib only.
 
 Each manifest entry must match exactly. Baselines must pass, mutants must fail
 with pytest exit 1 (not import/collection errors), and original bytes are restored
 from memory in finally even on subprocess failure or interruption.
+
+--jobs runs that many proofs at once, each worker in a copy of its own, so no
+proof ever sees another's mutation. --shard I/N proves the manifest entries whose
+index is I-1 modulo N, so shards 1/N to N/N prove every entry once. Every shard
+checks the whole manifest for stale entries; shard 1 also runs the static proofs.
 """
 from __future__ import annotations
 
@@ -14,10 +19,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from copy_pool import map_in_copies
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -130,55 +137,83 @@ except Exception:
     return results
 
 
-def check(report_path: Path | None = None) -> None:
+def copy_tree(root: Path) -> None:
+    for directory in ("src", "tests", "scripts"):
+        shutil.copytree(ROOT / directory, root / directory,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
+    # Lost-job guidance is checked against the shipped README.
+    shutil.copyfile(ROOT / "README.md", root / "README.md")
+
+
+def parse_shard(text: str) -> tuple[int, int]:
+    index, separator, total = text.partition("/")
+    if not (separator and index.isascii() and index.isdigit()
+            and total.isascii() and total.isdigit() and 1 <= int(index) <= int(total)):
+        raise argparse.ArgumentTypeError(f"--shard is I/N with 1 <= I <= N, not {text!r}")
+    return int(index), int(total)
+
+
+def select(manifest: Sequence[dict[str, Any]], shard: tuple[int, int]) -> list[dict[str, Any]]:
+    index, total = shard
+    return [entry for at, entry in enumerate(manifest) if at % total == index - 1]
+
+
+def check(report_path: Path | None = None, *, jobs: int = 1,
+          shard: tuple[int, int] = (1, 1)) -> None:
     started = time.monotonic()
     manifest = json.loads((ROOT / "scripts/mutations.json").read_bytes())
-    results: list[dict[str, object]] = []
+    selected = select(manifest, shard)
+    if not selected:
+        raise ValueError(f"Shard {shard[0]}/{shard[1]} holds no mutation")
+    static: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="trustedrouter-mutations-") as temporary:
-        root = Path(temporary)
-        for directory in ("src", "tests", "scripts"):
-            shutil.copytree(ROOT / directory, root / directory,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        shutil.copyfile(ROOT / "pyproject.toml", root / "pyproject.toml")
-        # Lost-job guidance is checked against the shipped README.
-        shutil.copyfile(ROOT / "README.md", root / "README.md")
-        gate = run(root, ["scripts/boundary_check.py"])
+        roots = [Path(temporary) / str(worker) for worker in range(jobs)]
+        for root in roots:
+            copy_tree(root)
+        gate = run(roots[0], ["scripts/boundary_check.py"])
         if gate.returncode:
             raise ValueError(f"Boundary baseline failed: {gate.stdout}\n{gate.stderr}")
         # Check all stale patterns up front, including entries whose tests share a baseline.
         for mutation in manifest:
-            with mutated(root, mutation):
+            with mutated(roots[0], mutation):
                 pass
-        for test in dict.fromkeys(mutation["test"] for mutation in manifest):
+
+        def baseline(root: Path, test: str) -> None:
             result = run(root, pytest_args(test))
             if result.returncode:
                 raise ValueError(f"Baseline failed: {test}\n{result.stdout}\n{result.stderr}")
-        print("All focused baselines passed", flush=True)
-        for mutation in manifest:
+
+        def proof(root: Path, mutation: dict[str, Any]) -> dict[str, object]:
             tick = time.monotonic()
             with mutated(root, mutation):
-                result = run(root, pytest_args(mutation["test"]))
-                require_killed(result, mutation["name"])
+                require_killed(run(root, pytest_args(mutation["test"])), mutation["name"])
             elapsed = time.monotonic() - tick
             print(f"KILLED {mutation['name']} ({elapsed:.2f}s)", flush=True)
-            results.append({"name": mutation["name"], "file": mutation["file"],
-                            "test": mutation["test"], "result": "killed",
-                            "seconds": round(elapsed, 3)})
-        static = static_proofs(root)
+            return {"name": mutation["name"], "file": mutation["file"],
+                    "test": mutation["test"], "result": "killed", "seconds": round(elapsed, 3)}
+
+        map_in_copies(roots, baseline, dict.fromkeys(entry["test"] for entry in selected))
+        print("All focused baselines passed", flush=True)
+        results = map_in_copies(roots, proof, selected)
+        if shard[0] == 1:
+            static = static_proofs(roots[0])
     elapsed = time.monotonic() - started
     report = {"mutations": results, "static_proofs": static, "seconds": round(elapsed, 3)}
     if report_path is not None:
         report_path.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"{len(results)} mutations killed; {len(static)} static probes rejected; "
-          f"wall time {elapsed:.2f}s", flush=True)
+    print(f"{len(results)} of {len(manifest)} mutations killed (shard {shard[0]}/{shard[1]}); "
+          f"{len(static)} static probes rejected; wall time {elapsed:.2f}s", flush=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 65), metavar="JOBS")
+    parser.add_argument("--shard", type=parse_shard, default=(1, 1), metavar="I/N")
     args = parser.parse_args()
     try:
-        check(args.report)
+        check(args.report, jobs=args.jobs, shard=args.shard)
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"Mutation gate FAILED: {exc}", file=sys.stderr)
         return 1
