@@ -11,3 +11,9 @@ def test_verified_always_requests_private_transport() -> None:
     assert private_requested(base, {"models": ["nyte/verified:fast"]})
     assert private_requested("https://api.verified.trustedrouter.com/v1", {})
     assert not private_requested(base, {"model": "other/verified"})
+
+
+def test_trusted_floor_is_accepted_and_requests_private_transport() -> None:
+    prefs = ProviderPreferences(min_privacy=" Trusted ", data_collection="deny")
+    assert prefs == {"min_privacy": "trusted", "data_collection": "deny"}
+    assert private_requested("https://api.trustedrouter.com/v1", {"provider": prefs})

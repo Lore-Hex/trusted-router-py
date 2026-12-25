@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.1
+
+- `ProviderPreferences(min_privacy="trusted")` is accepted. It asks for the providers on
+  TrustedRouter's Trusted list, and uses the verified connection as `"verified"` does.
+
 ## 0.14.0
 
 - Sealed Pool orders are part of the preview: `client.batches.create(pool=...)`,

@@ -212,7 +212,7 @@ class ProviderPreferences(dict[str, Any]):
     """Typed provider routing preferences accepted by inference endpoints."""
 
     _PRIVACY: ClassVar[set[str]] = {
-        "any", "no_store", "zdr", "verified", "confidential", "e2e", "e2ee",
+        "any", "no_store", "zdr", "verified", "trusted", "confidential", "e2e", "e2ee",
     }
     _SORT: ClassVar[set[str]] = {"price", "latency", "throughput"}
 
