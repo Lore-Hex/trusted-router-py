@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The release runs these same jobs, and publishes only when all of them pass.
+  workflow_call:
 
 jobs:
   import-contracts:
@@ -53,8 +55,6 @@ jobs:
       - run: uv run python scripts/boundary_check.py
       - run: uv run mypy
       - run: uv run pytest
-      - run: uv run python scripts/mutation_check.py
-      - run: uv run python scripts/consumer_mutation_check.py
       - name: Upload coverage XML for downstream tools
         if: always()
         uses: actions/upload-artifact@v4
@@ -62,6 +62,32 @@ jobs:
           name: coverage-xml
           path: coverage.xml
           if-no-files-found: ignore
+
+  mutations:
+    # Every entry of scripts/mutations.json is proved once, by one of the shards;
+    # tests/test_ci_workflows.py holds the matrix to the shard count.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - run: uv sync --group dev
+      - run: uv run python scripts/mutation_check.py --jobs 4 --shard ${{ matrix.shard }}/4
+
+  consumer-mutations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "latest"
+      - run: uv sync --group dev
+      - run: uv run python scripts/consumer_mutation_check.py --jobs 4
 
   xwing:
     # The sealed batch tests with cryptography 50.0.2, the version the

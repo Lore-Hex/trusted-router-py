@@ -1,13 +1,19 @@
-"""Prove consumer release guards fail, without modifying the worktree."""
+"""Prove consumer release guards fail, without modifying the worktree.
+
+--jobs runs that many proofs at once, each worker in a copy of its own.
+"""
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = "tests/test_consumer.py::test_installed_cli"
@@ -39,14 +45,50 @@ def pytest(root: Path, target: str, *, failures: bool = False, every: bool = Fal
     return len(failed)
 
 
+def copy_tree(root: Path) -> None:
+    for name in ("src", "tests", "docs"):
+        shutil.copytree(ROOT / name, root / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for name in ("README.md", "LICENSE", "pyproject.toml", ".gitignore"):
+        shutil.copyfile(ROOT / name, root / name)
+
+
+def prove(root: Path, name: str, filename: str, before: str | None, after: str | None,
+          target: str, every: bool) -> None:
+    path = root / filename
+    original = path.read_bytes() if path.exists() else None
+    try:
+        if before is None:
+            if after is None:
+                path.unlink()
+            else:
+                path.write_text(after)
+        else:
+            assert original is not None and after is not None
+            text = original.decode()
+            if text.count(before) != 1:
+                raise ValueError(f"STALE mutation: {name}")
+            path.write_text(text.replace(before, after, 1))
+        count = pytest(root, target, failures=True, every=every)
+        print(f"KILLED {name}: {count} assertion failures", flush=True)
+    finally:
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(original)
+        assert (path.read_bytes() if path.exists() else None) == original
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", type=int, default=1, choices=range(1, 65), metavar="JOBS")
+    jobs = parser.parse_args().jobs
     with tempfile.TemporaryDirectory(prefix="trustedrouter-consumer-mutations-") as temporary:
-        root = Path(temporary)
-        for name in ("src", "tests", "docs"):
-            shutil.copytree(ROOT / name, root / name,
-                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        for name in ("README.md", "LICENSE", "pyproject.toml", ".gitignore"):
-            shutil.copyfile(ROOT / name, root / name)
+        roots = [Path(temporary) / str(worker) for worker in range(jobs)]
+        for each in roots:
+            each.mkdir()
+            copy_tree(each)
+        root = roots[0]
         count = pytest(root, "tests/test_consumer.py")
         print(f"BASELINE {count} consumer checks passed", flush=True)
         mutations = [
@@ -102,31 +144,26 @@ def main() -> None:
              "assert client.chat_completions.__doc__", "assert not client.chat_completions.__doc__",
              "tests/test_consumer.py::test_scratch_consumer", False),
         ])
-        for name, filename, before, after, target, every in mutations:
-            path = root / filename
-            original = path.read_bytes() if path.exists() else None
+        # A worker takes a copy for each proof and returns it with its bytes restored.
+        free: SimpleQueue[Path] = SimpleQueue()
+        for each in roots:
+            free.put(each)
+
+        def proof(entry: tuple[str, str, str | None, str | None, str, bool]) -> None:
+            taken = free.get()
             try:
-                if before is None:
-                    if after is None:
-                        path.unlink()
-                    else:
-                        path.write_text(after)
-                else:
-                    assert original is not None
-                    text = original.decode()
-                    if text.count(before) != 1:
-                        raise ValueError(f"STALE mutation: {name}")
-                    path.write_text(text.replace(before, after, 1))
-                print(f"MUTATING {name}", flush=True)
-                count = pytest(root, target, failures=True, every=every)
-                print(f"KILLED {name}: {count} assertion failures", flush=True)
+                prove(taken, *entry)
             finally:
-                if original is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(original)
-                assert (path.read_bytes() if path.exists() else None) == original
-        print("All consumer mutations killed; all original bytes restored.", flush=True)
+                free.put(taken)
+
+        with ThreadPoolExecutor(jobs) as pool:
+            try:
+                list(pool.map(proof, mutations))
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+        print(f"All {len(mutations)} consumer mutations killed; all original bytes restored.",
+              flush=True)
 
 
 if __name__ == "__main__":

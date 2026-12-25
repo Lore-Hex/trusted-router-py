@@ -15,6 +15,10 @@ on:
       - "v*"
 
 jobs:
+  # The whole of CI on the released commit, its jobs side by side.
+  checks:
+    uses: ./.github/workflows/ci.yml
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -23,12 +27,6 @@ jobs:
         with:
           version: "latest"
       - run: uv sync --group dev
-      - run: uv run ruff check .
-      - run: uv run python scripts/boundary_check.py
-      - run: uv run mypy
-      - run: uv run pytest
-      - run: uv run python scripts/mutation_check.py
-      - run: uv run python scripts/consumer_mutation_check.py
       - run: uv build
       - uses: actions/upload-artifact@v4
         with:
@@ -37,7 +35,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [checks, build]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
