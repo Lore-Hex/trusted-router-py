@@ -1,47 +1,50 @@
 """Copies of the tree for mutation proofs that run at once; stdlib only."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import SimpleQueue
 from typing import TypeVar
 
 T = TypeVar("T")
 R = TypeVar("R")
 
 
-class CopyPool:
-    """Runs work on as many items at once as there are copies, each in one alone.
+def map_in_copies(copies: Sequence[Path], work: Callable[[Path, T], R],
+                  items: Iterable[T]) -> list[R]:
+    """work(copy, item) for every item, as many at once as there are copies.
 
-    The first failure ends the run. The copy it happened in may still hold a
-    mutation, so no later work gets it, and work not yet started is dropped.
+    Each copy belongs to one thread, which ends at its first failure: the copy
+    may still hold a mutation, so nothing else runs in it. The other threads
+    finish what they have begun and take nothing more. The failure of the
+    earliest item is raised.
     """
+    todo = list(items)
+    numbers = iter(range(len(todo)))
+    lock = threading.Lock()
+    stop = threading.Event()
+    results: dict[int, R] = {}
+    failures: dict[int, BaseException] = {}
 
-    def __init__(self, copies: Iterable[Path]) -> None:
-        self.size = 0
-        self.free: SimpleQueue[Path | None] = SimpleQueue()
-        for copy in copies:
-            self.free.put(copy)
-            self.size += 1
-
-    def _with_copy(self, work: Callable[[Path, T], R], item: T) -> R:
-        copy = self.free.get()
-        if copy is None:
-            self.free.put(None)  # for the next one that waits
-            raise RuntimeError("Not run: an earlier proof failed")
-        try:
-            result = work(copy, item)
-        except BaseException:
-            self.free.put(None)
-            raise
-        self.free.put(copy)
-        return result
-
-    def map(self, work: Callable[[Path, T], R], items: Iterable[T]) -> list[R]:
-        with ThreadPoolExecutor(self.size) as pool:
+    def worker(copy: Path) -> None:
+        while not stop.is_set():
+            with lock:
+                number = next(numbers, None)
+            if number is None:
+                return
             try:
-                return list(pool.map(lambda item: self._with_copy(work, item), items))
-            except BaseException:
-                pool.shutdown(wait=True, cancel_futures=True)
-                raise
+                results[number] = work(copy, todo[number])
+            except BaseException as error:  # noqa: BLE001 -- raised by the caller's thread below.
+                failures[number] = error
+                stop.set()
+
+    with ThreadPoolExecutor(len(copies)) as pool:
+        try:
+            for thread in [pool.submit(worker, copy) for copy in copies]:
+                thread.result()
+        finally:
+            stop.set()  # an interruption of the caller ends the run too
+    if failures:
+        raise failures[min(failures)]
+    return [results[number] for number in range(len(todo))]

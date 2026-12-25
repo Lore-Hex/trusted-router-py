@@ -23,7 +23,7 @@ def _script(name: str) -> dict[str, Any]:
 
 _RUNNER = _script("mutation_check.py")
 _CONSUMER = _script("consumer_mutation_check.py")
-_POOL = _script("copy_pool.py")["CopyPool"]
+_map_in_copies = _script("copy_pool.py")["map_in_copies"]
 
 
 def test_mutation_restores_original_bytes_on_interruption(tmp_path) -> None:
@@ -144,35 +144,50 @@ def test_an_empty_shard_is_an_error(monkeypatch, tmp_path) -> None:
         _RUNNER["check"](shard=(13, 13))
 
 
-def test_a_copy_that_was_not_restored_is_never_used_again(tmp_path) -> None:
-    # Two proofs at once: the first fails while the second still runs, then the rest wait.
+def test_a_copy_whose_proof_failed_is_never_used_again(tmp_path) -> None:
+    both = threading.Barrier(2, timeout=30)
     failed = threading.Event()
     used: dict[int, Path] = {}
 
     def work(copy: Path, item: int) -> int:
         used[item] = copy
+        if item < 2:
+            both.wait()  # the first two items are in the two copies at once
         if item == 0:
             failed.set()
             raise OSError("Failed to restore")
         assert failed.wait(30)
         return item
 
-    copies = [tmp_path / "a", tmp_path / "b"]
     with pytest.raises(OSError, match="Failed to restore"):
-        _POOL(copies).map(work, range(20))
+        _map_in_copies([tmp_path / "a", tmp_path / "b"], work, range(20))
     assert used.pop(0) not in used.values()
+
+
+def test_the_failure_raised_is_a_proofs_own_and_the_earliest(tmp_path) -> None:
+    both = threading.Barrier(2, timeout=30)
+
+    def work(_copy: Path, item: int) -> None:
+        both.wait()
+        raise ValueError(f"proof {item}")
+
+    with pytest.raises(ValueError, match="proof 0"):
+        _map_in_copies([tmp_path / "a", tmp_path / "b"], work, range(20))
 
 
 def test_one_worker_that_fails_ends_the_run(tmp_path) -> None:
     ran = []
 
-    def work(_copy: Path, item: int) -> None:
+    def work(_copy: Path, item: int) -> int:
         ran.append(item)
-        raise ValueError(f"proof {item}")
+        if item == 2:
+            raise ValueError(f"proof {item}")
+        return item
 
-    with pytest.raises(ValueError, match="proof 0"):
-        _POOL([tmp_path]).map(work, range(5))
-    assert ran == [0]
+    with pytest.raises(ValueError, match="proof 2"):
+        _map_in_copies([tmp_path], work, range(5))
+    assert ran == [0, 1, 2]
+    assert _map_in_copies([tmp_path], lambda _copy, item: item * 2, range(5)) == [0, 2, 4, 6, 8]
 
 
 def test_a_consumer_proof_reads_only_the_report_of_its_own_run(monkeypatch, tmp_path) -> None:

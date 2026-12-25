@@ -58,13 +58,23 @@ def test_a_release_publishes_only_after_all_of_ci() -> None:
     assert re.search(r"^  workflow_call:$", CI, re.M)
     release = jobs(RELEASE)
     assert effective(release["checks"]).strip() == "uses: ./.github/workflows/ci.yml"
-    # A job that needs others runs only when they all succeed, unless it has an `if`.
-    head, _, _steps = effective(release["publish"]).partition("    steps:\n")
-    assert head == """    needs: [checks, build]
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write  # required for OIDC trusted publishing
-"""
+    # A job that needs others runs only when they all succeed, unless it has an `if`:
+    # these are all its settings, wherever in the job they stand.
+    publish = effective(release["publish"])
+    assert re.findall(r"^    ([\w-]+):", publish, re.M) == [
+        "needs", "runs-on", "environment", "permissions", "steps"]
+    assert publish.startswith("    needs: [checks, build]\n")
     assert "gh-action-pypi-publish" not in "".join(
         body for name, body in release.items() if name != "publish")
+
+
+def test_no_check_can_be_left_out_or_fail_unseen() -> None:
+    # A condition or a tolerated failure on any job or step of CI would leave a check out
+    # of a release, and CI green. Only two conditions stand: a report is uploaded after a
+    # failure too, and the release page is for a tag.
+    lines = [line.strip().removeprefix("- ") for line in effective(CI + RELEASE).splitlines()]
+    conditions = [line for line in lines
+                  if re.match(r"[\"']?(if|continue-on-error)[\"']?\s*:", line)]
+    assert conditions == [
+        "if: always()",
+        "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"]

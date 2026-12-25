@@ -13,7 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from copy_pool import CopyPool
+from copy_pool import map_in_copies
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = "tests/test_consumer.py::test_installed_cli"
@@ -80,7 +80,8 @@ def prove(root: Path, name: str, filename: str, before: str | None, after: str |
             path.unlink(missing_ok=True)
         else:
             path.write_bytes(original)
-        assert (path.read_bytes() if path.exists() else None) == original
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise OSError(f"Failed to restore {path}")
 
 
 def main() -> None:
@@ -148,7 +149,7 @@ def main() -> None:
              "assert client.chat_completions.__doc__", "assert not client.chat_completions.__doc__",
              "tests/test_consumer.py::test_scratch_consumer", False),
         ])
-        CopyPool(roots).map(lambda copy, entry: prove(copy, *entry), mutations)
+        map_in_copies(roots, lambda copy, entry: prove(copy, *entry), mutations)
         print(f"All {len(mutations)} consumer mutations killed; all original bytes restored.",
               flush=True)
 

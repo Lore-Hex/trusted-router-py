@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from copy_pool import CopyPool
+from copy_pool import map_in_copies
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -193,10 +193,9 @@ def check(report_path: Path | None = None, *, jobs: int = 1,
             return {"name": mutation["name"], "file": mutation["file"],
                     "test": mutation["test"], "result": "killed", "seconds": round(elapsed, 3)}
 
-        pool = CopyPool(roots)
-        pool.map(baseline, dict.fromkeys(entry["test"] for entry in selected))
+        map_in_copies(roots, baseline, dict.fromkeys(entry["test"] for entry in selected))
         print("All focused baselines passed", flush=True)
-        results = pool.map(proof, selected)
+        results = map_in_copies(roots, proof, selected)
         if shard[0] == 1:
             static = static_proofs(roots[0])
     elapsed = time.monotonic() - started
