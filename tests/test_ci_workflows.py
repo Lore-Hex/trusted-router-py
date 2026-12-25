@@ -68,13 +68,53 @@ def test_a_release_publishes_only_after_all_of_ci() -> None:
         body for name, body in release.items() if name != "publish")
 
 
+def settings(job: str) -> str:
+    """All that a job says before its steps."""
+    return effective(job).split("    steps:\n", 1)[0]
+
+
+def matrix(systems: str, pythons: str) -> str:
+    return f"""    strategy:
+      fail-fast: false
+      matrix:
+        os: [{systems}]
+        python: [{pythons}]
+    runs-on: ${{{{ matrix.os }}}}
+"""
+
+
+def test_ci_has_all_its_jobs_on_every_platform() -> None:
+    # A release waits for the jobs that CI has. One that is gone, or a platform of one,
+    # would leave CI green.
+    linux = "    runs-on: ubuntu-latest\n"
+    found = {name: settings(job) for name, job in jobs(CI).items()}
+    # test_the_mutation_jobs_are_exactly_these has the whole of it.
+    assert found.pop("mutations").endswith(linux)
+    assert found == {
+        "import-contracts": matrix("ubuntu-latest, macos-latest",
+                                   '"3.10", "3.11", "3.12", "3.13", "3.14"'),
+        "sealed-checker": matrix("ubuntu-latest, macos-latest, windows-latest", '"3.10", "3.13"'),
+        "test": linux,
+        "consumer-mutations": linux,
+        "xwing": linux,
+    }
+    assert list(jobs(RELEASE)) == ["checks", "build", "publish", "github-release"]
+
+
 def test_no_check_can_be_left_out_or_fail_unseen() -> None:
     # A condition or a tolerated failure on any job or step of CI would leave a check out
-    # of a release, and CI green. Only two conditions stand: a report is uploaded after a
-    # failure too, and the release page is for a tag.
-    lines = [line.strip().removeprefix("- ") for line in effective(CI + RELEASE).splitlines()]
-    conditions = [line for line in lines
-                  if re.match(r"[\"']?(if|continue-on-error)[\"']?\s*:", line)]
+    # of a release, and CI green. Only two conditions stand, each in its place: a report
+    # is uploaded after a failure too, and the release page is for a tag.
+    conditions = []
+    for text in (CI, RELEASE):
+        for name, job in jobs(text).items():
+            head, *steps = re.split(r"^      - ", effective(job), flags=re.M)
+            parts = [("the job", head), *((step.splitlines()[0], step) for step in steps)]
+            for where, body in parts:
+                conditions += [
+                    (name, where, line.strip()) for line in body.splitlines()
+                    if re.match(r"\s*[\"']?(if|continue-on-error)[\"']?\s*:", line)]
     assert conditions == [
-        "if: always()",
-        "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"]
+        ("test", "name: Upload coverage XML for downstream tools", "if: always()"),
+        ("github-release", "the job",
+         "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')")]
