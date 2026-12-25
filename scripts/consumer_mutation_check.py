@@ -11,9 +11,9 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import SimpleQueue
+
+from copy_pool import CopyPool
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = "tests/test_consumer.py::test_installed_cli"
@@ -23,11 +23,15 @@ DOCS = "tests/test_consumer.py::test_documented_examples"
 def pytest(root: Path, target: str, *, failures: bool = False, every: bool = False) -> int:
     env = dict(os.environ, PYTHONPATH=str(root / "src"), PYTHONDONTWRITEBYTECODE="1")
     report = root / "results.xml"
+    # An earlier proof in this copy left its report, which must not answer for this one.
+    report.unlink(missing_ok=True)
     result = subprocess.run(  # noqa: S603 -- Fixed test command, no shell.
         [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "--no-cov",
          "--junitxml", str(report), target],
         cwd=root, env=env, capture_output=True, text=True, timeout=600, check=False,
     )
+    if not report.is_file():
+        raise ValueError(f"pytest wrote no report for {target}:\n{result.stdout}\n{result.stderr}")
     # This XML was just emitted by our own pytest subprocess in a private directory.
     cases = ET.parse(report).findall(".//testcase")  # noqa: S314 -- Trusted local report.
     if not failures:
@@ -144,24 +148,7 @@ def main() -> None:
              "assert client.chat_completions.__doc__", "assert not client.chat_completions.__doc__",
              "tests/test_consumer.py::test_scratch_consumer", False),
         ])
-        # A worker takes a copy for each proof and returns it with its bytes restored.
-        free: SimpleQueue[Path] = SimpleQueue()
-        for each in roots:
-            free.put(each)
-
-        def proof(entry: tuple[str, str, str | None, str | None, str, bool]) -> None:
-            taken = free.get()
-            try:
-                prove(taken, *entry)
-            finally:
-                free.put(taken)
-
-        with ThreadPoolExecutor(jobs) as pool:
-            try:
-                list(pool.map(proof, mutations))
-            except BaseException:
-                pool.shutdown(wait=True, cancel_futures=True)
-                raise
+        CopyPool(roots).map(lambda copy, entry: prove(copy, *entry), mutations)
         print(f"All {len(mutations)} consumer mutations killed; all original bytes restored.",
               flush=True)
 

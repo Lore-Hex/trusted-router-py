@@ -5,11 +5,25 @@ import argparse
 import json
 import runpy
 import subprocess
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-_RUNNER = runpy.run_path(str(Path(__file__).parents[1] / "scripts/mutation_check.py"))
+_SCRIPTS = Path(__file__).parents[1] / "scripts"
+
+
+def _script(name: str) -> dict[str, Any]:
+    # As `python scripts/<name>` runs it: its own folder is where it imports from.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(_SCRIPTS))
+        return runpy.run_path(str(_SCRIPTS / name))
+
+
+_RUNNER = _script("mutation_check.py")
+_CONSUMER = _script("consumer_mutation_check.py")
+_POOL = _script("copy_pool.py")["CopyPool"]
 
 
 def test_mutation_restores_original_bytes_on_interruption(tmp_path) -> None:
@@ -128,3 +142,52 @@ def test_an_empty_shard_is_an_error(monkeypatch, tmp_path) -> None:
     _fake_runner(monkeypatch, tmp_path)
     with pytest.raises(ValueError, match="holds no mutation"):
         _RUNNER["check"](shard=(13, 13))
+
+
+def test_a_copy_that_was_not_restored_is_never_used_again(tmp_path) -> None:
+    # Two proofs at once: the first fails while the second still runs, then the rest wait.
+    failed = threading.Event()
+    used: dict[int, Path] = {}
+
+    def work(copy: Path, item: int) -> int:
+        used[item] = copy
+        if item == 0:
+            failed.set()
+            raise OSError("Failed to restore")
+        assert failed.wait(30)
+        return item
+
+    copies = [tmp_path / "a", tmp_path / "b"]
+    with pytest.raises(OSError, match="Failed to restore"):
+        _POOL(copies).map(work, range(20))
+    assert used.pop(0) not in used.values()
+
+
+def test_one_worker_that_fails_ends_the_run(tmp_path) -> None:
+    ran = []
+
+    def work(_copy: Path, item: int) -> None:
+        ran.append(item)
+        raise ValueError(f"proof {item}")
+
+    with pytest.raises(ValueError, match="proof 0"):
+        _POOL([tmp_path]).map(work, range(5))
+    assert ran == [0]
+
+
+def test_a_consumer_proof_reads_only_the_report_of_its_own_run(monkeypatch, tmp_path) -> None:
+    failure = '<testsuite><testcase name="case"><failure/></testcase></testsuite>'
+
+    def finish(text: str | None):
+        def run(*_args, **_kwargs) -> subprocess.CompletedProcess[str]:
+            if text is not None:
+                (tmp_path / "results.xml").write_text(text)
+            return subprocess.CompletedProcess([], 1, stdout="", stderr="plugin import error")
+        return run
+
+    monkeypatch.setattr(subprocess, "run", finish(failure))
+    assert _CONSUMER["pytest"](tmp_path, "tests/x.py", failures=True) == 1
+    # pytest ends with 1 before it writes a report: the last proof's failure does not count.
+    monkeypatch.setattr(subprocess, "run", finish(None))
+    with pytest.raises(ValueError, match="pytest wrote no report"):
+        _CONSUMER["pytest"](tmp_path, "tests/x.py", failures=True)

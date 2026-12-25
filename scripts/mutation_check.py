@@ -20,11 +20,11 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from queue import SimpleQueue
 from typing import Any
+
+from copy_pool import CopyPool
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -178,42 +178,25 @@ def check(report_path: Path | None = None, *, jobs: int = 1,
         for mutation in manifest:
             with mutated(roots[0], mutation):
                 pass
-        # A worker takes a copy for each proof and returns it with its bytes restored.
-        free: SimpleQueue[Path] = SimpleQueue()
-        for root in roots:
-            free.put(root)
 
-        def baseline(test: str) -> None:
-            root = free.get()
-            try:
-                result = run(root, pytest_args(test))
-            finally:
-                free.put(root)
+        def baseline(root: Path, test: str) -> None:
+            result = run(root, pytest_args(test))
             if result.returncode:
                 raise ValueError(f"Baseline failed: {test}\n{result.stdout}\n{result.stderr}")
 
-        def proof(mutation: dict[str, Any]) -> dict[str, object]:
-            root = free.get()
-            try:
-                tick = time.monotonic()
-                with mutated(root, mutation):
-                    require_killed(run(root, pytest_args(mutation["test"])), mutation["name"])
-                elapsed = time.monotonic() - tick
-            finally:
-                free.put(root)
+        def proof(root: Path, mutation: dict[str, Any]) -> dict[str, object]:
+            tick = time.monotonic()
+            with mutated(root, mutation):
+                require_killed(run(root, pytest_args(mutation["test"])), mutation["name"])
+            elapsed = time.monotonic() - tick
             print(f"KILLED {mutation['name']} ({elapsed:.2f}s)", flush=True)
             return {"name": mutation["name"], "file": mutation["file"],
                     "test": mutation["test"], "result": "killed", "seconds": round(elapsed, 3)}
 
-        with ThreadPoolExecutor(jobs) as pool:
-            try:
-                list(pool.map(baseline, dict.fromkeys(entry["test"] for entry in selected)))
-                print("All focused baselines passed", flush=True)
-                results = list(pool.map(proof, selected))
-            except BaseException:
-                # Report the first failure now; the proofs not yet started add nothing.
-                pool.shutdown(wait=True, cancel_futures=True)
-                raise
+        pool = CopyPool(roots)
+        pool.map(baseline, dict.fromkeys(entry["test"] for entry in selected))
+        print("All focused baselines passed", flush=True)
+        results = pool.map(proof, selected)
         if shard[0] == 1:
             static = static_proofs(roots[0])
     elapsed = time.monotonic() - started
