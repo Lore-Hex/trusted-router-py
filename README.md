@@ -241,7 +241,7 @@ can discriminate without inspecting status codes. The sealed batch calls are
 the exception: what goes wrong with a batch raises an error of a family of its
 own, `SealedBatchError` in `trustedrouter.batches`, which `except
 TrustedRouterError` does not catch (see
-[Managed encrypted batches](#managed-encrypted-batches-preview)). Neither family
+[Managed encrypted batches](#managed-encrypted-batches)). Neither family
 holds `AttestationVerificationError`: a call for a model that needs an
 image-pinned `gateway_policy` raises it when the client has none, sealed or not.
 
@@ -289,7 +289,7 @@ client = TrustedRouter(api_key="...", max_retries=0)   # raise immediately on tr
 
 The sealed batch calls do not follow these settings: they send again by rules
 of their own, within the `timeout` of the call (see
-[Managed encrypted batches](#managed-encrypted-batches-preview)).
+[Managed encrypted batches](#managed-encrypted-batches)).
 
 Typed inference and control-plane mutation helpers mint one idempotency key at
 the logical call boundary and reuse it unchanged for every retry. The generic
@@ -510,9 +510,9 @@ For deliberate signature-only inspection, pass `require_bindings=False`. For
 compact receipts whose pinned attestation document is unavailable, separately
 pass `require_attestation=False`; both escape hatches must be explicit.
 
-## Managed encrypted batches (preview)
+## Managed encrypted batches
 
-This preview covers the gateway's four batch endpoints: `/v1/chat/completions`,
+Encrypted batches cover the gateway's four batch endpoints: `/v1/chat/completions`,
 `/v1/responses`, `/v1/messages` and `/v1/embeddings`. The first three also take
 [sealed Pool orders](#sealed-pool-orders). While the gateway does not take sealed
 batches from your account, `create` says so: `SealedBatchesNotTakenError` on the
@@ -579,7 +579,7 @@ What each call checks before it returns anything:
   them and do not say whether the set is complete.
 - `results()` yields nothing until the summary and the whole set of answers
   have passed their checks; each answer is opened as it is yielded.
-- `partial_results()` is kept for compatibility. The preview serves complete
+- `partial_results()` is kept for compatibility. The gateway serves complete
   results only, so iterating it raises: `SealedFormatError` (`read_answer`)
   while the job runs, `SealedBatchReadError` (`not_partial`) once it has ended.
   Neither says that the sealing key was lost; only `outcome == "key_lost"` does.
@@ -669,7 +669,7 @@ after the cutoff, the gateway returns `410 batch_expired` while the summary is
 present. Once the summary is gone, neither status nor results are guaranteed. Each
 stored object becomes eligible for removal 30 days after its own write. Removal
 time can vary.
-The preview serves complete results only and has no owner deletion operation.
+The gateway serves complete results only and has no owner deletion operation.
 
 **If you receive `410 sealing_key_lost`**, keep the job file and any saved
 body private. As the owner, contact support with the batch ID to request

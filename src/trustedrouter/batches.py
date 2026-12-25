@@ -1,7 +1,7 @@
-"""Managed encrypted batches (preview).
+"""Managed encrypted batches.
 
-This preview covers the gateway's four batch endpoints, and sealed Pool orders
-(``pool``, see ``create``) on all of them but ``/v1/embeddings``. Save finished
+They cover the gateway's four batch endpoints, and sealed Pool orders
+(``pool``, see ``create``) all of them but ``/v1/embeddings``. Save finished
 results before the read window from the final summary's ``ended_at`` closes: it is
 28 days, or 25 for a Pool order.
 
@@ -47,7 +47,7 @@ Where the installed ``cryptography`` has ML-KEM-768, the SDK seals with the
 X-Wing suite; otherwise with X25519, which loses the protection against a
 later quantum computer for that batch, and nothing else.
 
-Sealed batches are a preview. A new ``create`` gets the sealing key and
+A new ``create`` gets the sealing key and
 checks it before it seals: among the checks, it asks both trust hosts for the
 custody list and its Sigstore bundle, needs one host's list to verify against
 that host's own bundle under a refreshed Sigstore root (the packaged one until
@@ -692,7 +692,7 @@ class SealedBatchJob:
 
     def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                         ) -> Iterator[SealedBatchResult]:
-        """Compatibility method. The preview serves complete results only, and
+        """Compatibility method. The gateway serves complete results only, and
         answers this read as any other read of the job, so the first advance
         raises, and what it raises depends on the job:
 
@@ -715,7 +715,7 @@ class SealedBatchJob:
         yield from _open_partial_results(checked, key)
 
     def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
-        """Compatibility method. Owner deletion is unavailable in the preview:
+        """Compatibility method. Owner deletion is unavailable:
         there is no delete route, so this raises :class:`SealedBatchReadError`.
         The job file stays."""
         self._driver.run(engine.delete(
@@ -764,7 +764,7 @@ class AsyncSealedBatchJob:
 
     async def partial_results(self, *, timeout: float = _DEFAULT_READ_SECONDS
                               ) -> AsyncIterator[SealedBatchResult]:
-        """Compatibility method. The preview serves only complete results."""
+        """Compatibility method. The gateway serves only complete results."""
         checked = await self._driver.run(engine.partial_answers(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
         job = read_job_file(self.job_file, expected_id=self._opened_id)
@@ -774,13 +774,13 @@ class AsyncSealedBatchJob:
                 yield result
 
     async def delete(self, *, timeout: float = _DEFAULT_READ_SECONDS) -> None:
-        """Compatibility method. Owner deletion is unavailable in the preview."""
+        """Compatibility method. Owner deletion is unavailable."""
         await self._driver.run(engine.delete(
             _context(self._client), self.job_file, batch_id=self._opened_id, seconds=timeout))
 
 
 class Batches:
-    """Batch API with a preview of sealed (encrypted) batches."""
+    """Batch API with sealed (encrypted) batches."""
 
     def __init__(self, client: TrustedRouter) -> None:
         self._client = client
@@ -799,8 +799,8 @@ class Batches:
         result_key: ExternalResultKey | None = None,
         replaces: str | os.PathLike[str] | None = None,
     ) -> SealedBatchJob:
-        """Preview of encrypted managed batches, and with ``pool`` of Pool
-        orders.
+        """Create an encrypted managed batch, or with ``pool`` an encrypted
+        Pool order.
 
         ``pool`` makes the batch an order in the Pool, with a grade as its
         ``model`` (``professional``, say) and terms such as ``{"max_price":
