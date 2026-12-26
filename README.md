@@ -571,16 +571,19 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 ```
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
-(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key and
-the evidence for it are fetched earlier). For a result key the SDK made, it holds the
-key's private seed in the clear: whoever has the file can read the answers, and
-without it nobody can. Keep it where your secrets live; the SDK never prints the seed
-and never puts it in an error or a log line. For a key you pass in as `result_key=`,
-the job file keeps only its name and public half, and whoever holds its private half
-can read the answers. The job file also lists your custom ids in plain text, unless
-you pass `keep_custom_ids=False`. On Linux and macOS both files are readable by you
-only (mode 0600). Windows does not keep that mode: there they take the access rules of
-their folder, so keep them in a folder only you can read.
+(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key and the
+evidence for it are fetched earlier). For a result key the SDK made, it holds the key's
+private seed in the clear: whoever has the file can read the answers, and without it
+nobody can. Keep it where your secrets live; the SDK never prints the seed and never
+puts it in an error or a log line. For a key you pass in as `result_key=`, the job file
+keeps only its name and public half, and whoever holds its private half can read the
+answers. The job file also lists your custom ids in plain text, unless you pass
+`keep_custom_ids=False`. On Linux and macOS both files are readable by you only (mode
+0600). Windows does not keep that mode: there they take the access rules of their
+folder, so keep them in a folder only you can read. If a process ends while it writes or
+changes them, or a temporary file cannot be removed, one can stay beside the two.
+`.orders-2026-12.sealed.json.<hex>.tmp` can hold all that the job file holds, the seed
+too: when you remove a job file to be rid of its seed, look for such a file as well.
 
 What each call checks before it returns anything:
 
@@ -790,10 +793,10 @@ connection instead, where none of your HTTP client's defaults or hooks apply.
 What the HTTP libraries log is yours to set: httpx, for one, logs each
 request's method and URL at the INFO level of the `httpx` logger.
 
-Unless every check passes, `create` raises `SealingKeyError`, naming the
-check: it seals nothing, leaves no file behind, and sends no batch. When the
-Sigstore verifier is unavailable (sigstore is not installed), it refuses
-before any fetch.
+Unless every check passes, `create` raises `SealingKeyError`, naming the check:
+no request is sealed, neither file gets its name, and no batch is sent. An empty
+temporary file can stay when it cannot be removed. When the Sigstore verifier is
+unavailable (sigstore is not installed), it refuses before any fetch.
 
 ```python
 from trustedrouter.batches import SealingKeyError
