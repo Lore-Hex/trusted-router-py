@@ -34,7 +34,7 @@ ALIAS_SOURCES = {
     "__init__.py", "py.typed", "attestation.pyi", "batches.pyi", "client.pyi", "models.pyi",
     "oauth.pyi", "receipts.pyi", "session.pyi",
 }
-DIST = "trustedrouter-0.14.1"
+DIST = "trustedrouter-0.14.2"
 UV = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
 
 
@@ -125,7 +125,7 @@ def test_artifact_metadata(installed: Installed) -> None:
     with zipfile.ZipFile(installed.wheel) as wheel:
         metadata = BytesParser().parsebytes(wheel.read(f"{DIST}.dist-info/METADATA"))
         assert metadata["Name"] == "trustedrouter"
-        assert metadata["Version"] == "0.14.1"
+        assert metadata["Version"] == "0.14.2"
         assert set(metadata.get_all("Provides-Extra", [])) == {
             "attestation", "receipts", "provenance", "sealed",
         }
@@ -224,7 +224,7 @@ def test_installed_telemetry_version(installed: Installed) -> None:
     require_success(installed.call([installed.python, "-c", """
 from importlib.metadata import version
 from trustedrouter._telemetry import sdk_identity
-assert sdk_identity()['version'] == version('trustedrouter') == '0.14.1'
+assert sdk_identity()['version'] == version('trustedrouter') == '0.14.2'
 """]))
 
 
@@ -269,8 +269,8 @@ class Case:
 
 
 CASES = [
-    Case("version", ["--version"], "trustedrouter 0.14.1"),
-    Case("version-json", ["--json", "--version"], "0.14.1", command="version"),
+    Case("version", ["--version"], "trustedrouter 0.14.2"),
+    Case("version-json", ["--json", "--version"], "0.14.2", command="version"),
     Case("unknown", ["--json", "unknown"], "usage_error", 2),
     Case("missing-command", ["--json"], "usage_error", 2),
     Case("retries-invalid", ["--json", "--retries", "-1", "models"], "usage_error", 2),

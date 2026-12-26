@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.2
+
+- Encrypted (sealed) batches and sealed Pool orders are no longer a preview. The
+  README and the docstrings say so; the code is the same as in 0.14.1.
+
 ## 0.14.1
 
 - `ProviderPreferences(min_privacy="trusted")` is accepted. It asks for the providers on
