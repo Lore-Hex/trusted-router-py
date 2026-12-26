@@ -512,6 +512,10 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 
 ## Managed encrypted batches
 
+Sealed batches are end-to-end encrypted. The SDK encrypts each request on your
+machine. The gateway's attested enclave sends it, encrypted, to a confidential
+provider, and each answer comes back encrypted to a key that only you hold.
+
 Encrypted batches cover the gateway's four batch endpoints: `/v1/chat/completions`,
 `/v1/responses`, `/v1/messages` and `/v1/embeddings`. The first three also take
 [sealed Pool orders](#sealed-pool-orders). While the gateway does not take sealed
@@ -534,6 +538,20 @@ Every batch says how it is protected, in its `sealed` field:
 - `provider_native: true`: an unsealed batch that was uploaded to a model
   provider as a file to get the provider's batch price. Never set on a sealed
   batch.
+
+**Each sealed request goes to a confidential provider.** It runs the model on
+verified hardware and keeps nothing. The
+[model list](https://trustedrouter.com/models?filter=confidential) shows which models
+have one. If none of them can run a request's model, that request's answer is an
+error, and nothing is charged for it. For now, Privatemode gets no sealed request, and
+NEAR AI gets none for GLM 5.3 Flash.
+
+To allow other providers, set `provider.min_privacy` in the request's body:
+`"provider": {"min_privacy": "zdr"}` allows any that keeps nothing, and `"open"` in its
+place allows any at all. A provider that is not confidential sees that request and its
+answer, and TrustedRouter may be able to see them through its account with that
+provider. An embeddings request may set no other provider preference, and a sealed Pool
+order takes none.
 
 ```python
 def run_a_sealed_batch(client: TrustedRouter) -> None:
@@ -820,8 +838,8 @@ def run_an_unsealed_batch(client: TrustedRouter) -> None:
 
 ### Sealed Pool orders
 
-With a `pool`, a sealed batch is an order in TrustedRouter's Pool: it waits for
-capacity at your price, and runs on confidential providers only. The
+With a `pool`, a sealed batch is an end-to-end encrypted order in TrustedRouter's
+Pool: it waits for capacity at your price, and runs on confidential providers only. The
 [Pool page](https://trustedrouter.com/docs/pool#sealed-pool) has all the terms, and
 says what a Pool batch may contain. For a request that it may not contain, `create`
 refuses the whole batch. If the signed detail can be opened, that is a
@@ -905,8 +923,7 @@ fail.
 TrustedRouter is as for every sealed batch. Besides that, the exchange, which matches
 the orders, sees the grade, your `max_price` and `finish_within`, and for each
 request the length of its body in bytes and its output cap. It never sees the
-requests. The provider that runs a request sees that request and its answer.
-Privatemode gets none for now.
+requests. For now, Privatemode gets none.
 
 Save the results early. Reading ends 25 days after `ended_at`, and `ended_at` can lie
 before you could first read them.
