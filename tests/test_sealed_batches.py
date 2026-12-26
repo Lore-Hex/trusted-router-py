@@ -3640,7 +3640,7 @@ async def test_a_verified_connection_takes_nothing_of_the_callers_http_client(dr
 async def test_what_partial_results_raises_for_each_state_of_a_job(
     world: World, tmp_path: Path, driver: str
 ) -> None:
-    # The preview's gateway takes a read with partial=1 as any other read.
+    # The gateway takes a read with partial=1 as any other read.
     path = tmp_path / "a.sealed.json"
     await created_with(world, driver, path)
     with pytest.raises(SealedFormatError) as running:

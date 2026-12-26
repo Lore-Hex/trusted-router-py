@@ -986,7 +986,7 @@ class TrustedRouter:
 
     @property
     def batches(self) -> Batches:
-        """Batches: sealed by default (a preview), unsealed on request. See
+        """Batches: sealed by default, unsealed on request. See
         `trustedrouter.batches`."""
         from trustedrouter.batches import Batches
 
