@@ -6,10 +6,12 @@ import math
 import re
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
+import anyio.lowlevel
 import httpcore
 import httpx
 
@@ -174,14 +176,14 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
                 raise TimeoutError("inference read: TLS read timeout")
             return chunk
 
-        while True:
-            try:
-                # The wait for a thread, when all are busy, counts too.
-                with anyio.fail_after(deadline - time.monotonic()):
-                    return await anyio.to_thread.run_sync(short_read)
-            except TimeoutError:
-                if time.monotonic() >= deadline:
-                    raise
+        while (left := deadline - time.monotonic()) > 0:
+            # The wait for a thread, when all are busy, counts too.
+            with suppress(TimeoutError), anyio.fail_after(left):
+                chunk = await anyio.to_thread.run_sync(short_read)
+                # A call that was cancelled during the read has not noticed it yet.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                return chunk
+        raise TimeoutError("inference read: TLS read timeout")
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         await anyio.to_thread.run_sync(self.stream.write, buffer, timeout)

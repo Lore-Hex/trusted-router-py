@@ -300,6 +300,33 @@ async def test_a_connection_to_any_kind_of_proxy_is_watched(event: str) -> None:
     assert options == _waiting.SOCKET_OPTIONS
 
 
+@pytest.mark.parametrize("limit", [7.0, 3600.0, 100_000.0])
+def test_a_verified_read_waits_for_all_of_its_limit(
+    monkeypatch: pytest.MonkeyPatch, limit: float
+) -> None:
+    ssl, _ = session._load_pyopenssl()
+    clock = SimpleNamespace(now=50.0)
+    clock.monotonic = lambda: clock.now
+    waits: list[float] = []
+
+    def recv(_max_bytes: int) -> bytes:
+        raise ssl.WantReadError
+
+    def select(readers: list[Any], *others: Any) -> tuple[list[Any], list[Any], list[Any]]:
+        waits.append(others[2])
+        # The first time something comes that is not yet a whole record.
+        clock.now += 2.0 if len(waits) == 1 else others[2]
+        return (readers if len(waits) == 1 else []), [], []
+
+    monkeypatch.setattr(session, "time", clock)
+    monkeypatch.setattr(session, "select", SimpleNamespace(select=select))
+    given: Any = SimpleNamespace(_raw_socket=object(), connection=SimpleNamespace(recv=recv))
+    with pytest.raises(TimeoutError, match="TLS read timeout"):
+        _Socket(given).read(1, limit)
+    assert waits == [limit, limit - 2.0]
+    assert clock.now == 50.0 + limit
+
+
 def test_a_verified_read_without_a_limit_waits_on(monkeypatch: pytest.MonkeyPatch) -> None:
     ssl, _ = session._load_pyopenssl()
     waits: list[float | None] = []
@@ -333,6 +360,40 @@ def test_a_verified_read_without_a_limit_waits_on(monkeypatch: pytest.MonkeyPatc
     system.select = alarm
     with pytest.raises(TimeoutError, match="the program's own"):
         _Socket(given).read(1, None)
+
+
+async def test_a_stream_that_is_cancelled_gives_no_event_and_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = b'data: {"type":"response.output_text.delta","delta":"late"}\n\n'
+    head = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 1000\r\n\r\n"
+    closed: list[bool] = []
+    with anyio.CancelScope() as scope:
+
+        class Stream(_Slow):
+            def read(self, _max_bytes: int, timeout: float | None = None) -> bytes:
+                nonlocal head
+                if head:
+                    answer, head = head, b""
+                    return answer
+                # The program's own limit ends while the event is on its way.
+                anyio.from_thread.run_sync(scope.cancel)
+                return event
+
+            def close(self) -> None:
+                closed.append(True)
+
+        monkeypatch.setattr(_verified_transport, "_open", lambda *_args: Stream(0.0))
+        async with AsyncTrustedRouter(api_key="k", gateway_policy=PIN, max_retries=0) as sdk:
+            async for one in sdk.responses_stream(input="hi"):
+                raise AssertionError(one)
+    assert scope.cancelled_caught
+    assert closed
+
+
+async def test_a_limit_that_is_not_a_number_is_none_that_can_be_kept() -> None:
+    with pytest.raises(TimeoutError):
+        await _AsyncSocket(None).read(1, float("nan"))  # type: ignore[arg-type]
 
 
 async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
