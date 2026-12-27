@@ -11,7 +11,8 @@
   died without a word ends the wait after about two minutes, not after the hour.
 - With a `gateway_policy`, an `AsyncTrustedRouter` call that is cancelled while it waits for its answer ends
   within about a second. It waited for the answer. A read timeout of `None`, which is no limit, was one of 60
-  seconds there, and is none now.
+  seconds there, and is none now. The limit holds too when the call has to wait for one of the program's threads.
+- `responses_input_tokens()` obeys its `timeout`, which it ignored.
 
 ## 0.14.3
 

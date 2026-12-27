@@ -341,8 +341,8 @@ gateway allows an answer an hour. So they may wait an hour. `chat_completions()`
 a long answer needs no longer timeout there. `fusion()` allows ten minutes of silence, whatever the client's
 timeout is, unless the call has one.
 
-The limit is for each attempt. `timeout=None` in a call is the same as none given; `httpx.Timeout(None)` is
-no limit. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
+The limit is for each attempt. `timeout=None` in a call is the same as none given (but `fusion(timeout=None)`
+takes the client's); `httpx.Timeout(None)` is no limit. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
 `gateway_policy`, inference goes over a connection of the SDK's own.
 
 ```python

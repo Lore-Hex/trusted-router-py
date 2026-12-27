@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import http.server
-import itertools
 import json
 import socket
 import threading
@@ -38,11 +37,14 @@ CALLS: dict[str, tuple[dict[str, Any], dict[str, float]]] = {
     "embeddings": ({"model": "m", "input": "hi"}, ORDINARY),
     "responses_input_tokens": ({"model": "m", "input": "hi"}, ORDINARY),
     "models": ({}, ORDINARY),
+    "fusion": ({"messages": HI}, {part: 600.0 for part in ORDINARY}),
     "request": (
         {"method": "POST", "path": "/messages", "json": {}, "idempotency_key": "i"},
         ORDINARY,
     ),
     "chat_completions_stream": ({"model": "m", "messages": HI}, ORDINARY),
+    "chat_completions_chunk_stream": ({"model": "m", "messages": HI}, ORDINARY),
+    "chat_completions_raw_stream": ({"model": "m", "messages": HI}, ORDINARY),
     "responses_stream": ({"model": "m", "input": "hi"}, ORDINARY),
     "responses_raw_stream": ({"model": "m", "input": "hi"}, ORDINARY),
 }
@@ -90,8 +92,15 @@ async def _call(is_async: bool, name: str, client: dict[str, Any], call: dict[st
                         pass
 
 
-@pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("name", CALLS)
+@pytest.mark.parametrize(
+    ("name", "is_async"),
+    [
+        (name, sdk is AsyncTrustedRouter)
+        for name in CALLS
+        for sdk in (TrustedRouter, AsyncTrustedRouter)
+        if hasattr(sdk, name)
+    ],
+)
 async def test_only_whole_answers_are_awaited_for_an_hour(
     seen: list[dict[str, float]], name: str, is_async: bool
 ) -> None:
@@ -128,6 +137,23 @@ async def test_a_timeout_that_was_given_counts(
         assert seen.pop()["read"] == expected
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_input_tokens_and_fusion_look_at_their_own_timeout(
+    seen: list[dict[str, float]], is_async: bool
+) -> None:
+    given: list[tuple[str, Any, float | None]] = [
+        ("responses_input_tokens", {}, 7.0),
+        ("responses_input_tokens", {"timeout": 2.0}, 2.0),
+        ("responses_input_tokens", {"timeout": httpx.Timeout(None)}, None),
+        ("fusion", {}, 600.0),
+        ("fusion", {"timeout": 2.0}, 2.0),
+        ("fusion", {"timeout": None}, 7.0),
+    ]
+    for name, call, expected in given:
+        await _call(is_async, name, {"timeout": 7.0}, call)
+        assert seen.pop()["read"] == expected, (name, call)
+
+
 class _Slow:
     """A verified connection, and its clock, that is silent for a while and then answers."""
 
@@ -153,6 +179,7 @@ class _Slow:
     def close(self) -> None: ...
 
 
+@pytest.mark.parametrize("theirs", [False, True])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
     ("name", "client", "call", "limit"),
@@ -169,6 +196,7 @@ class _Slow:
 )
 async def test_the_same_limits_hold_on_a_verified_connection(
     monkeypatch: pytest.MonkeyPatch,
+    theirs: bool,
     is_async: bool,
     name: str,
     client: dict[str, Any],
@@ -179,10 +207,11 @@ async def test_the_same_limits_hold_on_a_verified_connection(
         slow = _Slow(silence)
         monkeypatch.setattr(_verified_transport, "_open", lambda *_args: slow)
         monkeypatch.setattr(_verified_transport, "time", slow)
-        # The caller's own client is not used for inference here, so its limit is none.
-        make = httpx.AsyncClient if is_async else httpx.Client
-        theirs = {} if client else {"client": make(timeout=11.0)}
-        await _call(is_async, name, {"gateway_policy": PIN, **theirs, **client}, call)
+        options = {"gateway_policy": PIN, **client}
+        if theirs and not client:
+            # The caller's own client is not used for inference here, so its limit is none.
+            options["client"] = (httpx.AsyncClient if is_async else httpx.Client)(timeout=11.0)
+        await _call(is_async, name, options, call)
         return slow.now
 
     if limit is None:
@@ -303,19 +332,54 @@ async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
     assert waits == [pytest.approx(1.0)]
 
 
-async def test_an_answer_after_the_deadline_is_too_late(monkeypatch: pytest.MonkeyPatch) -> None:
-    reads: list[float] = []
+@pytest.mark.parametrize("waits", [[2.0], [0.0, 2.0]])
+async def test_an_answer_after_the_deadline_is_too_late(
+    monkeypatch: pytest.MonkeyPatch, waits: list[float]
+) -> None:
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(_verified_transport, "time", clock)
 
     class Late:
+        reads = 0
+
         def read(self, _max_bytes: int, timeout: float) -> bytes:
-            reads.append(timeout)
-            if len(reads) == 1:
+            self.reads += 1
+            clock.now += timeout
+            if self.reads < len(waits):
                 raise TimeoutError
             return b"late"
 
-    # The second read gets its thread at 2.05 s only.
-    clock = itertools.chain([0.0, 0.0, 1.0], itertools.repeat(2.05))
-    monkeypatch.setattr(_verified_transport, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    late = Late()
+
+    async def run_sync(read: Any) -> Any:
+        clock.now += waits[late.reads]  # until a thread is free
+        return read()
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", run_sync)
     with pytest.raises(TimeoutError):
-        await _AsyncSocket(Late()).read(1, 1.25)  # type: ignore[arg-type]
-    assert reads == [1.0]
+        await _AsyncSocket(late).read(1, 1.25)  # type: ignore[arg-type]
+    assert late.reads == len(waits) - 1
+
+
+async def test_a_read_does_not_wait_for_a_thread_beyond_its_limit() -> None:
+    threads = anyio.to_thread.current_default_thread_limiter()
+    others = [object() for _ in range(int(threads.available_tokens))]
+    for other in others:
+        threads.acquire_on_behalf_of_nowait(other)
+    try:
+        with pytest.raises(TimeoutError):
+            await _AsyncSocket(None).read(1, 0.001)  # type: ignore[arg-type]
+    finally:
+        for other in others:
+            threads.release_on_behalf_of(other)
+
+
+def test_a_verified_connection_is_watched(monkeypatch: pytest.MonkeyPatch) -> None:
+    ours, theirs = socket.create_server(("127.0.0.1", 0)), socket.socket()
+    with ours, theirs:
+        theirs.connect(ours.getsockname())
+        session = SimpleNamespace(_raw_socket=theirs)
+        monkeypatch.setattr(_verified_transport, "verify_gateway_session", lambda **_: session)
+        _verified_transport._open(httpx.Request("POST", "https://gateway.test/v1"), PIN)
+        _checked(SimpleNamespace(get_extra_info=lambda _name: theirs))

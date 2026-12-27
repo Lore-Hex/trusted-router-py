@@ -838,6 +838,7 @@ class TrustedRouter:
                 json=body,
                 workspace_id=workspace_id,
                 idempotency_key=idempotency_key or _new_idempotency_key(),
+                timeout=params.get("timeout"),
             )
         )
 
