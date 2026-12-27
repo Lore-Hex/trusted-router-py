@@ -9,7 +9,9 @@
   read a stream, so a long answer never needed more there. The new `DEFAULT_ANSWER_TIMEOUT_SECONDS` is the hour.
 - The clients that the SDK makes ask the system to check a silent connection once a minute. A connection that
   died without a word ends the wait after about two minutes, not after the hour.
-- With a `gateway_policy`, a cancelled `AsyncTrustedRouter` call ends within a second. It waited for the answer.
+- With a `gateway_policy`, an `AsyncTrustedRouter` call that is cancelled while it waits for its answer ends
+  within about a second. It waited for the answer. A read timeout of `None`, which is no limit, was one of 60
+  seconds there, and is none now.
 
 ## 0.14.3
 

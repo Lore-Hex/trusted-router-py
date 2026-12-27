@@ -338,8 +338,12 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 Without a `timeout`, to the call or to the client, a call may wait two minutes for the next bytes.
 `messages()` and `responses()` are not streamed: nothing arrives before the answer is complete, and the
 gateway allows an answer an hour. So they may wait an hour. `chat_completions()` reads a stream for you, and
-a long answer needs no longer timeout there. The limit is for each attempt, and an `httpx` client that you
-pass in keeps its own.
+a long answer needs no longer timeout there. `fusion()` allows ten minutes of silence, whatever the client's
+timeout is, unless the call has one.
+
+The limit is for each attempt. `timeout=None` in a call is the same as none given; `httpx.Timeout(None)` is
+no limit. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
+`gateway_policy`, inference goes over a connection of the SDK's own.
 
 ```python
 client.billing_checkout(

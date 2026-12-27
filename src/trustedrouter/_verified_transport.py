@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
@@ -72,15 +73,20 @@ class _Socket(httpcore.NetworkStream):
         s = self.session
         assert s._raw_socket is not None
         ssl, _ = _load_pyopenssl()
-        try:
-            chunk = _ssl_call(
-                s._raw_socket,
-                lambda: s.connection.recv(max_bytes),
-                timeout=timeout if timeout is not None else 60,
-                what="inference read",
-            )
-        except ssl.ZeroReturnError:
-            return b""
+        while True:
+            try:
+                chunk = _ssl_call(
+                    s._raw_socket,
+                    lambda: s.connection.recv(max_bytes),
+                    timeout=timeout if timeout is not None else 60,
+                    what="inference read",
+                )
+                break
+            except ssl.ZeroReturnError:
+                return b""
+            except TimeoutError:
+                if timeout is not None:  # None is without a limit
+                    raise
         if not isinstance(chunk, bytes):
             raise AttestationVerificationError("invalid TLS read")
         return chunk
@@ -161,12 +167,20 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         # A thread cannot be cancelled. Short waits, one after the other, let a
         # cancelled call end within a second, however long its answer may take.
-        deadline = time.monotonic() + (timeout if timeout is not None else 60)
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
+        tried = False
+
+        def short_read() -> bytes:
+            left = deadline - time.monotonic()
+            if tried and left <= 0:  # The thread, too, may have been waited for.
+                raise TimeoutError("inference read: TLS read timeout")
+            return self.stream.read(max_bytes, max(0.0, min(1.0, left)))
+
         while True:
-            wait = min(1.0, deadline - time.monotonic())
             try:
-                return await anyio.to_thread.run_sync(self.stream.read, max_bytes, wait)
+                return await anyio.to_thread.run_sync(short_read)
             except TimeoutError:
+                tried = True
                 if time.monotonic() >= deadline:
                     raise
 

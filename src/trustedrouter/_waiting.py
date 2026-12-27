@@ -59,7 +59,8 @@ def watch(connection: Any) -> None:
 
 
 def _on_event(name: str, info: Mapping[str, Any]) -> None:
-    if name == "connection.connect_tcp.complete":
+    # "connection." for a direct one and one to an HTTP proxy, "socks." for a SOCKS proxy.
+    if name.endswith(".connect_tcp.complete"):
         connection = info["return_value"].get_extra_info("socket")
         if connection is not None:
             watch(connection)

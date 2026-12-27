@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import http.server
+import itertools
 import json
 import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -17,13 +20,15 @@ from trustedrouter import (
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
     AsyncTrustedRouter,
     TrustedRouter,
+    _verified_transport,
     _waiting,
 )
-from trustedrouter._verified_transport import _AsyncSocket
+from trustedrouter._verified_transport import _AsyncSocket, _Socket
 from trustedrouter.attestation import AttestationPolicy
 
 HI: list[Any] = [{"role": "user", "content": "hi"}]
-ORDINARY = {part: DEFAULT_REQUEST_TIMEOUT_SECONDS for part in ("connect", "read", "write", "pool")}
+PIN = AttestationPolicy(gcp_audience="a", expected_image_digest="sha256:" + "a" * 64)
+ORDINARY = {part: 120.0 for part in ("connect", "read", "write", "pool")}
 ANSWER = {**ORDINARY, "read": 3600.0}
 CALLS: dict[str, tuple[dict[str, Any], dict[str, float]]] = {
     "messages": ({"model": "m", "messages": HI}, ANSWER),
@@ -33,6 +38,13 @@ CALLS: dict[str, tuple[dict[str, Any], dict[str, float]]] = {
     "embeddings": ({"model": "m", "input": "hi"}, ORDINARY),
     "responses_input_tokens": ({"model": "m", "input": "hi"}, ORDINARY),
     "models": ({}, ORDINARY),
+    "request": (
+        {"method": "POST", "path": "/messages", "json": {}, "idempotency_key": "i"},
+        ORDINARY,
+    ),
+    "chat_completions_stream": ({"model": "m", "messages": HI}, ORDINARY),
+    "responses_stream": ({"model": "m", "input": "hi"}, ORDINARY),
+    "responses_raw_stream": ({"model": "m", "input": "hi"}, ORDINARY),
 }
 
 
@@ -40,10 +52,11 @@ CALLS: dict[str, tuple[dict[str, Any], dict[str, float]]] = {
 def seen(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, float]]]:
     """The timeouts that reach the network, of SDK-owned clients and others."""
     timeouts: list[dict[str, float]] = []
+    monkeypatch.setattr("trustedrouter.client._retry_sleep", lambda *_args, **_kwargs: 0.0)
 
     def answer(_transport: object, request: httpx.Request) -> httpx.Response:
         timeouts.append(request.extensions["timeout"])
-        return httpx.Response(418, json={"error": {"message": "enough"}})
+        return httpx.Response(503, json={"error": {"message": "enough"}})
 
     async def aanswer(transport: object, request: httpx.Request) -> httpx.Response:
         return answer(transport, request)
@@ -54,14 +67,27 @@ def seen(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, float]]]:
 
 
 async def _call(is_async: bool, name: str, client: dict[str, Any], call: dict[str, Any]) -> None:
-    base: dict[str, Any] = {"api_key": "k", "base_url": "https://gateway.test/v1"}
+    options: dict[str, Any] = {
+        "api_key": "k",
+        "base_url": "https://gateway.test/v1",
+        "max_retries": 0,
+        **client,
+    }
     with pytest.raises(Exception, match="enough"):
         if is_async:
-            async with AsyncTrustedRouter(**base, **client) as asdk:
-                await getattr(asdk, name)(**CALLS[name][0], **call)
+            async with AsyncTrustedRouter(**options) as asdk:
+                result = getattr(asdk, name)(**CALLS[name][0], **call)
+                if isinstance(result, AsyncIterator):
+                    async for _ in result:
+                        pass
+                else:
+                    await result
         else:
-            with TrustedRouter(**base, **client) as sdk:
-                getattr(sdk, name)(**CALLS[name][0], **call)
+            with TrustedRouter(**options) as sdk:
+                result = getattr(sdk, name)(**CALLS[name][0], **call)
+                if isinstance(result, Iterator):
+                    for _ in result:
+                        pass
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -71,7 +97,11 @@ async def test_only_whole_answers_are_awaited_for_an_hour(
 ) -> None:
     await _call(is_async, name, {}, {})
     assert seen == [CALLS[name][1]]
+    seen.clear()
+    await _call(is_async, name, {"max_retries": 2}, {})
+    assert seen == [CALLS[name][1]] * 3
     assert DEFAULT_ANSWER_TIMEOUT_SECONDS == 3600.0
+    assert DEFAULT_REQUEST_TIMEOUT_SECONDS == 120.0
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -85,7 +115,11 @@ async def test_a_timeout_that_was_given_counts(
         ({"timeout": 120.0}, {}, 120.0),  # the default's number, but asked for
         ({"timeout": None}, {}, None),
         ({}, {"timeout": 9.0}, 9.0),
+        ({}, {"timeout": 120.0}, 120.0),
+        ({}, {"timeout": None}, 3600.0),  # in a call, None is "not given"
+        ({}, {"timeout": httpx.Timeout(None)}, None),
         ({"timeout": 7.0}, {"timeout": 9.0}, 9.0),
+        ({"client": make()}, {}, 5.0),  # httpx's own default
         ({"client": make(timeout=11.0)}, {}, 11.0),
         ({"client": make(timeout=11.0)}, {"timeout": 9.0}, 9.0),
     ]
@@ -94,17 +128,69 @@ async def test_a_timeout_that_was_given_counts(
         assert seen.pop()["read"] == expected
 
 
-async def test_verified_calls_do_not_go_over_the_callers_client() -> None:
-    pin = AttestationPolicy(gcp_audience="a", expected_image_digest="sha256:" + "a" * 64)
-    with httpx.Client() as theirs, TrustedRouter(client=theirs, gateway_policy=pin) as sdk:
-        assert sdk._answer_timeout(None) is _waiting.ANSWER_TIMEOUT
-        assert sdk._answer_timeout(9.0) == 9.0
-    async with (
-        httpx.AsyncClient() as atheirs,
-        AsyncTrustedRouter(client=atheirs, gateway_policy=pin) as asdk,
-    ):
-        assert asdk._answer_timeout(None) is _waiting.ANSWER_TIMEOUT
-        assert asdk._answer_timeout(9.0) == 9.0
+class _Slow:
+    """A verified connection, and its clock, that is silent for a while and then answers."""
+
+    def __init__(self, silence: float) -> None:
+        self.now, self.silence = 0.0, silence
+        body = json.dumps({"error": {"message": "enough"}}).encode()
+        self.answer = b"HTTP/1.1 418 No\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def read(self, _max_bytes: int, timeout: float | None = None) -> bytes:
+        if timeout is not None and self.now + timeout < self.silence:
+            # Far from the answer, a short wait passes for a long one: fewer of them.
+            self.now += max(timeout, min(50.0, self.silence - self.now - 50.0))
+            raise TimeoutError("silent")
+        self.now = max(self.now, self.silence)
+        answer, self.answer = self.answer, b""
+        return answer
+
+    def write(self, _buffer: bytes, timeout: float | None = None) -> None: ...
+
+    def close(self) -> None: ...
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("name", "client", "call", "limit"),
+    [
+        ("messages", {}, {}, 3600.0),
+        ("responses", {}, {}, 3600.0),
+        ("responses", {"timeout": 7.0}, {}, 7.0),
+        ("messages", {}, {"timeout": 120.0}, 120.0),
+        ("messages", {"timeout": None}, {}, None),
+        ("responses", {}, {"timeout": httpx.Timeout(7.0, read=None)}, None),
+        ("request", {}, {}, 120.0),
+        ("responses_stream", {}, {}, 120.0),
+    ],
+)
+async def test_the_same_limits_hold_on_a_verified_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    name: str,
+    client: dict[str, Any],
+    call: dict[str, Any],
+    limit: float | None,
+) -> None:
+    async def ask(silence: float) -> float:
+        slow = _Slow(silence)
+        monkeypatch.setattr(_verified_transport, "_open", lambda *_args: slow)
+        monkeypatch.setattr(_verified_transport, "time", slow)
+        # The caller's own client is not used for inference here, so its limit is none.
+        make = httpx.AsyncClient if is_async else httpx.Client
+        theirs = {} if client else {"client": make(timeout=11.0)}
+        await _call(is_async, name, {"gateway_policy": PIN, **theirs, **client}, call)
+        return slow.now
+
+    if limit is None:
+        assert await ask(4000.0) == 4000.0
+        return
+    assert await ask(limit - 0.5) == limit - 0.5
+    with pytest.raises(AssertionError, match=r"silent|imed? ?out"):
+        await ask(limit + 0.5)
 
 
 class _Hello(http.server.BaseHTTPRequestHandler):
@@ -169,20 +255,67 @@ def test_a_system_that_refuses_a_setting_still_connects() -> None:
         assert theirs.recv(1) == b"x"
 
 
-async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
+@pytest.mark.parametrize("event", ["connection", "socks"])
+async def test_a_connection_to_any_kind_of_proxy_is_watched(event: str) -> None:
+    options: list[tuple[int, int, int]] = []
+    made = SimpleNamespace(setsockopt=lambda *option: options.append(option))
+    info = {"return_value": SimpleNamespace(get_extra_info=lambda _name: made)}
+    _waiting._on_event(f"{event}.connect_tcp.started", {})
+    _waiting._on_event(f"{event}.connect_tcp.complete", info)
+    assert options == _waiting.SOCKET_OPTIONS
+    options.clear()
+    await _waiting._on_event_async(f"{event}.connect_tcp.complete", info)
+    assert options == _waiting.SOCKET_OPTIONS
+
+
+def test_a_verified_read_without_a_limit_waits_on(monkeypatch: pytest.MonkeyPatch) -> None:
     waits: list[float] = []
 
-    class Silent:
-        def read(self, _max_bytes: int, timeout: float) -> bytes:
-            waits.append(timeout)
-            if len(waits) < 4:
-                raise TimeoutError
-            return b"answer"
+    def ssl_call(_sock: object, _op: object, *, timeout: float, what: str) -> bytes:
+        waits.append(timeout)
+        if len(waits) % 3:
+            raise TimeoutError(what)
+        return b"answer"
 
-    stream = _AsyncSocket(Silent())  # type: ignore[arg-type]
-    assert await stream.read(1, 3600.0) == b"answer"
-    assert waits == [1.0] * 4
-    waits.clear()
+    monkeypatch.setattr(_verified_transport, "_ssl_call", ssl_call)
+    stream = _Socket(SimpleNamespace(_raw_socket=object(), connection=None))  # type: ignore[arg-type]
+    assert stream.read(1, None) == b"answer"
+    assert waits == [60.0] * 3
     with pytest.raises(TimeoutError):
-        await stream.read(1, 0.0)
-    assert len(waits) == 1
+        stream.read(1, 7.0)
+    assert waits[3:] == [7.0]
+
+
+async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
+    waits: list[float] = []
+    with anyio.CancelScope() as scope:
+
+        class Silent:
+            def read(self, _max_bytes: int, timeout: float) -> bytes:
+                waits.append(timeout)
+                if len(waits) > 1:
+                    return b"the answer was awaited"
+                anyio.from_thread.run_sync(scope.cancel)
+                raise TimeoutError
+
+        await _AsyncSocket(Silent()).read(1, 3600.0)  # type: ignore[arg-type]
+    assert scope.cancelled_caught
+    assert waits == [pytest.approx(1.0)]
+
+
+async def test_an_answer_after_the_deadline_is_too_late(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[float] = []
+
+    class Late:
+        def read(self, _max_bytes: int, timeout: float) -> bytes:
+            reads.append(timeout)
+            if len(reads) == 1:
+                raise TimeoutError
+            return b"late"
+
+    # The second read gets its thread at 2.05 s only.
+    clock = itertools.chain([0.0, 0.0, 1.0], itertools.repeat(2.05))
+    monkeypatch.setattr(_verified_transport, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(TimeoutError):
+        await _AsyncSocket(Late()).read(1, 1.25)  # type: ignore[arg-type]
+    assert reads == [1.0]
