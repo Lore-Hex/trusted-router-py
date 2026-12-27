@@ -24,6 +24,7 @@ retired and no longer installable.
 ```bash
 pip install trustedrouter                  # base client
 pip install trustedrouter[attestation]     # + GCP attestation verification
+pip install "trustedrouter[sealed]"        # + sealed (encrypted) batches
 ```
 
 The import name is `trustedrouter`; `trusted_router` is also accepted as an alias.
@@ -512,6 +513,10 @@ pass `require_attestation=False`; both escape hatches must be explicit.
 
 ## Managed encrypted batches
 
+Sealed batches are end-to-end encrypted. The SDK encrypts each request on your
+machine. The gateway's attested enclave sends it, encrypted, to a confidential
+provider, and each answer comes back encrypted to a key that only you hold.
+
 Encrypted batches cover the gateway's four batch endpoints: `/v1/chat/completions`,
 `/v1/responses`, `/v1/messages` and `/v1/embeddings`. The first three also take
 [sealed Pool orders](#sealed-pool-orders). While the gateway does not take sealed
@@ -535,6 +540,22 @@ Every batch says how it is protected, in its `sealed` field:
   provider as a file to get the provider's batch price. Never set on a sealed
   batch.
 
+**By default, each sealed request goes to a confidential provider.** It runs the model
+on verified hardware and keeps nothing. The
+[model list](https://trustedrouter.com/models?filter=confidential) shows which models
+have one. If none of them can run a request's model, that request's answer is an
+error, and nothing is charged for it. For now, Privatemode gets no sealed request, and
+NEAR AI gets none for GLM 5.3 Flash.
+
+To allow other providers, set `provider.min_privacy` in the request's body:
+`"provider": {"min_privacy": "zdr"}` allows any that keeps nothing, and `"open"` in
+its place allows any at all. If a request goes to a provider that is not confidential,
+that provider sees the request and its answer, and TrustedRouter may be able to see
+them through its account with that provider. An embeddings request may set no other
+provider preference, and a sealed Pool order takes none.
+
+Sealed batches need the extra `sealed`: `pip install "trustedrouter[sealed]"`.
+
 ```python
 def run_a_sealed_batch(client: TrustedRouter) -> None:
     job = client.batches.create(
@@ -550,16 +571,16 @@ def run_a_sealed_batch(client: TrustedRouter) -> None:
 ```
 
 **The job file is the job.** `create` writes it, and the sealed body beside it
-(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key
-and the evidence for it are fetched earlier). For a result key the SDK made, it
-holds the key's private seed in the clear: whoever has the file can read the
-answers, and without it nobody can. Keep it where your secrets live; the SDK
-never prints the seed and never puts it in an error or a log line. For a key
-you pass in as `result_key=`, the job file keeps only its name and public
-half, and whoever holds its private half can read the answers. On Linux and
-macOS both files are readable by you only (mode 0600). Windows does not keep
-that mode: there they take the access rules of their folder, so keep them in a
-folder only you can read.
+(`orders-2026-12.sealed.body`), before it sends the batch (only the sealing key and
+the evidence for it are fetched earlier). For a result key the SDK made, it holds the
+key's private seed in the clear: whoever has the file can read the answers, and
+without it nobody can. Keep it where your secrets live; the SDK never prints the seed
+and never puts it in an error or a log line. For a key you pass in as `result_key=`,
+the job file keeps only its name and public half, and whoever holds its private half
+can read the answers. The job file also lists your custom ids in plain text, unless
+you pass `keep_custom_ids=False`. On Linux and macOS both files are readable by you
+only (mode 0600). Windows does not keep that mode: there they take the access rules of
+their folder, so keep them in a folder only you can read.
 
 What each call checks before it returns anything:
 
@@ -820,8 +841,8 @@ def run_an_unsealed_batch(client: TrustedRouter) -> None:
 
 ### Sealed Pool orders
 
-With a `pool`, a sealed batch is an order in TrustedRouter's Pool: it waits for
-capacity at your price, and runs on confidential providers only. The
+With a `pool`, a sealed batch is an end-to-end encrypted order in TrustedRouter's
+Pool: it waits for capacity at your price, and runs on confidential providers only. The
 [Pool page](https://trustedrouter.com/docs/pool#sealed-pool) has all the terms, and
 says what a Pool batch may contain. For a request that it may not contain, `create`
 refuses the whole batch. If the signed detail can be opened, that is a
@@ -880,13 +901,14 @@ signed answer for every request:
   charge can then be given back (below).
 - `failed`: the gateway recorded a refusal, and every request gets the code of that
   refusal: `pool_insufficient_balance` if it was for too little credit,
-  `key_window_limit_exceeded` if it was for a daily, weekly or monthly limit of the key,
-  `key_limit_exceeded` if it was for the key's total limit. `create` checks none of
-  these. The daily, weekly and monthly limits are checked before the total one, so you
-  get their code even if the hold is above what is left of both. If the gateway first
-  records that the time to place the order is over (one hour from the create, or
-  `finish_within` if that is shorter), the job ends as `expired`. None of this costs
-  anything.
+  `key_window_limit_exceeded` if it was for a daily, weekly or monthly limit of the
+  key, `key_limit_exceeded` if it was for the key's total limit, and `pool_key_capped`
+  if Pool could not hold orders against the key's limits at that time. `create` checks
+  none of these. The daily, weekly and monthly limits are checked before the total
+  one, so you get their code even if the hold is above what is left of both. If the
+  gateway first records that the time to place the order is over (one hour from the
+  create, or `finish_within` if that is shorter), the job ends as `expired`. None of
+  this costs anything.
 
 An order runs for at most `finish_within` and 25 hours, counted from the create. The
 summary normally comes right after the order's end, and later if the gateway was
@@ -905,8 +927,7 @@ fail.
 TrustedRouter is as for every sealed batch. Besides that, the exchange, which matches
 the orders, sees the grade, your `max_price` and `finish_within`, and for each
 request the length of its body in bytes and its output cap. It never sees the
-requests. The provider that runs a request sees that request and its answer.
-Privatemode gets none for now.
+requests. For now, Privatemode gets none.
 
 Save the results early. Reading ends 25 days after `ended_at`, and `ended_at` can lie
 before you could first read them.
