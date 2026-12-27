@@ -120,6 +120,15 @@ async def test_a_timeout_that_was_given_counts(
     seen: list[dict[str, float]], name: str, is_async: bool
 ) -> None:
     make = httpx.AsyncClient if is_async else httpx.Client
+    parts = {"connect": 2.0, "read": 120.0, "write": 3.0, "pool": 4.0}
+    for client, call in (
+        ({"timeout": httpx.Timeout(**parts)}, {}),
+        ({}, {"timeout": httpx.Timeout(**parts)}),
+        ({"client": make(timeout=httpx.Timeout(**parts))}, {}),
+        ({"client": make(timeout=11.0)}, {"timeout": httpx.Timeout(**parts)}),
+    ):
+        await _call(is_async, name, client, call)
+        assert seen.pop() == parts
     given: list[tuple[dict[str, Any], dict[str, Any], float | None]] = [
         ({"timeout": 7.0}, {}, 7.0),
         ({"timeout": 120.0}, {}, 120.0),  # the default's number, but asked for
@@ -384,16 +393,51 @@ async def test_a_stream_that_is_cancelled_gives_no_event_and_is_closed(
                 closed.append(True)
 
         monkeypatch.setattr(_verified_transport, "_open", lambda *_args: Stream(0.0))
-        async with AsyncTrustedRouter(api_key="k", gateway_policy=PIN, max_retries=0) as sdk:
+        async with AsyncTrustedRouter(
+            api_key="k", base_url="https://gateway.test/v1", gateway_policy=PIN, max_retries=0
+        ) as sdk:
             async for one in sdk.responses_stream(input="hi"):
                 raise AssertionError(one)
     assert scope.cancelled_caught
     assert closed
 
 
-async def test_a_limit_that_is_not_a_number_is_none_that_can_be_kept() -> None:
+@pytest.mark.parametrize("limit", [0.0, float("nan")])
+async def test_a_read_without_time_takes_what_is_here_already(limit: float) -> None:
+    ssl, _ = session._load_pyopenssl()
+    here = [b"event"]
+
+    def recv(_max_bytes: int) -> bytes:
+        if not here:
+            raise ssl.WantReadError
+        return here.pop()
+
+    given: Any = SimpleNamespace(_raw_socket=object(), connection=SimpleNamespace(recv=recv))
+    assert await _AsyncSocket(_Socket(given)).read(1, limit) == b"event"
     with pytest.raises(TimeoutError):
-        await _AsyncSocket(None).read(1, float("nan"))  # type: ignore[arg-type]
+        await _AsyncSocket(_Socket(given)).read(1, limit)
+
+
+@pytest.mark.parametrize("limit", [0.0, 0.5, 3600.0, None])
+@pytest.mark.parametrize("ending", [TimeoutError, OSError, None])
+async def test_a_cancellation_during_the_last_read_wins(
+    monkeypatch: pytest.MonkeyPatch, limit: float | None, ending: type[Exception] | None
+) -> None:
+    clock = SimpleNamespace(now=0.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(_verified_transport, "time", clock)
+    with anyio.CancelScope() as scope:
+
+        class Ends:
+            def read(self, _max_bytes: int, timeout: float) -> bytes:
+                anyio.from_thread.run_sync(scope.cancel)
+                clock.now += timeout
+                if ending:
+                    raise ending("the read's own end")
+                return b"answer"
+
+        await _AsyncSocket(Ends()).read(1, limit)  # type: ignore[arg-type]
+    assert scope.cancelled_caught
 
 
 async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
@@ -450,8 +494,11 @@ async def test_a_read_does_not_wait_for_a_thread_beyond_its_limit() -> None:
     for other in others:
         threads.acquire_on_behalf_of_nowait(other)
     try:
-        with pytest.raises(TimeoutError):
-            await _AsyncSocket(None).read(1, 0.001)  # type: ignore[arg-type]
+        # The outer limit is for a read that has lost its own: without a thread it would never end.
+        with anyio.move_on_after(30) as lost:
+            with pytest.raises(TimeoutError):
+                await _AsyncSocket(None).read(1, 0.001)  # type: ignore[arg-type]
+        assert not lost.cancelled_caught
     finally:
         for other in others:
             threads.release_on_behalf_of(other)

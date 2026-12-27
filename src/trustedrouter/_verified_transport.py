@@ -162,10 +162,20 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
         self.stream = stream
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        try:
+            if timeout is None:
+                return await self._read_until(math.inf, max_bytes)
+            if timeout > 0:
+                return await self._read_until(time.monotonic() + timeout, max_bytes)
+            # No time, or not a number: only what is here already.
+            return await anyio.to_thread.run_sync(self.stream.read, max_bytes, 0.0)
+        finally:
+            # A call that was cancelled during the read has not noticed it yet.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+
+    async def _read_until(self, deadline: float, max_bytes: int) -> bytes:
         # A thread cannot be cancelled. Short waits, one after the other, let a
         # cancelled call end within a second, however long its answer may take.
-        deadline = math.inf if timeout is None else time.monotonic() + timeout
-
         def short_read() -> bytes:
             chunk = None
             left = deadline - time.monotonic()
@@ -179,10 +189,7 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
         while (left := deadline - time.monotonic()) > 0:
             # The wait for a thread, when all are busy, counts too.
             with suppress(TimeoutError), anyio.fail_after(left):
-                chunk = await anyio.to_thread.run_sync(short_read)
-                # A call that was cancelled during the read has not noticed it yet.
-                await anyio.lowlevel.checkpoint_if_cancelled()
-                return chunk
+                return await anyio.to_thread.run_sync(short_read)
         raise TimeoutError("inference read: TLS read timeout")
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
