@@ -17,3 +17,9 @@ def test_trusted_floor_is_accepted_and_requests_private_transport() -> None:
     prefs = ProviderPreferences(min_privacy=" Trusted ", data_collection="deny")
     assert prefs == {"min_privacy": "trusted", "data_collection": "deny"}
     assert private_requested("https://api.trustedrouter.com/v1", {"provider": prefs})
+
+
+def test_open_floor_is_accepted_and_asks_for_no_private_transport() -> None:
+    prefs = ProviderPreferences(min_privacy="open")
+    assert prefs == {"min_privacy": "open"}
+    assert not private_requested("https://api.trustedrouter.com/v1", {"provider": prefs})
