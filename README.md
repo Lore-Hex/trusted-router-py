@@ -342,7 +342,7 @@ a long answer needs no longer timeout there. `fusion()` allows ten minutes of si
 timeout is, unless the call has one.
 
 The limit is for each attempt. `timeout=None` in a call is the same as none given (but `fusion(timeout=None)`
-takes the client's); `httpx.Timeout(None)` is no limit. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
+takes the client's); with `httpx.Timeout(None)` an answer may take as long as it likes. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
 `gateway_policy`, inference goes over a connection of the SDK's own.
 
 ```python

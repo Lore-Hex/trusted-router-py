@@ -73,20 +73,15 @@ class _Socket(httpcore.NetworkStream):
         s = self.session
         assert s._raw_socket is not None
         ssl, _ = _load_pyopenssl()
-        while True:
-            try:
-                chunk = _ssl_call(
-                    s._raw_socket,
-                    lambda: s.connection.recv(max_bytes),
-                    timeout=timeout if timeout is not None else 60,
-                    what="inference read",
-                )
-                break
-            except ssl.ZeroReturnError:
-                return b""
-            except TimeoutError:
-                if timeout is not None:  # None is without a limit
-                    raise
+        try:
+            chunk = _ssl_call(
+                s._raw_socket,
+                lambda: s.connection.recv(max_bytes),
+                timeout=timeout,
+                what="inference read",
+            )
+        except ssl.ZeroReturnError:
+            return b""
         if not isinstance(chunk, bytes):
             raise AttestationVerificationError("invalid TLS read")
         return chunk
@@ -170,10 +165,14 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
         deadline = math.inf if timeout is None else time.monotonic() + timeout
 
         def short_read() -> bytes:
+            chunk = None
             left = deadline - time.monotonic()
-            if left <= 0:
+            if left > 0:
+                chunk = self.stream.read(max_bytes, min(1.0, left))
+            # A busy system may let the thread stand still, before the read or in it.
+            if chunk is None or time.monotonic() > deadline:
                 raise TimeoutError("inference read: TLS read timeout")
-            return self.stream.read(max_bytes, min(1.0, left))
+            return chunk
 
         while True:
             try:

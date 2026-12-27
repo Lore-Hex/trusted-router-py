@@ -21,6 +21,7 @@ from trustedrouter import (
     TrustedRouter,
     _verified_transport,
     _waiting,
+    session,
 )
 from trustedrouter._verified_transport import _AsyncSocket, _Socket
 from trustedrouter.attestation import AttestationPolicy
@@ -208,7 +209,7 @@ async def test_the_same_limits_hold_on_a_verified_connection(
         monkeypatch.setattr(_verified_transport, "_open", lambda *_args: slow)
         monkeypatch.setattr(_verified_transport, "time", slow)
         options = {"gateway_policy": PIN, **client}
-        if theirs and not client:
+        if theirs:
             # The caller's own client is not used for inference here, so its limit is none.
             options["client"] = (httpx.AsyncClient if is_async else httpx.Client)(timeout=11.0)
         await _call(is_async, name, options, call)
@@ -246,10 +247,12 @@ def address() -> Iterator[str]:
 
 def _checked(stream: Any) -> None:
     sock = stream.get_extra_info("socket")
-    for level, option, value in _waiting.SOCKET_OPTIONS:
-        got = sock.getsockopt(level, option)
-        # Systems answer "on" with a number of their own.
-        assert got == value or (option == socket.SO_KEEPALIVE and got), (level, option, got)
+    assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+    # Asked for the first time after a minute, then every 15 s, and given up after four times.
+    idle = "TCP_KEEPIDLE" if hasattr(socket, "TCP_KEEPIDLE") else "TCP_KEEPALIVE"
+    for name, value in ((idle, 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 4)):
+        if hasattr(socket, name):  # not every system and Python has them all
+            assert sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)) == value, name
 
 
 async def test_the_system_watches_the_connections_of_the_sdk(address: str) -> None:
@@ -298,21 +301,38 @@ async def test_a_connection_to_any_kind_of_proxy_is_watched(event: str) -> None:
 
 
 def test_a_verified_read_without_a_limit_waits_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    waits: list[float] = []
+    ssl, _ = session._load_pyopenssl()
+    waits: list[float | None] = []
+    silences = iter([True, True, False])
 
-    def ssl_call(_sock: object, _op: object, *, timeout: float, what: str) -> bytes:
-        waits.append(timeout)
-        if len(waits) % 3:
-            raise TimeoutError(what)
+    def recv(_max_bytes: int) -> bytes:
+        if next(silences):
+            raise ssl.WantReadError
         return b"answer"
 
-    monkeypatch.setattr(_verified_transport, "_ssl_call", ssl_call)
-    stream = _Socket(SimpleNamespace(_raw_socket=object(), connection=None))  # type: ignore[arg-type]
-    assert stream.read(1, None) == b"answer"
-    assert waits == [60.0] * 3
-    with pytest.raises(TimeoutError):
-        stream.read(1, 7.0)
-    assert waits[3:] == [7.0]
+    def select(readers: list[Any], *_others: Any) -> tuple[list[Any], list[Any], list[Any]]:
+        waits.append(_others[2] if len(_others) > 2 else None)
+        return readers, [], []
+
+    system = SimpleNamespace(select=select)
+    monkeypatch.setattr(session, "select", system)
+    given: Any = SimpleNamespace(_raw_socket=object(), connection=SimpleNamespace(recv=recv))
+    assert _Socket(given).read(1, None) == b"answer"
+    assert waits == [None, None]
+
+    silences = iter([True])
+    system.select = lambda *_args: ([], [], [])
+    with pytest.raises(TimeoutError, match="TLS read timeout"):
+        _Socket(given).read(1, 7.0)
+
+    # A limit of the program's own, by a signal for example, ends the wait too.
+    def alarm(*_args: Any) -> Any:
+        raise TimeoutError("the program's own")
+
+    silences = iter([True, False])
+    system.select = alarm
+    with pytest.raises(TimeoutError, match="the program's own"):
+        _Socket(given).read(1, None)
 
 
 async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
@@ -332,34 +352,35 @@ async def test_a_cancelled_call_does_not_wait_for_its_answer() -> None:
     assert waits == [pytest.approx(1.0)]
 
 
-@pytest.mark.parametrize("waits", [[2.0], [0.0, 2.0]])
+@pytest.mark.parametrize(
+    "steps",  # how long each wait for a thread takes, and then the read
+    [[(2.0, 0.0)], [(0.0, 1.0), (2.0, 0.0)], [(0.0, 2.0)], [(0.0, 1.0), (0.0, 2.0)]],
+)
 async def test_an_answer_after_the_deadline_is_too_late(
-    monkeypatch: pytest.MonkeyPatch, waits: list[float]
+    monkeypatch: pytest.MonkeyPatch, steps: list[tuple[float, float]]
 ) -> None:
     clock = SimpleNamespace(now=0.0)
     clock.monotonic = lambda: clock.now
     monkeypatch.setattr(_verified_transport, "time", clock)
+    left, took = list(steps), 0.0
 
     class Late:
-        reads = 0
-
-        def read(self, _max_bytes: int, timeout: float) -> bytes:
-            self.reads += 1
-            clock.now += timeout
-            if self.reads < len(waits):
+        def read(self, _max_bytes: int, _timeout: float) -> bytes:
+            clock.now += took
+            if left:
                 raise TimeoutError
             return b"late"
 
-    late = Late()
-
     async def run_sync(read: Any) -> Any:
-        clock.now += waits[late.reads]  # until a thread is free
+        nonlocal took
+        wait, took = left.pop(0)
+        clock.now += wait
         return read()
 
     monkeypatch.setattr(anyio.to_thread, "run_sync", run_sync)
     with pytest.raises(TimeoutError):
-        await _AsyncSocket(late).read(1, 1.25)  # type: ignore[arg-type]
-    assert late.reads == len(waits) - 1
+        await _AsyncSocket(Late()).read(1, 1.25)  # type: ignore[arg-type]
+    assert left == []
 
 
 async def test_a_read_does_not_wait_for_a_thread_beyond_its_limit() -> None:
@@ -379,7 +400,7 @@ def test_a_verified_connection_is_watched(monkeypatch: pytest.MonkeyPatch) -> No
     ours, theirs = socket.create_server(("127.0.0.1", 0)), socket.socket()
     with ours, theirs:
         theirs.connect(ours.getsockname())
-        session = SimpleNamespace(_raw_socket=theirs)
-        monkeypatch.setattr(_verified_transport, "verify_gateway_session", lambda **_: session)
+        verified = SimpleNamespace(_raw_socket=theirs)
+        monkeypatch.setattr(_verified_transport, "verify_gateway_session", lambda **_: verified)
         _verified_transport._open(httpx.Request("POST", "https://gateway.test/v1"), PIN)
         _checked(SimpleNamespace(get_extra_info=lambda _name: theirs))
