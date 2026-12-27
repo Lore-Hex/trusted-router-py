@@ -10,6 +10,7 @@ re-export shim over the layered internal modules:
     _routing.py        L2        candidate lists + regional-affinity pools
     _transport.py      L3        THE retry/failover loop (4 drivers)
     _requests.py       L4        per-attempt request assembly
+    _waiting.py        L4        how long a call waits for its answer
     _sse.py / _collect.py  L5    stream codec + stream->completion collection
     _errors.py         L6        typed error taxonomy + raise helpers
     _client_sync.py / _client_async.py  L8  endpoint facades
@@ -48,6 +49,7 @@ from trustedrouter._constants import (
     ATHENA_MODEL,
     AUTO_MODEL,
     CONFIDENTIAL_MODEL,
+    DEFAULT_ANSWER_TIMEOUT_SECONDS,
     DEFAULT_API_BASE_URL,
     DEFAULT_CONTROL_BASE_URL,
     DEFAULT_FUSION_TIMEOUT_SECONDS,
@@ -141,6 +143,7 @@ __all__ = [
     "ATHENA_MODEL",
     "AUTO_MODEL",
     "CONFIDENTIAL_MODEL",
+    "DEFAULT_ANSWER_TIMEOUT_SECONDS",
     "DEFAULT_API_BASE_URL",
     "DEFAULT_CONTROL_BASE_URL",
     "DEFAULT_FUSION_TIMEOUT_SECONDS",

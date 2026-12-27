@@ -13,6 +13,9 @@ DEFAULT_TRUST_RELEASE_URL = "https://trust.trustedrouter.com/trust/gcp-release.j
 DEFAULT_STATUS_URL = "https://status.trustedrouter.com/status.json"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 120.0
 DEFAULT_FUSION_TIMEOUT_SECONDS = 600.0
+# For `messages` and `responses`: they are not streamed, so nothing arrives
+# before the whole answer, and the gateway allows an answer an hour.
+DEFAULT_ANSWER_TIMEOUT_SECONDS = 3600.0
 DEFAULT_REGION_PROBE_TIMEOUT_SECONDS = 1.5
 TELEMETRY_SCHEMA_VERSION = 1
 DEFAULT_TELEMETRY_PATH = "/client-events"

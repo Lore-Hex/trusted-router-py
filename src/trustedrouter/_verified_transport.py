@@ -12,6 +12,7 @@ import anyio
 import httpcore
 import httpx
 
+from ._waiting import watch
 from .attestation import AttestationPolicy, AttestationVerificationError
 from .session import (
     GatewaySession,
@@ -103,11 +104,12 @@ def _open(request: httpx.Request, policy: AttestationPolicy) -> _Socket:
     if request.url.scheme != "https" or request.url.userinfo:
         raise AttestationVerificationError("verified inference requires HTTPS without userinfo")
     timeout = request.extensions.get("timeout", {}).get("connect")
-    return _Socket(
-        verify_gateway_session(
-            base_url=str(request.url), policy=policy, timeout=15 if timeout is None else timeout
-        )
+    session = verify_gateway_session(
+        base_url=str(request.url), policy=policy, timeout=15 if timeout is None else timeout
     )
+    if session._raw_socket is not None:
+        watch(session._raw_socket)
+    return _Socket(session)
 
 
 def _request(request: httpx.Request) -> httpcore.Request:
@@ -157,7 +159,16 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
         self.stream = stream
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return await anyio.to_thread.run_sync(self.stream.read, max_bytes, timeout)
+        # A thread cannot be cancelled. Short waits, one after the other, let a
+        # cancelled call end within a second, however long its answer may take.
+        deadline = time.monotonic() + (timeout if timeout is not None else 60)
+        while True:
+            wait = min(1.0, deadline - time.monotonic())
+            try:
+                return await anyio.to_thread.run_sync(self.stream.read, max_bytes, wait)
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         await anyio.to_thread.run_sync(self.stream.write, buffer, timeout)
