@@ -170,25 +170,31 @@ def _new_pyopenssl_context() -> Any:
     return ctx
 
 
-def _ssl_call(sock: socket.socket, op: Any, *, timeout: float, what: str) -> Any:
+def _ssl_call(sock: socket.socket, op: Any, *, timeout: float | None, what: str) -> Any:
     """Run a pyOpenSSL socket-BIO operation with select retries.
 
     pyOpenSSL exposes WantRead/WantWrite for timeout-mode sockets. The G6
     transport must preserve the same TLS session, so every handshake/read/write
     is retried on the original fd instead of falling back to another client.
+    A timeout of None is no limit.
     """
     SSL, _crypto = _load_pyopenssl()
-    deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
+
+    def ready(readers: list[socket.socket], writers: list[socket.socket]) -> bool:
+        if deadline is None:
+            return any(select.select(readers, writers, []))
+        remaining = deadline - time.monotonic()
+        return remaining > 0 and any(select.select(readers, writers, [], remaining))
+
     while True:
         try:
             return op()
         except SSL.WantReadError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
+            if not ready([sock], []):
                 raise TimeoutError(f"{what}: TLS read timeout") from exc
         except SSL.WantWriteError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [sock], [], remaining)[1]:
+            if not ready([], [sock]):
                 raise TimeoutError(f"{what}: TLS write timeout") from exc
 
 

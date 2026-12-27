@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
+import anyio.lowlevel
 import httpcore
 import httpx
 
+from ._waiting import watch
 from .attestation import AttestationPolicy, AttestationVerificationError
 from .session import (
     GatewaySession,
@@ -75,7 +79,7 @@ class _Socket(httpcore.NetworkStream):
             chunk = _ssl_call(
                 s._raw_socket,
                 lambda: s.connection.recv(max_bytes),
-                timeout=timeout if timeout is not None else 60,
+                timeout=timeout,
                 what="inference read",
             )
         except ssl.ZeroReturnError:
@@ -103,11 +107,12 @@ def _open(request: httpx.Request, policy: AttestationPolicy) -> _Socket:
     if request.url.scheme != "https" or request.url.userinfo:
         raise AttestationVerificationError("verified inference requires HTTPS without userinfo")
     timeout = request.extensions.get("timeout", {}).get("connect")
-    return _Socket(
-        verify_gateway_session(
-            base_url=str(request.url), policy=policy, timeout=15 if timeout is None else timeout
-        )
+    session = verify_gateway_session(
+        base_url=str(request.url), policy=policy, timeout=15 if timeout is None else timeout
     )
+    if session._raw_socket is not None:
+        watch(session._raw_socket)
+    return _Socket(session)
 
 
 def _request(request: httpx.Request) -> httpcore.Request:
@@ -157,7 +162,35 @@ class _AsyncSocket(httpcore.AsyncNetworkStream):
         self.stream = stream
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        return await anyio.to_thread.run_sync(self.stream.read, max_bytes, timeout)
+        try:
+            if timeout is None:
+                return await self._read_until(math.inf, max_bytes)
+            if timeout > 0:
+                return await self._read_until(time.monotonic() + timeout, max_bytes)
+            # No time, or not a number: only what is here already.
+            return await anyio.to_thread.run_sync(self.stream.read, max_bytes, 0.0)
+        finally:
+            # A call that was cancelled during the read has not noticed it yet.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+
+    async def _read_until(self, deadline: float, max_bytes: int) -> bytes:
+        # A thread cannot be cancelled. Short waits, one after the other, let a
+        # cancelled call end within a second, however long its answer may take.
+        def short_read() -> bytes:
+            chunk = None
+            left = deadline - time.monotonic()
+            if left > 0:
+                chunk = self.stream.read(max_bytes, min(1.0, left))
+            # A busy system may let the thread stand still, before the read or in it.
+            if chunk is None or time.monotonic() > deadline:
+                raise TimeoutError("inference read: TLS read timeout")
+            return chunk
+
+        while (left := deadline - time.monotonic()) > 0:
+            # The wait for a thread, when all are busy, counts too.
+            with suppress(TimeoutError), anyio.fail_after(left):
+                return await anyio.to_thread.run_sync(short_read)
+        raise TimeoutError("inference read: TLS read timeout")
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         await anyio.to_thread.run_sync(self.stream.write, buffer, timeout)

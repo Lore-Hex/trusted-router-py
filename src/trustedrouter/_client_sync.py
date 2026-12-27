@@ -22,7 +22,6 @@ from trustedrouter._constants import (
     DEFAULT_CONTROL_BASE_URL,
     DEFAULT_FUSION_TIMEOUT_SECONDS,
     DEFAULT_REGION_PROBE_TIMEOUT_SECONDS,
-    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_STATUS_URL,
     DEFAULT_TRUST_RELEASE_URL,
     FUSION_MODEL,
@@ -74,6 +73,7 @@ from trustedrouter.models import (
 )
 
 from ._verified_transport import VerifiedClient, VerifiedTransport
+from ._waiting import ANSWER_TIMEOUT, UNSET_TIMEOUT, watch_connections
 from .attestation import AttestationPolicy
 
 if TYPE_CHECKING:
@@ -87,7 +87,7 @@ class TrustedRouter:
         *,
         base_url: str | None = None,
         control_base_url: str | None = None,
-        timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        timeout: float = UNSET_TIMEOUT,
         headers: Mapping[str, str] | None = None,
         workspace_id: str | None = None,
         client: httpx.Client | None = None,
@@ -131,6 +131,7 @@ class TrustedRouter:
         self.base_url = base_url.rstrip("/")
         self.control_base_url = (control_base_url or DEFAULT_CONTROL_BASE_URL).rstrip("/")
         self.workspace_id = workspace_id
+        self._timeout_unset = timeout is UNSET_TIMEOUT
         self.max_retries = max(0, int(max_retries))
         self._regional_failover = bool(regional_failover)
         self._telemetry_enabled = resolve_telemetry_enabled(
@@ -158,6 +159,7 @@ class TrustedRouter:
             self._owns_client = False
         else:
             self._client = httpx.Client(timeout=timeout, headers=default_headers)
+            watch_connections(self._client)
             self._owns_client = True
         # Terminal layer of the x-tr-client reservation: runs after the caller's
         # Auth and request hooks, which are the only writers the per-attempt
@@ -192,6 +194,17 @@ class TrustedRouter:
         self.close()
 
     # ---- plane selection --------------------------------------------------
+
+    def _answer_timeout(
+        self, timeout: float | httpx.Timeout | None
+    ) -> float | httpx.Timeout | None:
+        """The timeout of a call that waits for a whole answer.
+
+        An hour, unless the caller gave a timeout, to the call or to the
+        client, or the call goes over an httpx client of theirs, with its own."""
+        if timeout is not None or not self._timeout_unset:
+            return timeout
+        return ANSWER_TIMEOUT if self._verified is not None or self._owns_client else None
 
     def _controller(self, provider: Callable[[], Sequence[str]]) -> RetryController:
         return RetryController(
@@ -645,7 +658,7 @@ class TrustedRouter:
                 api_key=api_key,
                 workspace_id=workspace_id,
                 idempotency_key=idempotency_key or _new_idempotency_key(),
-                timeout=timeout,
+                timeout=self._answer_timeout(timeout),
             )
         )
 
@@ -680,7 +693,7 @@ class TrustedRouter:
                 api_key=api_key,
                 workspace_id=workspace_id,
                 idempotency_key=request_idempotency_key,
-                timeout=timeout,
+                timeout=self._answer_timeout(timeout),
             )
         )
 
@@ -825,6 +838,7 @@ class TrustedRouter:
                 json=body,
                 workspace_id=workspace_id,
                 idempotency_key=idempotency_key or _new_idempotency_key(),
+                timeout=params.get("timeout"),
             )
         )
 

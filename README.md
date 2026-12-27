@@ -335,6 +335,16 @@ Every chat method (and `request()` for ad-hoc paths) accepts:
 | `idempotency_key=` | supplies the replay key; typed mutations auto-mint one when omitted, while generic `request()` does not |
 | `timeout=` | override the client-level timeout for this call |
 
+Without a `timeout`, to the call or to the client, a call may wait two minutes for the next bytes.
+`messages()` and `responses()` are not streamed: nothing arrives before the answer is complete, and the
+gateway allows an answer an hour. So they may wait an hour. `chat_completions()` reads a stream for you, and
+a long answer needs no longer timeout there. `fusion()` allows ten minutes of silence, whatever the client's
+timeout is, unless the call has one.
+
+The limit is for each attempt. `timeout=None` in a call is the same as none given (but `fusion(timeout=None)`
+takes the client's); with `httpx.Timeout(None)` an answer may take as long as it likes. An `httpx` client that you pass in keeps its own timeouts for the calls that go over it. With a
+`gateway_policy`, inference goes over a connection of the SDK's own.
+
 ```python
 client.billing_checkout(
     amount=25,

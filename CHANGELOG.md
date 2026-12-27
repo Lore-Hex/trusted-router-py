@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.14.4
+
+- `messages()` and `responses()` wait up to an hour for their answer. They gave up after two minutes, though
+  the gateway allows an answer an hour, and nothing of it arrives before it is complete. The limit is for each
+  attempt. A `timeout` that you give, to the call or to the client, counts as before, and so do the timeouts of
+  an `httpx` client that you pass in. Every other call keeps its limit; `chat_completions()` and `fusion()`
+  read a stream, so a long answer never needed more there. The new `DEFAULT_ANSWER_TIMEOUT_SECONDS` is the hour.
+- The clients that the SDK makes ask the system to check a silent connection once a minute. A connection that
+  died without a word ends the wait after about two minutes, not after the hour.
+- With a `gateway_policy`, an `AsyncTrustedRouter` call that is cancelled while it waits for its answer ends
+  within about a second. It waited for the answer. A read timeout of `None`, which is no limit, was one of 60
+  seconds there, and is none now. The limit holds too when the call has to wait for one of the program's threads.
+- `responses_input_tokens()` obeys its `timeout`, which it ignored.
+
 ## 0.14.3
 
 - The README calls sealed batches and sealed Pool orders end-to-end encrypted. In a sealed

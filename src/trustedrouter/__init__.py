@@ -10,6 +10,7 @@ from trustedrouter.client import (
     ATHENA_MODEL,
     AUTO_MODEL,
     CONFIDENTIAL_MODEL,
+    DEFAULT_ANSWER_TIMEOUT_SECONDS,
     DEFAULT_API_BASE_URL,
     DEFAULT_CONTROL_BASE_URL,
     DEFAULT_FUSION_TIMEOUT_SECONDS,
@@ -126,13 +127,14 @@ from trustedrouter.session import (
     verify_gateway_session,
 )
 
-__version__ = "0.14.3"
+__version__ = "0.14.4"
 
 __all__ = [
     "ADVISOR_MODEL",
     "ATHENA_MODEL",
     "AUTO_MODEL",
     "CONFIDENTIAL_MODEL",
+    "DEFAULT_ANSWER_TIMEOUT_SECONDS",
     "DEFAULT_API_BASE_URL",
     "DEFAULT_CONTROL_BASE_URL",
     "DEFAULT_FUSION_TIMEOUT_SECONDS",
