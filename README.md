@@ -1146,3 +1146,5 @@ uv run python scripts/consumer_mutation_check.py --jobs 4
 CI runs lint, static checks, tests, and mutation gates on every push to main
 and PR. The coverage gate is enforced at 87%. Add tests with new
 public surface.
+
+If this SDK helped, please [star TrustedRouter on GitHub](https://github.com/Lore-Hex/quill-router).
